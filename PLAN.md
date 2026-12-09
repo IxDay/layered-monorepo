@@ -107,7 +107,15 @@ Gives: separate checkout per layer, one history, works with any Git host.
 Does not give: a per-layer history (`git log` still shows the whole repo) or
 path remapping (the layer stays at its real path).
 
-### Phase 2: Per-layer repos with Josh (about 1 week)
+### Phase 2: Per-layer repos with Josh (about 1 week) — IN PROGRESS
+
+Status 2026-12-09: `layer josh-filter <layer> [--overlay]` generates the
+filter. With the `josh` CLI 26.8.28, model A works: per-layer clone and
+history, exact push-back, atomic cross-layer commits. Josh does not enforce
+read-only or sealed paths. Model B: the view and edits of existing
+contributions work only with targets cut out of the owner and a stored
+per-commit filter; new, deleted and whited-out files do not, and one case
+loses an edit silently. josh-proxy not tested yet. See `docs/josh.md`.
 
 - Run `josh-proxy` in front of the fixture repo.
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
