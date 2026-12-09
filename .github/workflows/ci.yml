@@ -14,10 +14,9 @@ jobs:
     steps:
       # actions/checkout v7.0.1; bump the tag and the SHA together.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Toolchain
-        run: |
-          rustup toolchain install stable --profile minimal -c rustfmt,clippy
-          rustup default stable
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # jdx/mise-action v5.6.0; bump the tag and the SHA together. Tools and
+      # their checksums come from mise.toml and mise.lock.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          install_args: rust nushell
+      - run: mise run ci

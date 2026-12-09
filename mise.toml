@@ -1,0 +1,27 @@
+# Every tool of the project. Versions are pinned here; checksums are in
+# mise.lock. Bump a version with `mise use <tool>@<version>`, then `mise lock`.
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
+nushell = "0.117.0"
+python = "3.15.2"
+"cargo:josh-cli" = { version = "26.8.28", locked = true }
+
+[settings]
+# Build cargo tools from source with their Cargo.lock, not prebuilt binaries.
+cargo.binstall = false
+
+[tasks.lint]
+description = "Check format and lints"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --locked --all-targets -- -D warnings",
+]
+
+[tasks.test]
+description = "Run all tests"
+run = "cargo test --locked"
+
+[tasks.ci]
+description = "Everything CI runs"
+depends = ["lint", "test"]
