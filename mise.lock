@@ -10,6 +10,14 @@ specifiers = ["26.8.28"]
 [tools."cargo:josh-cli".options]
 locked = "true"
 
+[[tools."cargo:josh-proxy"]]
+version = "26.8.28"
+backend = "cargo:josh-proxy"
+specifiers = ["26.8.28"]
+
+[tools."cargo:josh-proxy".options]
+locked = "true"
+
 [[tools.nushell]]
 version = "0.117.0"
 backend = "aqua:nushell/nushell"

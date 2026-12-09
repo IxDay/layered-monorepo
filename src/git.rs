@@ -86,6 +86,51 @@ impl Git {
             .collect())
     }
 
+    /// Commits reachable from `tip` and from no ref, parents first. In a
+    /// pre-receive hook these are the pushed commits.
+    pub fn new_commits(&self, tip: &str) -> Result<Vec<String>> {
+        let out = self.run(&[
+            "rev-list",
+            "--topo-order",
+            "--reverse",
+            tip,
+            "--not",
+            "--all",
+        ])?;
+        Ok(lines(&out))
+    }
+
+    pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
+        let out = self.run(&["rev-list", "--parents", "-n1", commit])?;
+        Ok(lines(&out).first().map_or_else(Vec::new, |l| {
+            l.split(' ').skip(1).map(str::to_string).collect()
+        }))
+    }
+
+    /// Paths that differ between two commits.
+    pub fn diff_paths(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let out = self.run(&["diff", "--name-only", "--no-renames", "-z", from, to, "--"])?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect())
+    }
+
+    /// The commit a rev names, or `None` if it does not exist.
+    pub fn resolve(&self, rev: &str) -> Option<String> {
+        let out = self
+            .run(&["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])
+            .ok()?;
+        Some(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// The ref that HEAD points to (the default branch of a bare repo).
+    pub fn head_ref(&self) -> Option<String> {
+        let out = self.run(&["symbolic-ref", "-q", "HEAD"]).ok()?;
+        Some(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
     /// Absolute path of a file inside the git dir (works in worktrees).
     pub fn git_path(&self, name: &str) -> Result<PathBuf> {
         let out = self.run(&["rev-parse", "--git-path", name])?;
@@ -109,6 +154,14 @@ impl Git {
             stdout,
         })
     }
+}
+
+fn lines(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// One long-running `git cat-file --batch` process.

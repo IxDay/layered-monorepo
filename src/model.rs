@@ -152,8 +152,21 @@ fn under(path: &str, dir: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn is_reserved(path: &str) -> bool {
+pub fn is_reserved(path: &str) -> bool {
     path == ".layer" || path.starts_with(".layer/") || path.contains("/.layer/")
+}
+
+/// The layer ID if `path` is a layer's `LAYER.toml` (not one under `.layer/`).
+pub fn layer_file_id(path: &str) -> Option<String> {
+    if is_reserved(path) {
+        None
+    } else if path == LAYER_FILE {
+        Some(ROOT.to_string())
+    } else {
+        path.strip_suffix(LAYER_FILE)
+            .and_then(|d| d.strip_suffix('/'))
+            .map(str::to_string)
+    }
 }
 
 impl Repo {
@@ -165,20 +178,7 @@ impl Repo {
             closures: BTreeMap::new(),
         };
 
-        let ids: Vec<String> = repo
-            .files
-            .keys()
-            .filter(|p| !is_reserved(p))
-            .filter_map(|p| {
-                if p == LAYER_FILE {
-                    Some(ROOT.to_string())
-                } else {
-                    p.strip_suffix(LAYER_FILE)
-                        .and_then(|d| d.strip_suffix('/'))
-                        .map(str::to_string)
-                }
-            })
-            .collect();
+        let ids: Vec<String> = repo.files.keys().filter_map(|p| layer_file_id(p)).collect();
         for id in ids {
             let file = format!("{}{LAYER_FILE}", prefix(&id));
             let text = String::from_utf8_lossy(&blobs.read(&repo.files[&file])?).into_owned();
@@ -352,10 +352,36 @@ impl Repo {
     }
 
     fn is_sealed(&self, owner: &str, path: &str) -> bool {
-        let cfg = &self.layers[owner].cfg;
         path == format!("{}{LAYER_FILE}", prefix(owner))
             || self.is_meta(path, owner)
-            || cfg.sealed.iter().any(|s| path == s || under(path, s))
+            || self.sealed_entry(owner, path)
+    }
+
+    /// Owners of a layer plus the owners of every layer whose directory
+    /// contains it (like Google OWNERS files).
+    pub fn resolved_owners(&self, id: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut cur = Some(id);
+        while let Some(dir) = cur {
+            if let Some(l) = self.layers.get(dir) {
+                out.extend(l.cfg.owners.iter().cloned());
+            }
+            cur = match dir.rsplit_once('/') {
+                Some((parent, _)) => Some(parent),
+                None if dir != ROOT => Some(ROOT),
+                None => None,
+            };
+        }
+        out
+    }
+
+    /// `path` is in a `sealed` entry of `owner`'s `LAYER.toml`.
+    pub fn sealed_entry(&self, owner: &str, path: &str) -> bool {
+        self.layers[owner]
+            .cfg
+            .sealed
+            .iter()
+            .any(|s| path == s || under(path, s))
     }
 
     /// Common checks of spec §4.2 (E1, E2). Returns the owner when they pass.

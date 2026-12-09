@@ -144,6 +144,7 @@ A slot fill is never stale: the lower file is only a default.
 | E7 | Unresolved conflict after `layer rebase` |
 | E8 | Include cycle, unknown layer ID, or bad `LAYER.toml` |
 | E9 | Commit changes a file that is not writable in this checkout (§3.3) |
+| E10 | Proposed (§8): push changes a protected path, and the pusher is not an owner |
 | W1 | Stale override or whiteout |
 
 ## 6. Commands (Phase 1 CLI)
@@ -156,6 +157,8 @@ A slot fill is never stale: the lower file is only a default.
 | `layer override <path>` | Copy a lower file into `.layer/tree/` of the current layer and add its record. |
 | `layer rebase` | 3-way merge each stale override (§4.4). |
 | `layer hook pre-commit` | Refuse a commit with E9. |
+| `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
+| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8 or with E10. |
 
 ## 7. Known limits of v0
 
@@ -168,3 +171,41 @@ A slot fill is never stale: the lower file is only a default.
    which are slower on big repos.
 4. Two layers that change parts of one file: not supported. Use a drop-in
    directory instead.
+
+## 8. Server enforcement (PROPOSED ADDITION, Phase 2b)
+
+Status: proposal, not yet part of v0. Reason and test results:
+`docs/josh.md` §8.
+
+The server sees the pushed commits and, through the Git host, the pusher.
+It does not see the pusher's view. So E9 (§3.3) is a client rule only: a
+commit that is legal from one view can be illegal from another.
+
+A server that receives a push of ref R from old tip O to new tip N:
+
+1. **No new errors, per commit.** For each commit C that the push adds,
+   each E1-E8 of `layer check` at C must also be at one of the parents of C
+   (a root commit has no parent, so each of its errors is new). Errors are
+   compared by code, layer and path. Warnings (W1) do not refuse a push.
+2. **Protected paths, on the net change.** Let B be O. If R is new, let B
+   be the tip of the default branch, or the empty tree if there is none.
+   Each path that differs between B and N is checked, whatever commits the
+   push contains (root commits, merges and force pushes included).
+3. A path is protected, read from the layers at B, when:
+   - it is the `LAYER.toml` of a layer X: protected by X;
+   - it is a `LAYER.toml` that is not at B: protected by the layer that
+     owns that path at B (a new layer takes files from it);
+   - it is under the `.layer/` directory of a layer X (its
+     contributions): protected by X;
+   - it is in a `sealed` entry of its owner X: protected by X.
+   The same rules apply at N for each layer that is not at B.
+4. The **owners** of X are the `owners` of X plus the `owners` of each
+   layer whose directory contains X. A change to a path protected by X
+   needs a pusher who is one of the owners of X. Else error **E10**. If the
+   owners of X are empty, the change is refused.
+5. Only the Git host gives the owner names of the pusher. If it gives
+   none, the pusher owns nothing (fail closed).
+6. Delete of the default branch is refused (E10). Other deletes are
+   allowed.
+7. Other own files need no owner on push: there are no per-layer push
+   rights. Review by owners is a code-review rule, not a push rule.
