@@ -785,7 +785,7 @@ fn setup_refuses_paths_the_josh_filter_drops() {
     assert!(layer(&clone, &["setup", "platform"]).status.success());
     assert_eq!(
         fs::read_to_string(clone.join(".git/layer-excluded")).unwrap(),
-        "+core/\n+platform/\n-platform/web/\n"
+        "+core/\n-core/.layer/\n+platform/\n-platform/web/\n"
     );
     fs::write(clone.join("platform/web/new.txt"), "x\n").unwrap();
     git(&clone, &["add", "-A"]);
@@ -850,4 +850,39 @@ fn setup_allows_a_nested_layer_the_filter_includes() {
     fs::write(clone.join("platform/server.txt"), "v2\n").unwrap();
     let out = git(&clone, &["commit", "-qam", "web+platform"]);
     assert!(out.status.success(), "{}", stderr(&out));
+}
+
+// Josh drops a push under an excluded `.layer/` with no error, so the hook
+// must refuse it, although spec §3.3 allows it in a full checkout.
+#[test]
+fn setup_refuses_layer_dir_the_josh_filter_drops() {
+    let (tmp, repo) = fixture();
+    let clone = tmp.path().join("clone");
+    assert!(
+        git(
+            tmp.path(),
+            &["clone", "-q", repo.to_str().unwrap(), "clone"]
+        )
+        .status
+        .success()
+    );
+    git(&clone, &["config", "user.name", "t"]);
+    git(&clone, &["config", "user.email", "t@example.invalid"]);
+    let filter = stdout(&layer(&repo, &["josh-filter", "platform/web"]));
+    let url = format!("http://127.0.0.1:1/mono.git{}.git", filter.trim());
+    assert!(
+        git(&clone, &["remote", "set-url", "origin", &url])
+            .status
+            .success()
+    );
+    assert!(layer(&clone, &["setup", "platform/web"]).status.success());
+    fs::write(clone.join("platform/.layer/tree/core/config.yaml"), "x\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    let out = git(&clone, &["commit", "-qm", "edit platform override"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("in platform/.layer/"),
+        "{}",
+        stderr(&out)
+    );
 }
