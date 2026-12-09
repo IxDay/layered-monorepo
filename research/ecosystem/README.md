@@ -8,8 +8,8 @@ alone. jj (Jujutsu) and Google's own papers are covered in `../jj/` and
 
 Survey date: 2026-12-04. Repo status data (archived flag, license, last push,
 latest release) comes from the GitHub REST API on that date (`gh api
-repos/<owner>/<repo>` and `.../releases/latest`). Copies of key pages are in
-`raw/`. Every source is listed in `sources.md`.
+repos/<owner>/<repo>` and `.../releases/latest`). Saved copies of key pages (`raw/` below) are
+kept outside the repo, for copyright. Every source is listed in `sources.md`.
 
 Rule: each claim has a link. A claim marked **UNVERIFIED** comes from a search
 summary or memory, not from a page that I read.

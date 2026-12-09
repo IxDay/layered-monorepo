@@ -13,7 +13,8 @@ can be checked out separately.
   splitters, Pijul, Perforce streams.
 
 Research collected on 2026-12-04. Claims that could not be checked are marked
-UNVERIFIED in the notes.
+UNVERIFIED in the notes. Saved copies of the sources (pages, papers) are not
+in the repo, for copyright: each `research/*/sources.md` has the URLs.
 
 ## The `layer` CLI (Phase 1)
 

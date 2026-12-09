@@ -180,7 +180,7 @@ switches.
 | jj backends, working copy, sparse v2, op log, Google's use | `research/jj/README.md` |
 | HN / lobste.rs / GitHub threads about jj | `research/jj/discussions.md` |
 | Piper, CitC, OWNERS, Fig, TAP, Copybara, Perforce views | `research/google/README.md` |
-| Papers (Jaspan 2018, Henderson 2017, Spanner...) | `research/google/papers/` |
+| Papers (Jaspan 2018, Henderson 2017, Spanner...) | links in `research/google/sources.md` |
 | Sapling, EdenFS, Scalar, Josh, splitters, Pijul, Perforce streams | `research/ecosystem/README.md` |
 | Comparison table and top-3 prior art | `research/ecosystem/README.md` §6-7 |
-| Saved source pages (jj design docs, Josh docs, EdenFS docs) | `research/*/raw/` |
+| Saved source pages and papers | not in the repo (copyright); URLs in `research/*/sources.md` |
