@@ -184,17 +184,36 @@ fn josh_filter_root_and_nested_layers() {
     let mut diags = Vec::new();
     assert_eq!(
         r.josh_filter("a", false, &mut diags).unwrap(),
-        ":[::a/:exclude[::a/.layer/,::a/b/,::a/b/c/],::a/b/c/:exclude[::a/b/c/.layer/]]"
+        ":[::a/:exclude[::a/b/,::a/b/c/],::a/b/c/:exclude[::a/b/c/.layer/]]"
     );
     assert_eq!(
         r.josh_filter("x", false, &mut diags).unwrap(),
-        ":[:exclude[::.layer/,::a/,::a/b/,::a/b/c/,::x/],::x/:exclude[::x/.layer/]]"
+        ":[:/:exclude[::.layer/,::a/,::a/b/,::a/b/c/,::x/],::x/]"
     );
     assert!(diags.is_empty());
 }
 
 #[test]
 fn josh_filter_rejects_reserved_characters() {
-    let r = repo(&[("a b/LAYER.toml", "")]);
-    assert!(r.josh_filter("a b", false, &mut Vec::new()).is_err());
+    for id in ["a b", "a\tb"] {
+        let r = repo(&[(format!("{id}/LAYER.toml").as_str(), "")]);
+        assert!(r.josh_filter(id, false, &mut Vec::new()).is_err(), "{id:?}");
+    }
+}
+
+#[test]
+fn josh_filter_e6_path_is_neither_cut_nor_mapped() {
+    let r = repo(&[
+        CORE,
+        ("a/LAYER.toml", "include = [\"core\"]"),
+        ("b/LAYER.toml", "include = [\"core\"]"),
+        ("top/LAYER.toml", "include = [\"a\", \"b\"]"),
+        ("core/slot", "default"),
+        ("a/.layer/tree/core/slot", "from a"),
+        ("b/.layer/tree/core/slot", "from b"),
+    ]);
+    let mut diags = Vec::new();
+    let filter = r.josh_filter("top", true, &mut diags).unwrap();
+    assert_eq!(diags.iter().map(|d| d.code).collect::<Vec<_>>(), ["E6"]);
+    assert!(!filter.contains("core/slot"), "{filter}");
 }

@@ -600,7 +600,11 @@ impl Repo {
         let mut parts = Vec::new();
         for lid in self.closure(id) {
             let pre = prefix(josh_path(lid)?);
-            let mut excl = vec![format!("::{pre}.layer/")];
+            // Spec §3.3: a model A clone of L can edit L's own `.layer/`.
+            let mut excl = Vec::new();
+            if overlay || lid != id {
+                excl.push(format!("::{pre}.layer/"));
+            }
             for n in self.layers.keys() {
                 if n != lid && (lid == ROOT || under(n, lid)) {
                     excl.push(format!("::{}/", josh_path(n)?));
@@ -610,11 +614,15 @@ impl Repo {
                 excl.push(format!("::{p}"));
             }
             let select = if lid == ROOT {
-                String::new()
+                ":/".to_string()
             } else {
                 format!("::{pre}")
             };
-            parts.push(format!("{select}:exclude[{}]", excl.join(",")));
+            if excl.is_empty() {
+                parts.push(select);
+            } else {
+                parts.push(format!("{select}:exclude[{}]", excl.join(",")));
+            }
         }
         parts.extend(maps);
         Ok(format!(":[{}]", parts.join(",")))
@@ -651,7 +659,8 @@ impl Repo {
 /// Josh filter syntax reserves these characters; generated filters do not quote.
 fn josh_path(path: &str) -> Result<&str> {
     if path.contains([
-        ':', ',', '[', ']', '=', '"', '*', ' ', '\n', '(', ')', '<', '>', '$', '#', '~', '+',
+        ':', ',', '[', ']', '=', '"', '*', ' ', '\t', '\r', '\n', '(', ')', '<', '>', '$', '#',
+        '~', '+',
     ]) {
         anyhow::bail!("path {path:?} needs quoting in a Josh filter, not supported");
     }

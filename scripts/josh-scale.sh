@@ -5,9 +5,23 @@
 # Needs `josh-filter` (josh-cli 26.8.28) and `layer` on PATH.
 set -euo pipefail
 
+export LC_ALL=C
 src=$1 layer=$2 extra=${3:-0}
 work=$(mktemp -d "${TMPDIR:-/tmp}/josh-scale.XXXXXX")
 trap 'rm -rf "$work"' EXIT
+
+# gen <repo> <args...>: print the filter. Exit 1 (E6) is a warning; any
+# other failure or an empty filter stops the script.
+gen() {
+  local out rc=0
+  out=$(layer --repo "$@" 2>"$work/gen.err") || rc=$?
+  if [ -z "$out" ] || [ "$rc" -gt 1 ]; then
+    cat "$work/gen.err" >&2
+    exit 1
+  fi
+  [ "$rc" -eq 0 ] || sed 's/^/warning: /' "$work/gen.err" >&2
+  printf '%s' "$out"
+}
 
 # t <label> <cmd...>: run in $repo, print wall seconds.
 t() {
@@ -21,11 +35,12 @@ t() {
 
 # commits <n>: append n commits, each changing one file of the layer.
 commits() {
-  local files
+  local files count
   files=$(git -C "$repo" ls-tree -r --name-only main -- "$layer/" | grep -v '/\.layer/\|LAYER.toml' | awk 'NR <= 50')
+  count=$(printf '%s\n' "$files" | grep -c .) || { echo "no files in $layer" >&2; exit 1; }
   {
     for i in $(seq 1 "$1"); do
-      f=$(echo "$files" | sed -n "$((i % 50 + 1))p")
+      f=$(echo "$files" | sed -n "$((i % count + 1))p")
       data="edit $i of $f"
       printf 'commit refs/heads/main\ncommitter t <t@example.invalid> %d +0000\ndata 4\nedit\n' $((1767400000 + i))
       [ "$i" = 1 ] && printf 'from refs/heads/main^0\n'
@@ -39,7 +54,7 @@ for mode in A B; do
   git clone -q --bare "$src" "$repo"
   flag=""
   [ "$mode" = B ] && flag=--overlay
-  filter=$(layer --repo "$repo" josh-filter $flag "$layer" || true)
+  filter=$(gen "$repo" josh-filter $flag "$layer")
   printf '%s\tfilter-bytes\t%d\n' "$mode" "${#filter}"
   [ "$extra" -gt 0 ] && commits "$extra"
   printf '%s\tcommits\t%d\n' "$mode" "$(git -C "$repo" rev-list --count main)"
@@ -51,10 +66,12 @@ for mode in A B; do
   printf '%s\tfiltered-files\t%d\n' "$mode" "$(git -C "$repo" ls-tree -r refs/heads/filtered | wc -l | tr -d ' ')"
 done
 
-# End-to-end `josh clone` (model A) over file://, and what lands on disk.
+# End-to-end `josh clone` (model A) over file:// of copy A, which has the
+# extra commits, and what lands on disk.
+mono=$work/A
 mode=clone repo=$work
-filter=$(layer --repo "$src" josh-filter "$layer")
-t "josh clone" josh clone "file://$(cd "$src" && pwd)" "$filter" "$work/clone"
+filter=$(gen "$mono" josh-filter "$layer")
+t "josh clone" josh clone "file://$mono" "$filter" "$work/clone"
 printf 'clone\tclone-.git\t%s\n' "$(du -sh "$work/clone/.git" | cut -f1)"
-printf 'clone\tmono-.git\t%s\n' "$(du -sh "$(git -C "$src" rev-parse --absolute-git-dir)" | cut -f1)"
+printf 'clone\tmono-.git\t%s\n' "$(du -sh "$mono" | cut -f1)"
 printf 'clone\tworktree-files\t%d\n' "$(git -C "$work/clone" ls-files | wc -l | tr -d ' ')"

@@ -40,23 +40,26 @@ scripts/josh-scale.sh .work/scale/r100k group0/l45 1000
 ## 2. The filter
 
 `layer josh-filter <layer>` prints one composition with one part per layer
-of the closure: the layer directory minus its `.layer/` and minus all nested
-layer directories (spec §3.1). Nested layers that are in the closure get
-their own part.
+of the closure: the layer directory minus all nested layer directories
+(spec §3.1), and minus `.layer/` for every layer except the requested one
+(spec §3.3: a commit from L can change L's own `.layer/`). Nested layers
+that are in the closure get their own part.
 
 ```
 $ layer josh-filter platform
-:[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/.layer/,::platform/web/]]
+:[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/web/]]
 ```
 
-The root layer `.` becomes `:exclude[::.layer/,::<every other layer>/]`.
+The root layer `.` becomes `:/:exclude[::.layer/,::<every other layer>/]`.
 Paths that need quoting in Josh syntax (`:`, `,`, `[`, space, ...) are
 refused.
 
 With `--overlay`, each path that the view contributes to (spec §4.3) is cut
 out of its owner's part, and each winner that is not a whiteout is mapped
-from `.layer/tree/` onto its target. E6 paths get no mapping, and the
-command exits 1 with the E6 line.
+from `.layer/tree/` onto its target. The overlay filter hides every
+`.layer/`, including the requested layer's. On E6, the command still prints
+a filter, with no cut and no mapping for the E6 path (so the lower file
+shows), and exits 1 with the E6 line.
 
 ```
 $ layer josh-filter --overlay product
@@ -78,12 +81,12 @@ All cases: `josh clone file://<bare monorepo> <filter> <dir>`, edit,
 
 | Case | Result |
 |---|---|
-| A1 clone `platform` | Works. 8 files: `core/*` and `platform/{LAYER.toml,server.txt}`; no `platform/web/`, no `.layer/`. History: the 2 commits that touch them. |
+| A1 clone `platform` | Works. 10 files: `core/*`, `platform/{LAYER.toml,server.txt}` and `platform/.layer/`; no `platform/web/`, no `core/.layer/`. History: the 2 commits that touch them. |
 | A2 edit `platform/server.txt`, push | Works. Monorepo commit `platform: v2` changes only `platform/server.txt`. |
 | A3 one commit over `platform/web`, `platform`, `core` | Works. One monorepo commit, 3 files in 3 layers. |
-| Push from a stale clone | Refused as non-fast-forward (`! [rejected] ... (non-fast-forward)`). `josh fetch` + `git rebase origin/main` + push works. |
+| A4 push from a stale clone | Refused (`! [rejected] ... (fetch first)`, exit 1). `josh fetch` + `git rebase origin/main` + push works. |
 | Edit of read-only `core` (A3) and of sealed `core/LICENSE` | **Accepted.** Josh knows nothing about spec §3.2. |
-| `layer hook pre-commit` inside the Josh clone | Works: the clone has the `LAYER.toml` of every closure layer. `E9 platform core/LICENSE not writable from platform (owned by core)`. |
+| A5 `layer hook pre-commit` inside the Josh clone | Works only after `echo <layer> >.git/layer`: `E9 platform core/LICENSE not writable from platform (owned by core)`. Without that file the hook passes every commit, because only `layer checkout` writes it. |
 
 A3 evidence:
 
@@ -94,9 +97,10 @@ mono: web+platform+core
  platform/web/app.txt | 2 +-
 ```
 
-So model A needs two more parts before use: the pre-commit hook installed
-in each layer clone, and a pre-receive hook on the monorepo (the client hook
-can be skipped). Both can run the existing `layer` code.
+So model A needs two more parts before use: a clone step that writes
+`.git/layer` and installs the pre-commit hook, and a pre-receive hook on the
+monorepo (the client hook can be skipped). Both can run the existing
+`layer` code.
 
 ## 4. Model B results
 
@@ -182,7 +186,7 @@ is wrong for older commits:
 | Override | yes | yes, copy-on-write to `.layer/tree/` | no; use `layer override` in a full checkout | dangling record, E8 (B7) |
 | Whiteout | yes | n/a | n/a | re-create is lost silently (B6) |
 | Stale (W1) | yes, as view | yes | | not visible in the clone (B9) |
-| Unordered (E6) | generator refuses | | | |
+| Unordered (E6) | generator exits 1; its filter shows the lower file | | | |
 
 Josh gives a correct *read* view of model B and correct edits of existing
 contributions. Any change to the *set* of contributions needs the `layer`
@@ -195,23 +199,25 @@ cannot express it and one case loses data without an error.
 biggest layer of the repo, with N extra commits (each changes one file of
 the layer). "first" has an empty Josh cache; "again" is the same filter with
 a warm cache; "+1 commit" is after one more commit. Each value is one run.
+The 1002-commit columns were re-run after the review fixes; "again" rows
+there are from the first run.
 
 Layer: `group0/l45` (48k files in view) in the 100k-file, 50-layer repo;
 `group3/l173` (285k files in view) in the 1M-file, 200-layer repo.
 
 | Step | 100k, 2 commits | 100k, 1002 commits | 1M, 2 commits | 1M, 1002 commits |
 |---|---|---|---|---|
-| A: first filter | 0.09 s | 0.46 s | 0.13 s | 0.77 s |
+| A: first filter | 0.09 s | 0.40 s | 0.13 s | 0.75 s |
 | A: again (warm cache) | 0.03 s | 0.04 s | 0.04 s | 0.03 s |
 | A: +1 commit | 0.09 s | 0.09 s | 0.11 s | 0.10 s |
-| B (overlay): first filter | 0.22 s | 3.19 s | 0.45 s | 6.79 s |
+| B (overlay): first filter | 0.22 s | 2.88 s | 0.45 s | 6.88 s |
 | B: again | 0.08 s | 0.08 s | 0.14 s | 0.14 s |
-| B: +1 commit | 0.17 s | 0.18 s | 0.30 s | 0.30 s |
+| B: +1 commit | 0.17 s | 0.17 s | 0.30 s | 0.30 s |
 | Filter length A / B | 1.1 KB / 32 KB | | 2.8 KB / 80 KB | |
-| `josh clone` (model A, file://) | 6.1 s | 5.6 s | 28.0 s | 27.2 s |
-| Clone `.git` vs monorepo `.git` | 15 MB vs 9.6 MB | | 125 MB vs 94 MB | |
+| `josh clone` (model A, file://) | 6.1 s | 4.8 s | 28.0 s | 27.6 s |
+| Clone `.git` vs monorepo `.git` | 15 MB vs 9.6 MB | 18 MB vs 12 MB | 125 MB vs 94 MB | 131 MB vs 99 MB |
 
-The filtered trees have the expected size: model A 285,228 files, model B
+The filtered trees have the expected size: model A 285,247 files (with the layer's own `.layer/`), model B
 285,248 files (= `layer view` line count) on the 1M repo.
 Limit: the 1000 extra commits each change one file of the measured layer;
 no test with a deep history of commits outside the layer.
@@ -220,11 +226,12 @@ Notes:
 
 - Josh filters trees, not files, and reuses subtrees it has seen. The cost
   is per commit, not per file: model A on 1000 commits of the 100k repo
-  takes 0.46 s, and 0.77 s at 1M files. After one new commit, both
+  takes 0.40 s, and 0.75 s at 1M files. After one new commit, both
   models re-filter in 0.1-0.3 s.
 - The overlay filter is 30 times longer (one exclude and one mapping per
-  contributed path) and costs 7-9 times more per new commit (6.8 s for
-  1000 commits at 1M files).
+  contributed path). It costs 7-9 times more for the first filter of the
+  full history (6.9 s for 1000 commits at 1M files) and 2-3 times more per
+  new commit.
 - The `josh` CLI fetches the **whole monorepo** into the clone and filters
   on the client (`refs/josh/remotes/origin/main` is the unfiltered head).
   The clone's `.git` is bigger than the monorepo's. A small per-layer

@@ -222,8 +222,7 @@ fn josh_filter_selects_own_files_of_closure() {
     assert!(out.status.success());
     assert_eq!(
         stdout(&out),
-        ":[::core/:exclude[::core/.layer/],\
-         ::platform/:exclude[::platform/.layer/,::platform/web/]]\n"
+        ":[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/web/]]\n"
     );
 }
 
