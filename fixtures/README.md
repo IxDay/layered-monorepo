@@ -1,6 +1,6 @@
 # Fixtures
 
-`build.sh [dir]` builds a small Git repo that uses every rule of
+`build.nu [dir]` builds a small Git repo that uses every rule of
 `spec/layers.md`. Default output: `.work/fixture` (gitignored). The build is
 deterministic: HEAD is always `ba46678`.
 
@@ -17,6 +17,6 @@ per file: `path, source layer, kind[, stale]`.
 
 The CLI tests compare their output with these files.
 
-`gen-large.py <dir> [--files N] [--layers N] [--seed N]` generates a large
+`mise run gen-large <dir> [--files N] [--layers N] [--seed N]` generates a large
 layered repo for scale tests (deterministic for a seed). Results:
 `docs/scale.md`.

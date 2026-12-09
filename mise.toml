@@ -25,3 +25,25 @@ run = "cargo test --locked"
 [tasks.ci]
 description = "Everything CI runs"
 depends = ["lint", "test"]
+
+[tasks.fixture]
+description = "Build the small fixture repo in .work/fixture"
+run = "nu fixtures/build.nu"
+
+[tasks.gen-large]
+description = "Generate a large repo: <dir> [--files N] [--layers N] [--seed N]"
+run = "python -I fixtures/gen-large.py"
+
+[tasks.release]
+description = "Build the release binary that the scripts use"
+run = "cargo build --release --locked"
+
+[tasks.josh-e2e]
+description = "Josh experiments on the fixture (docs/josh.md §3-4)"
+depends = ["release"]
+run = "nu scripts/josh-e2e.nu"
+
+[tasks.josh-scale]
+description = "Josh timings: <repo> <layer> [extra commits] (docs/josh.md §5)"
+depends = ["release"]
+run = "nu scripts/josh-scale.nu"
