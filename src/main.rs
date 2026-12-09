@@ -323,11 +323,6 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
                 "not writable from {layer} (owned by {})",
                 owner.unwrap_or("no layer")
             )
-        } else if is_reserved(&path) && owner != Some(layer) {
-            format!(
-                "in the .layer/ of {}, not of {layer}",
-                owner.unwrap_or("no layer")
-            )
         } else {
             continue;
         };

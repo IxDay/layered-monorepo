@@ -799,14 +799,26 @@ fn setup_refuses_paths_the_josh_filter_drops() {
 }
 
 #[test]
-fn pre_commit_refuses_layer_dir_of_another_layer() {
+// Spec §3.3: the `.layer/` of each writable layer, not only of L.
+fn pre_commit_allows_layer_dir_of_writable_layer() {
     let (_tmp, repo) = fixture();
     assert!(layer(&repo, &["checkout", "platform/web"]).status.success());
     fs::write(repo.join("platform/.layer/tree/core/config.yaml"), "x\n").unwrap();
     let out = git(&repo, &["commit", "-qam", "edit platform override"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn pre_commit_refuses_layer_dir_of_read_only_layer() {
+    let (_tmp, repo) = fixture();
+    assert!(layer(&repo, &["checkout", "platform"]).status.success());
+    fs::create_dir_all(repo.join("core/.layer")).unwrap();
+    fs::write(repo.join("core/.layer/contrib.toml"), "").unwrap();
+    assert!(git(&repo, &["add", "-A"]).status.success());
+    let out = git(&repo, &["commit", "-qm", "edit core .layer"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("in the .layer/ of platform"),
+        stderr(&out).contains("not writable from platform"),
         "{}",
         stderr(&out)
     );
