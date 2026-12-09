@@ -46,6 +46,13 @@ enum Cmd {
         #[arg(long)]
         layer: Option<String>,
     },
+    /// Print the Josh filter for the closure of a layer.
+    JoshFilter {
+        layer: String,
+        /// Map the view's contributions onto their targets (model B).
+        #[arg(long)]
+        overlay: bool,
+    },
     /// Git hook entry points.
     Hook {
         #[command(subcommand)]
@@ -146,6 +153,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (repo, mut blobs) = load(&git, &cli.rev, true)?;
             known(&repo, &layer)?;
             rebase(&git, &repo, &mut blobs, &layer)
+        }
+        Cmd::JoshFilter { layer, overlay } => {
+            let (repo, _) = load(&git, &cli.rev, overlay)?;
+            known(&repo, &layer)?;
+            let mut diags = repo.diags.clone();
+            println!("{}", repo.josh_filter(&layer, overlay, &mut diags)?);
+            for d in diags.iter().filter(|d| d.is_error()) {
+                eprintln!("{d}");
+            }
+            Ok(exit(diags.iter().any(|d| d.is_error())))
         }
         Cmd::Hook {
             hook: HookCmd::PreCommit,

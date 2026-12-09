@@ -214,3 +214,32 @@ fn checkout_fills_a_no_checkout_clone() {
     let staged = git(&clone, &["diff", "--cached", "--name-only"]);
     assert_eq!(stdout(&staged), "", "nothing staged after checkout");
 }
+
+#[test]
+fn josh_filter_selects_own_files_of_closure() {
+    let (_tmp, repo) = fixture();
+    let out = layer(&repo, &["josh-filter", "platform"]);
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        ":[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/web/]]\n"
+    );
+}
+
+#[test]
+fn josh_filter_overlay_maps_contributions_onto_targets() {
+    let (_tmp, repo) = fixture();
+    let out = layer(&repo, &["josh-filter", "--overlay", "product"]);
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        ":[::core/:exclude[::core/.layer/,::core/branding/logo.txt,\
+         ::core/conf.d/20-product.conf,::core/config.yaml,::core/legacy.txt],\
+         ::platform/:exclude[::platform/.layer/,::platform/web/],\
+         ::platform/web/:exclude[::platform/web/.layer/],\
+         ::product/:exclude[::product/.layer/],\
+         ::core/branding/logo.txt=product/.layer/tree/core/branding/logo.txt,\
+         ::core/conf.d/20-product.conf=product/.layer/tree/core/conf.d/20-product.conf,\
+         ::core/config.yaml=platform/.layer/tree/core/config.yaml]\n"
+    );
+}

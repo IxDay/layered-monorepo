@@ -6,6 +6,7 @@ can be checked out separately.
 - `PLAN.md`: the plan, the open questions and the phases.
 - `spec/layers.md`: the layer spec v0 (model A selection, model B contributions).
 - `fixtures/`: a deterministic test repo and the expected views.
+- `docs/`: scale results (`scale.md`) and the Josh experiments (`josh.md`).
 - `research/jj/`: Jujutsu (jj-vcs.dev) design and community discussion.
 - `research/google/`: Piper, CitC, Fig and related Google systems, plus papers.
 - `research/ecosystem/`: Sapling/EdenFS, Scalar/VFS for Git, Josh, Copybara,
@@ -26,6 +27,7 @@ $L --repo $R view product --out /tmp/v     # write the view files
 $L --repo $R checkout platform             # sparse checkout + pre-commit hook
 $L --repo $R rebase                        # 3-way merge stale overrides
 $L --repo $R override core/config.yaml     # copy a lower file as an override
+$L --repo $R josh-filter platform          # Josh filter of a layer (Phase 2)
 ```
 
 `cargo test` builds the fixture and checks every command against
