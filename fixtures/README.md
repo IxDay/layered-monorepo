@@ -18,5 +18,5 @@ per file: `path, source layer, kind[, stale]`.
 The CLI tests compare their output with these files.
 
 `mise run gen-large <dir> [--files N] [--layers N] [--seed N]` generates a large
-layered repo for scale tests (deterministic for a seed). Results:
+layered repo for scale tests (deterministic for a seed; nushell). Results:
 `docs/scale.md`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env nu
-# Time josh-filter on a repo from fixtures/gen-large.py. Works on copies; the
+# Time josh-filter on a repo from fixtures/gen-large.nu. Works on copies; the
 # input repo does not change. Results: docs/josh.md §5. Tools: `mise install`
 # (josh-cli), and `cargo build --release` for `layer`.
 
@@ -38,7 +38,7 @@ def commits [repo: path, layer: string, n: int, start: int] {
 }
 
 def main [
-  src: path # Repo made by fixtures/gen-large.py
+  src: path # Repo made by fixtures/gen-large.nu
   layer: string # Layer to measure, for example group0/l45
   extra: int = 0 # Commits to add to the history before timing
 ] {

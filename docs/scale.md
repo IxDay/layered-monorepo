@@ -1,6 +1,6 @@
 # Scale test, 2026-12-09
 
-Machine: Apple M4 Pro, macOS 27.2.1, git 2.56.1. Release build. Repos from `fixtures/gen-large.py`
+Machine: Apple M4 Pro, macOS 27.2.1, git 2.56.1. Release build. Repos from the former Python generator (now `fixtures/gen-large.nu`: same shape and sizes, other random picks)
 (`--files 100000 --layers 50` and `--files 1000000 --layers 200`, seed 1).
 Each command was run once; times are wall clock.
 
