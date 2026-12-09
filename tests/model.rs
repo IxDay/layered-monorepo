@@ -18,7 +18,9 @@ fn repo(files: &[(&str, &str)]) -> Repo {
         .iter()
         .map(|(p, c)| (p.to_string(), c.to_string()))
         .collect();
-    Repo::load(files, &mut Mem).unwrap()
+    let mut repo = Repo::load(files, &mut Mem).unwrap();
+    repo.load_contribs(&mut Mem).unwrap();
+    repo
 }
 
 fn codes(repo: &Repo) -> Vec<String> {

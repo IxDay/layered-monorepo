@@ -90,8 +90,9 @@ good enough.
 ### Phase 1: Plain Git prototype (about 1 week). Cheapest path. — IN PROGRESS
 
 Status 2026-12-09: the Rust `layer` CLI has `check`, `view`, `checkout`,
-`override`, `rebase` and the pre-commit hook, with tests. Not yet tried on a
-repo of real size.
+`override`, `rebase` and the pre-commit hook, with tests. Scale test on a
+synthetic repo (1M files, 200 layers): `check` 0.54 s, `view` 0.78 s,
+`checkout` 7.6 s (bound by Git). See `docs/scale.md`.
 
 A small CLI (`layer checkout <name>`) that:
 

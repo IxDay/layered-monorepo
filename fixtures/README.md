@@ -16,3 +16,7 @@ per file: `path, source layer, kind[, stale]`.
 `expected/check.tsv`: what `layer check` must report.
 
 The CLI tests compare their output with these files.
+
+`gen-large.py <dir> [--files N] [--layers N] [--seed N]` generates a large
+layered repo for scale tests (deterministic for a seed). Results:
+`docs/scale.md`.

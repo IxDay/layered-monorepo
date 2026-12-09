@@ -133,7 +133,10 @@ pub struct Repo {
     pub files: BTreeMap<String, Oid>,
     pub layers: BTreeMap<String, Layer>,
     pub diags: Vec<Diag>,
+    closures: BTreeMap<String, BTreeSet<String>>,
 }
+
+static EMPTY: BTreeSet<String> = BTreeSet::new();
 
 /// Directory prefix of a layer, with a trailing slash ("" for the root).
 pub fn prefix(id: &str) -> String {
@@ -159,6 +162,7 @@ impl Repo {
             files,
             layers: BTreeMap::new(),
             diags: Vec::new(),
+            closures: BTreeMap::new(),
         };
 
         let ids: Vec<String> = repo
@@ -169,7 +173,8 @@ impl Repo {
                 if p == LAYER_FILE {
                     Some(ROOT.to_string())
                 } else {
-                    p.strip_suffix(&format!("/{LAYER_FILE}"))
+                    p.strip_suffix(LAYER_FILE)
+                        .and_then(|d| d.strip_suffix('/'))
                         .map(str::to_string)
                 }
             })
@@ -192,24 +197,40 @@ impl Repo {
             );
         }
 
+        repo.closures = repo
+            .layers
+            .keys()
+            .map(|id| (id.clone(), repo.compute_closure(id)))
+            .collect();
         repo.validate_configs();
-        let ids: Vec<String> = repo.layers.keys().cloned().collect();
-        for id in ids {
-            let contribs = repo.load_contribs(&id, blobs)?;
-            repo.layers.get_mut(&id).unwrap().contribs = contribs;
-        }
         repo.diags.sort();
         repo.diags.dedup();
         Ok(repo)
     }
 
+    /// Load the contributions of all layers (spec §4). Only `check`, `view`,
+    /// `override` and `rebase` need them.
+    pub fn load_contribs(&mut self, blobs: &mut dyn Blobs) -> Result<()> {
+        let ids: Vec<String> = self.layers.keys().cloned().collect();
+        for id in ids {
+            let contribs = self.layer_contribs(&id, blobs)?;
+            self.layers.get_mut(&id).unwrap().contribs = contribs;
+        }
+        self.diags.sort();
+        self.diags.dedup();
+        Ok(())
+    }
+
     /// The layer that owns `path`: the deepest layer directory above it.
     pub fn owner(&self, path: &str) -> Option<&str> {
-        self.layers
-            .keys()
-            .filter(|id| *id == ROOT || under(path, id))
-            .max_by_key(|id| if *id == ROOT { 0 } else { id.len() })
-            .map(String::as_str)
+        let mut dir = path;
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            if let Some((id, _)) = self.layers.get_key_value(parent) {
+                return Some(id);
+            }
+            dir = parent;
+        }
+        self.layers.get_key_value(ROOT).map(|(id, _)| id.as_str())
     }
 
     /// Own files are the owner's files minus its `.layer/` directory.
@@ -217,7 +238,11 @@ impl Repo {
         path.starts_with(&format!("{}.layer/", prefix(owner)))
     }
 
-    pub fn closure(&self, id: &str) -> BTreeSet<String> {
+    pub fn closure(&self, id: &str) -> &BTreeSet<String> {
+        self.closures.get(id).unwrap_or(&EMPTY)
+    }
+
+    fn compute_closure(&self, id: &str) -> BTreeSet<String> {
         let mut seen = BTreeSet::new();
         let mut stack = vec![id.to_string()];
         while let Some(cur) = stack.pop() {
@@ -267,8 +292,9 @@ impl Repo {
             }
         }
         self.closure(id)
-            .into_iter()
-            .filter(|l| !readonly.contains(l))
+            .iter()
+            .filter(|l| !readonly.contains(*l))
+            .cloned()
             .collect()
     }
 
@@ -356,7 +382,7 @@ impl Repo {
         Ok(owner)
     }
 
-    fn load_contribs(&mut self, id: &str, blobs: &mut dyn Blobs) -> Result<Vec<Contrib>> {
+    fn layer_contribs(&mut self, id: &str, blobs: &mut dyn Blobs) -> Result<Vec<Contrib>> {
         let base = format!("{}.layer/", prefix(id));
         let contrib_file = format!("{base}contrib.toml");
         let tree = format!("{base}tree/");
@@ -383,8 +409,8 @@ impl Repo {
         let mut used = BTreeSet::new();
         let targets: Vec<(String, Oid)> = self
             .files
-            .iter()
-            .filter_map(|(p, oid)| p.strip_prefix(&tree).map(|t| (t.to_string(), oid.clone())))
+            .range(tree.clone()..)
+            .map_while(|(p, oid)| p.strip_prefix(&tree).map(|t| (t.to_string(), oid.clone())))
             .collect();
 
         for (target, oid) in targets {
@@ -497,26 +523,7 @@ impl Repo {
             }
         }
 
-        let mut by_path: BTreeMap<&str, Vec<(&str, &Contrib)>> = BTreeMap::new();
-        for layer in closure.iter().map(|l| &self.layers[l]) {
-            for c in &layer.contribs {
-                by_path.entry(&c.target).or_default().push((&layer.id, c));
-            }
-        }
-        for (path, cands) in by_path {
-            let winner = cands
-                .iter()
-                .find(|(w, _)| cands.iter().all(|(x, _)| x == w || self.above(w, x)));
-            let Some((source, c)) = winner else {
-                let names: Vec<&str> = cands.iter().map(|(l, _)| *l).collect();
-                diags.push(Diag::new(
-                    "E6",
-                    id,
-                    path,
-                    format!("unordered contributions from {}", names.join(", ")),
-                ));
-                continue;
-            };
+        for (path, (source, c)) in self.winners(id, diags) {
             match &c.oid {
                 None => {
                     view.remove(path);
@@ -535,11 +542,40 @@ impl Repo {
         view
     }
 
+    /// The winning contribution for each contributed path of a view (spec
+    /// §4.3 steps 2-4). E6 diagnostics go to `diags`.
+    fn winners(&self, id: &str, diags: &mut Vec<Diag>) -> BTreeMap<&str, (&str, &Contrib)> {
+        let mut by_path: BTreeMap<&str, Vec<(&str, &Contrib)>> = BTreeMap::new();
+        for layer in self.closure(id).iter().map(|l| &self.layers[l]) {
+            for c in &layer.contribs {
+                by_path.entry(&c.target).or_default().push((&layer.id, c));
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (path, cands) in by_path {
+            let winner = cands
+                .iter()
+                .find(|(w, _)| cands.iter().all(|(x, _)| x == w || self.above(w, x)));
+            let Some((source, c)) = winner else {
+                let names: Vec<&str> = cands.iter().map(|(l, _)| *l).collect();
+                diags.push(Diag::new(
+                    "E6",
+                    id,
+                    path,
+                    format!("unordered contributions from {}", names.join(", ")),
+                ));
+                continue;
+            };
+            out.insert(path, (*source, *c));
+        }
+        out
+    }
+
     /// All diagnostics: load-time ones plus E6 from the view of each layer.
     pub fn check(&self) -> Vec<Diag> {
         let mut diags = self.diags.clone();
         for id in self.layers.keys() {
-            self.view(id, &mut diags);
+            self.winners(id, &mut diags);
         }
         diags.sort();
         diags.dedup();

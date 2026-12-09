@@ -196,3 +196,21 @@ fn override_creates_record_and_wins() {
     assert!(!sealed.status.success());
     assert!(String::from_utf8_lossy(&sealed.stderr).contains("E2"));
 }
+
+#[test]
+fn checkout_fills_a_no_checkout_clone() {
+    let (tmp, repo) = fixture();
+    let clone = tmp.path().join("clone");
+    let out = Command::new("git")
+        .args(["clone", "-q", "--no-checkout"])
+        .arg(&repo)
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(layer(&clone, &["checkout", "platform"]).status.success());
+    assert!(clone.join("platform/server.txt").exists());
+    assert!(!clone.join("product").exists());
+    let staged = git(&clone, &["diff", "--cached", "--name-only"]);
+    assert_eq!(stdout(&staged), "", "nothing staged after checkout");
+}

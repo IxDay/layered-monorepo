@@ -70,10 +70,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn load(git: &Git, rev: &str) -> Result<(Repo, impl Blobs)> {
+/// Load layers; with `contribs`, also their contributions (spec §4).
+fn load(git: &Git, rev: &str, contribs: bool) -> Result<(Repo, impl Blobs)> {
     let files = git.ls_tree(rev)?;
     let mut blobs = git.cat_file()?;
-    let repo = Repo::load(files, &mut blobs)?;
+    let mut repo = Repo::load(files, &mut blobs)?;
+    if contribs {
+        repo.load_contribs(&mut blobs)?;
+    }
     Ok((repo, blobs))
 }
 
@@ -81,7 +85,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let git = Git::new(&cli.repo);
     match cli.cmd {
         Cmd::Check => {
-            let (repo, _) = load(&git, &cli.rev)?;
+            let (repo, _) = load(&git, &cli.rev, true)?;
             let diags = repo.check();
             for d in &diags {
                 println!("{d}");
@@ -89,7 +93,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(exit(diags.iter().any(|d| d.is_error())))
         }
         Cmd::View { layer, out } => {
-            let (repo, mut blobs) = load(&git, &cli.rev)?;
+            let (repo, mut blobs) = load(&git, &cli.rev, true)?;
             known(&repo, &layer)?;
             let mut diags = repo.diags.clone();
             let view = repo.view(&layer, &mut diags);
@@ -113,13 +117,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(exit(diags.iter().any(|d| d.is_error())))
         }
         Cmd::Checkout { layer } => {
-            let (repo, _) = load(&git, &cli.rev)?;
+            let (repo, _) = load(&git, &cli.rev, false)?;
             known(&repo, &layer)?;
             let patterns = repo.sparse_patterns(&layer).join("\n") + "\n";
+            // A `clone --no-checkout` has no index: sparse-checkout alone writes no files.
+            let unborn = !git.git_path("index")?.exists();
             git.run_stdin(
                 &["sparse-checkout", "set", "--no-cone", "--stdin"],
                 patterns.as_bytes(),
             )?;
+            if unborn {
+                git.run(&["checkout", "-q"])?;
+            }
             fs::write(git.git_path("layer")?, format!("{layer}\n"))?;
             install_hook(&git)?;
             print!("{patterns}");
@@ -127,14 +136,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Override { path, layer } => {
             let layer = current(&git, layer)?;
-            let (repo, mut blobs) = load(&git, &cli.rev)?;
+            let (repo, mut blobs) = load(&git, &cli.rev, true)?;
             known(&repo, &layer)?;
             override_path(&git, &repo, &mut blobs, &layer, &path)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Rebase { layer } => {
             let layer = current(&git, layer)?;
-            let (repo, mut blobs) = load(&git, &cli.rev)?;
+            let (repo, mut blobs) = load(&git, &cli.rev, true)?;
             known(&repo, &layer)?;
             rebase(&git, &repo, &mut blobs, &layer)
         }
@@ -196,19 +205,25 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     if git.run(&["rev-parse", "--verify", "-q", rev]).is_err() {
         return Ok(ExitCode::SUCCESS);
     }
-    let (repo, _) = load(git, rev)?;
+    let (repo, _) = load(git, rev, false)?;
     known(&repo, layer)?;
     let writable = repo.writable(layer);
-    let mut failed = false;
+    const SHOWN: usize = 20;
+    let mut refused = 0;
     for path in git.staged_paths()? {
         let owner = repo.owner(&path);
         if !owner.is_some_and(|o| writable.contains(o)) {
-            let owner = owner.unwrap_or("no layer");
-            eprintln!("E9\t{layer}\t{path}\tnot writable from {layer} (owned by {owner})");
-            failed = true;
+            if refused < SHOWN {
+                let owner = owner.unwrap_or("no layer");
+                eprintln!("E9\t{layer}\t{path}\tnot writable from {layer} (owned by {owner})");
+            }
+            refused += 1;
         }
     }
-    Ok(exit(failed))
+    if refused > SHOWN {
+        eprintln!("E9\t{layer}\t\t{} more paths not shown", refused - SHOWN);
+    }
+    Ok(exit(refused > 0))
 }
 
 fn contrib_path(git: &Git, layer: &str) -> PathBuf {
