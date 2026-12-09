@@ -1,0 +1,169 @@
+# Layer spec, v0 (draft)
+
+Status: draft for Phase 0. Section numbers are stable; refer to them in
+issues and code (for example "spec §4.3").
+
+## 1. Terms
+
+| Term | Meaning |
+|---|---|
+| Repo | One Git repository. One history for all layers. |
+| Layer | A directory that contains a `LAYER.toml` file. |
+| Layer ID | The repo-relative path of the layer directory, for example `core` or `platform/web`. |
+| Own files | The files under the layer directory, minus the files of nested layers and minus `.layer/`. Each file of the repo is an own file of exactly one layer, or of no layer. |
+| Closure | A layer plus all the layers it includes, recursively. |
+| View | The file tree that a layer sees: the own files of its closure, with the contributions (§4) applied. |
+| Contribution | A file that a higher layer puts at a path that a lower layer owns: a slot fill, a drop-in, an override or a whiteout. |
+
+## 2. Layer file
+
+Each layer has a `LAYER.toml` at its root.
+
+```toml
+# core/LAYER.toml
+include  = []                 # layer IDs. Recursive. No cycles.
+readonly = []                 # subset of include. Edits are refused.
+owners   = ["@core-team"]     # reviewers of the own files
+
+slots    = ["core/branding/logo.txt"]  # paths a higher layer may replace
+dropins  = ["core/conf.d"]             # directories a higher layer may add files to
+sealed   = ["core/LICENSE"]            # paths nobody may override or remove
+```
+
+Rules:
+
+1. All paths in `LAYER.toml` are repo-relative.
+2. `slots`, `dropins` and `sealed` must point into the own files of the
+   layer. A `sealed` entry can be a directory; it then covers all paths
+   below it.
+3. A layer ID in `include` must be a directory with a `LAYER.toml`.
+4. The include graph must have no cycle.
+5. The root directory can have a `LAYER.toml`. Its layer ID is `.`.
+6. The name `.layer` is reserved in each layer directory (§4.1).
+
+## 3. Model A: selection
+
+1. A checkout of layer L contains the own files of each layer in the
+   closure of L. It does not contain the files of nested layers that are
+   not in the closure (each file belongs to one layer, like a Bazel
+   package).
+2. Writable layers = L + the layers in the closure that no `readonly` entry
+   on the include path marks as read-only. If one include path marks a
+   layer read-only, the layer is read-only. (The most restrictive type wins,
+   as in Perforce stream components.)
+3. A commit made from the checkout of L may change only the own files of
+   writable layers, and the `.layer/` directory of L.
+4. Layer order: X is **above** Y if Y is in the closure of X. Two layers
+   are **unordered** if neither is above the other.
+
+## 4. Model B: contributions
+
+### 4.1 Storage
+
+A layer keeps its contributions in a mirror tree in its own directory:
+
+```
+product/.layer/tree/<target path>     # content of a slot fill, drop-in or override
+product/.layer/contrib.toml           # one record per override and whiteout
+```
+
+The contributions are own files of the contributing layer, so they are
+versioned, reviewed by its owners and sparse-checked-out with it.
+
+`contrib.toml`:
+
+```toml
+[[override]]
+path = "core/config.yaml"
+base = "<git blob ID of the lower file when the override was made>"
+
+[[whiteout]]
+path = "core/legacy.txt"
+base = "<git blob ID of the lower file when the whiteout was made>"
+```
+
+The base is a blob ID, not a commit ID, so a history rewrite does not
+break it. The base blob stays reachable in history, so a 3-way merge can
+read it.
+
+### 4.2 Kinds
+
+For each file `.layer/tree/<p>` of layer U, and for each whiteout of U at
+`<p>`: let O be the layer that owns `<p>` (§1). Then:
+
+| Condition, first match wins | Kind | Record in `contrib.toml` |
+|---|---|---|
+| O is not in the closure of U, or O = U | error E1 | |
+| `<p>` is sealed in O | error E2 | |
+| Whiteout entry | whiteout | required |
+| `<p>` is a slot of O | slot fill | none |
+| `<p>` is in a drop-in directory of O and O has no file at `<p>` | drop-in | none |
+| O has a file at `<p>` | override | required, else error E3 |
+| Otherwise | error E4 (no adding files into another layer outside drop-ins) | |
+
+A whiteout of a path that O has no file at is error E5.
+
+### 4.3 Resolution of a view
+
+Build the view of L:
+
+1. Start with the own files of each layer in the closure of L.
+2. For each path, collect the contributions from the layers of the closure.
+3. If two contributions to one path come from unordered layers, error E6.
+4. Otherwise, the contribution of the highest layer wins.
+5. Apply it: whiteout removes the path; the other kinds put the content of
+   `.layer/tree/<p>` at `<p>`.
+6. Drop-in files are listed in name order. Two drop-ins with the same name
+   in one directory are E6 (same path).
+
+### 4.4 Stale contributions
+
+An override or whiteout is **stale** when the current blob of the lower
+file is not its `base`. A stale contribution still applies (the view does
+not change). `layer check` reports it as a warning W1.
+
+`layer rebase` updates a stale override with a 3-way merge:
+`merge(base, current lower, override)`. On success, `base` becomes the
+current lower blob. On a conflict, the content keeps conflict markers and
+`layer check` reports error E7 until a user resolves it. Binary files
+always conflict.
+
+A slot fill is never stale: the lower file is only a default.
+
+## 5. Errors and warnings
+
+| Code | Meaning |
+|---|---|
+| E1 | Contribution to a layer outside the closure, or to the own layer |
+| E2 | Contribution to a sealed path |
+| E3 | Override without a record in `contrib.toml` |
+| E4 | New file in another layer outside a drop-in directory |
+| E5 | Whiteout of a path that does not exist |
+| E6 | Two contributions to one path from unordered layers |
+| E7 | Unresolved conflict after `layer rebase` |
+| E8 | Include cycle, unknown layer ID, or bad `LAYER.toml` |
+| E9 | Commit changes a file that is not writable in this checkout (§3.3) |
+| W1 | Stale override or whiteout |
+
+## 6. Commands (Phase 1 CLI)
+
+| Command | Does |
+|---|---|
+| `layer check [<layer>]` | Validate all layer files and contributions. Exit code 1 on any E code. |
+| `layer view <layer> --out <dir>` | Write the resolved view to a directory (read-only export, for builds). |
+| `layer checkout <layer>` | Set Git sparse-checkout to the closure of the layer and record the layer in `.git/layer`. |
+| `layer override <path>` | Copy a lower file into `.layer/tree/` of the current layer and add its record. |
+| `layer rebase` | 3-way merge each stale override (§4.4). |
+| `layer hook pre-commit` | Refuse a commit with E9. |
+
+## 7. Known limits of v0
+
+1. A Phase-1 checkout shows each file at its real path. Contributions are
+   visible in a `layer view` export, not in the working tree. A live view
+   with write-back needs Phase 2 (Josh) or Phase 3 (jj).
+2. A sparse checkout hides files but does not protect them. Secret layers
+   need server-side read control.
+3. Nested layers that are not in the closure need non-cone sparse patterns,
+   which are slower on big repos.
+4. Two layers that change parts of one file: not supported. Use a drop-in
+   directory instead.

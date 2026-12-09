@@ -1,0 +1,8 @@
+core/LAYER.toml	core	own
+core/LICENSE	core	own
+core/branding/logo.txt	core	own
+core/conf.d/10-core.conf	core	own
+core/config.yaml	platform	override	stale
+core/legacy.txt	core	own
+platform/LAYER.toml	platform	own
+platform/server.txt	platform	own

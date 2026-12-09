@@ -1,0 +1,12 @@
+core/LAYER.toml	core	own
+core/LICENSE	core	own
+core/branding/logo.txt	product	slot
+core/conf.d/10-core.conf	core	own
+core/conf.d/20-product.conf	product	dropin
+core/config.yaml	platform	override	stale
+platform/LAYER.toml	platform	own
+platform/server.txt	platform	own
+platform/web/LAYER.toml	platform/web	own
+platform/web/app.txt	platform/web	own
+product/LAYER.toml	product	own
+product/main.txt	product	own
