@@ -582,6 +582,44 @@ impl Repo {
         diags
     }
 
+    /// Josh filter for the closure of a layer (spec §3.1). With `overlay`,
+    /// contributed paths are cut from their owner and mapped from
+    /// `.layer/tree/`, so each output path has one source. E6 goes to `diags`.
+    pub fn josh_filter(&self, id: &str, overlay: bool, diags: &mut Vec<Diag>) -> Result<String> {
+        let mut maps = Vec::new();
+        let mut cut: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        if overlay {
+            for (path, (source, c)) in self.winners(id, diags) {
+                let path = josh_path(path)?;
+                cut.entry(self.owner(path).unwrap()).or_default().push(path);
+                if c.kind != Kind::Whiteout {
+                    maps.push(format!("::{path}={}.layer/tree/{path}", prefix(source)));
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        for lid in self.closure(id) {
+            let pre = prefix(josh_path(lid)?);
+            let mut excl = vec![format!("::{pre}.layer/")];
+            for n in self.layers.keys() {
+                if n != lid && (lid == ROOT || under(n, lid)) {
+                    excl.push(format!("::{}/", josh_path(n)?));
+                }
+            }
+            for p in cut.get(lid.as_str()).into_iter().flatten() {
+                excl.push(format!("::{p}"));
+            }
+            let select = if lid == ROOT {
+                String::new()
+            } else {
+                format!("::{pre}")
+            };
+            parts.push(format!("{select}:exclude[{}]", excl.join(",")));
+        }
+        parts.extend(maps);
+        Ok(format!(":[{}]", parts.join(",")))
+    }
+
     /// Non-cone sparse-checkout patterns for the closure of a layer (spec §3.1).
     pub fn sparse_patterns(&self, id: &str) -> Vec<String> {
         let closure = self.closure(id);
@@ -608,6 +646,16 @@ impl Repo {
         rules.sort();
         rules.into_iter().map(|(_, r)| r).collect()
     }
+}
+
+/// Josh filter syntax reserves these characters; generated filters do not quote.
+fn josh_path(path: &str) -> Result<&str> {
+    if path.contains([
+        ':', ',', '[', ']', '=', '"', '*', ' ', '\n', '(', ')', '<', '>', '$', '#', '~', '+',
+    ]) {
+        anyhow::bail!("path {path:?} needs quoting in a Josh filter, not supported");
+    }
+    Ok(path)
 }
 
 pub fn has_conflict_markers(content: &[u8]) -> bool {

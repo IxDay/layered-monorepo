@@ -171,3 +171,30 @@ fn nested_layer_and_root_patterns() {
     assert_eq!(r.owner("a/b/f"), Some("a/b"));
     assert_eq!(r.owner("README"), Some("."));
 }
+
+#[test]
+fn josh_filter_root_and_nested_layers() {
+    let r = repo(&[
+        ("LAYER.toml", ""),
+        ("a/LAYER.toml", "include = [\"a/b/c\"]"),
+        ("a/b/LAYER.toml", ""),
+        ("a/b/c/LAYER.toml", ""),
+        ("x/LAYER.toml", "include = [\".\"]"),
+    ]);
+    let mut diags = Vec::new();
+    assert_eq!(
+        r.josh_filter("a", false, &mut diags).unwrap(),
+        ":[::a/:exclude[::a/.layer/,::a/b/,::a/b/c/],::a/b/c/:exclude[::a/b/c/.layer/]]"
+    );
+    assert_eq!(
+        r.josh_filter("x", false, &mut diags).unwrap(),
+        ":[:exclude[::.layer/,::a/,::a/b/,::a/b/c/,::x/],::x/:exclude[::x/.layer/]]"
+    );
+    assert!(diags.is_empty());
+}
+
+#[test]
+fn josh_filter_rejects_reserved_characters() {
+    let r = repo(&[("a b/LAYER.toml", "")]);
+    assert!(r.josh_filter("a b", false, &mut Vec::new()).is_err());
+}
