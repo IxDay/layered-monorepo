@@ -1,0 +1,103 @@
+# Jujutsu: A Git-compatible DVCS that is both simple and powerful https://github.com/martinvonz/jj 2023-08-01T05:53:03.000Z points 673
+
+[mcqueenjordan replies=0] Oh wow, this looks really promising. I've been playing with a homegrown centralized VCS client and server project, aimed at basically being the VCS host for monorepos, and this looks like a much better foundation for the VCS layer.
+
+[teleforce replies=1] Jujutsu started as author's personal project and now author's full-time project at Google. It's presented at Git Merge 2022: Jujutsu: A Git-Compatible VCS - Git Merge 2022: Video:  https://youtu.be/bx_LGilOuE4  Slides:  https://docs.google.com/presentation/d/1F8j9_UOOSGUN9MvHxPZX... 
+
+[gyulai replies=0] I had to choose a VCS for a project a year ago.  At that point jujutsu looked extremely promising but immature.  It's great to see that so much progress has been made.  I can't wait to give it another go, the next time I get to choose a VCS for something.  Innovation in this space is desperately needed.
+
+[zelphirkalt replies=1] I would say "What a weird name for a VCS. Whether that will work ...", but then I have to remind myself of the dictionary meaning of "git". So who knows. Maybe we will be adopting all kinds of martial arts terminology. For example: "I use Karate to manage my code. I divide everything using chops. When a kata is done, ..."
+
+[seertaak replies=0] I'm definitely going to try this, looks really sweet.
+
+[shandor replies=0] The automatic rebase and  jj diffedit  sound very nice addition to some of my most-used git workflows. Looks very interesting, will definitely have to give this a deeper try.
+
+[mcluck replies=2] Looks really cool! One thing I'm not clear on from the docs: does it support ignoring changes to some files for "real" commits? For example, a repo at work has a file used for mocking up feature flags. The file is tracked but it's encouraged to edit it when testing things, just don't commit your changes. If I'm not mistaken, I'd have to remember to undo changes to that file before "describing" the commit. Is that right?
+
+[geenat replies=3] Explain how does it handle large binary files? (the UX around this is the shortcoming of all current DVCS..)
+
+[gautamcgoel replies=2] I am certainly no expert in version control systems, but I've gotta say that it's really wonderful to see a project that builds on the algorithmic and cultural successes of Git but with a simplified and modernized approach. The reason that Git took over the open-source world is two-fold: first, it was adopted by Linux, which ended up being the most influential OSS project of all time. Second, the Git model, which is distributed and egalitarian at its core, is a natural model for a fast-paced, globally distributed community of developers. These are both reasons to appreciate Git, but they do not imply that Git is the final word in version control. I'm excited to see innovation in this space!
+
+[pxc replies=1] This Git-compatibility-first approach makes Jujutsu seem like a stronger contender to replace Git than I've seen so far. I'm curious about its management of conflicts. I know that pmeunier has taken a lot of care to formally work out a theory of patches to drive Pijul, and that unsound or problematic notions of patches/conflicts can lead to serious problems— they say that's what led to all the performance problems with Darcs, right? I'd love if the comparison page on the repo wiki gave a little more detail than that Pijul's handling of conflicts seems 'similar'.
+
+[vesinisa replies=2] This looks promising. One question I had after reading about its git compatibility is that they seem mostly focused on the use case where a Jujutsu user accesses a git repository (hosted by e.g. GitHub) with jj. But does it support the converse way of working, i.e. accessing a native Jujutsu repository with git? I ask this because most developers are already quite familiar with the git CLI so in production use one would probably see developers co-working with jj and git in the same codebase. Or would the realistic production scenario be always using git (as opposed to native Jujutsu database) as the backing storage to allow accessing both with git and jj CLIs?
+
+[toomim replies=0] > The working copy is automatically committed. Thank goodness.  This has been needed for a long time. Props to the author Martin for investing himself in creating elegance!
+
+[ocharles replies=3] Nice to see this posted here. I switched over to it about 2-3 weeks ago, and I haven't looked back. It took a lot of mental rewiring, but I really enjoy the workflow `jj` provides. There's no longer a time to think about what's being committed, because all file changes automatically amend the working copy commit. Of course, sometimes you don't want this, so you have things like the ability to split a commit into two, moving commits, etc. But having _everything_ operate on commits is really nice! Other niceities that I like: - `jj log` is awesome for getting an overview of all your branches. If, like me, you have a lot of work in progress at once, this provides a great map - Conflict resolution is really cool, as you can partially resolve conflicts, and then switch branches. Conflicts are also tracked specially, but I haven't done too much with this yet. - The abbreviated changeset ids ar
+
+[roytam87 replies=1] ... so a Jujutsu Kaisen begins if getting a commit conflict?
+
+[baq replies=1] Related DVCS:  https://pijul.org/  I need to try it out at $WORK since constant rebasing on a busy repo with a hundred or so committers is not fun.
+
+[awestroke replies=7] "working copy is automatically committed" seems like a good idea at first glance, but there are many situations where this is not a good idea: - when new artefact files are added and you have not yet added them to .gitignore, they'll be automatically committed - when you have added ignored files in one branch and switch to another branch, the files will still be in your working copy but not listed in your .gitignore file, and would then be automatically committed - staging only some files and comitting is much easier than splitting a commit after the fact
+
+[Certhas replies=0] This looks incredibly good to me. The working copy as "commit being worked on right now" is a much simpler data structure than the "working copy + stash + staging area" of git. I really hope this succeeds... VSC support would be a great start...
+
+[jimsimmons replies=1] This project is a great example of subliminal marketing. It is less apparent now but still, the repeated flex of “Google”, 20% project etc when no typical reader would assume them is classic corporate charlatanry. Shame because I like the project otherwise
+
+[contctlink replies=0] I thought it was about UFC for a sec :)
+
+[anentropic replies=1] I was expecting to be meh, but by halfway through the readme I was thinking "this actually sounds great!"
+
+[e12e replies=1] Looks interesting. Unfortunately doesn't support signing commits - apparently it's possible via "jj export" and using classical git:  https://github.com/martinvonz/jj/issues/58#issuecomment-1247... 
+
+[k__ replies=1] Do I understand this correctly? This is some kind of background process that automatically commits any changes you make. You can use the CLI to check what it did and if you want to modify the auto commits.
+
+[psd1 replies=3] The tool looks great; I have a hurdle to overcome with the name. I'm long accustomed to spelling it, in English, as Jujitsu. I've also seen Jiu-jitsu. "jutsu" is much less common, IME. Is there such thing as canonical Romanisation of Nipponese? I can deal with a project being "wrong" better than not knowing which of us is wrong.
+
+[stared replies=0] As I see, it is both a DVCS and a meta-DVCS.
+
+[proto_lambda replies=2] This looks really cool, I'll try it out on some of my repos to get a feel for it. Too bad support/discussion happens entirely on Discord.
+
+[ephaeton replies=5] my initial reaction, half OT: Ooof, random "ASCII" (actually: Unicode) art & dev-chosen colors, my bane of the "modern" CLI applications. That drawing you like? Doesn't work for me, give me the raw output please. Those colors you love? Aside of red-green weakness being the most dominant factor, what you're really doing is trying to set things apart, connotating color with semantics as well. It's nice this works fine on your white-on-black terminal. Have you tried this on a white-on-firebrick terminal? Yellow-on-green? Or anything else than _your_ "normative" setup? Man ... Also not sure the information presented is adequate. E.g. consider commit 76(2941318ee1) - jj makes it look like that was committed to that repository, while it was done to another. The git presentation looks more spot-on (for that particular commit, while the rest of the display is just a mess - ASCII art that does no
+
+[forrestthewoods replies=0] Fascinating. How does it handle very large repos and binary files? I want petabyte scale history and terabyte scale sparse clones. Alternatively, why use this over Git? I read the differences but feel like I’m missing a higher level difference. What problems does this solve that Git/Hg don’t solve already? What was the inspiration for starting the project?
+
+[josephg replies=3] > If an operation results in conflicts, information about those conflicts will be recorded in the commit(s). The operation will succeed. You can then resolve the conflicts later. I’m really glad people are trying this out. I’ve spent the last decade or so playing with collaborative editing algorithms. Ideally I’d like tools like git to eventually be replaced by CRDT based approaches. CRDTs would let us use the same tools to do pair programming. CRDTs also handle complex merges better (no self-conflicts like you can get with git). And they’re generally a more powerful model. One problem with all modern text CRDTs (that I know of) is that they do automatic conflict-free resolution of concurrent edits. But when we collaborate offline on code, we usually  want  conflicts to show up and be resolved by hand. CRDTs should be able to handle that no problem - they have more information about the 
+
+[OJFord replies=2] I'm semi-sold on the idea of everything always being a commit, and lighter weight editing of those commits & structure, it sounds good. Except: 1. Not until I run some jj command? It's kind of begging for a 'jjd' isn't it? Or if you use an IDE you'd want/need it to be not just saving but doing some kind of 'jj nop'. 2. I haven't looked more into it than the readme, but that at least doesn't discuss (and I think it's important) withholding commits from the remote(s)? If everything's always(ish) committed, I've lost some control of untracked files or unstaged or locally stashed changes that I now need at the point of pushing; to mark those commits 'private' or something. I assume it does exist, and I'll look for it when I make time to play with it, but I find it slightly concerning (for how good it will be, or how important it's considered to be) that it's not more prominently discussed.
+
+[ctafur replies=1] I just find another alternative to Git called Grace. It's made by a Microsoft employee with F#.
+
+[malkosta replies=0] Very impressive! Special congrats for not bloating the title with "in Rust"
+
+[derealized replies=1] It's nice to have alternatives and maybe I have Stockholm Syndrome about this topic, but isn't git's complexity inherent to the area?
+
+[Manjuuu replies=1] I've just started looking into this, and since this seems to be doing a few automatic rebases under the hood, I wonder how this behave if commits get randomly pushed to origin. For git is always obvious when you are about to amend/overwrite a pushed HEAD and you can push forcefully only explicitly. Edit: anonymous branches are destined to be pushed remotely (to be reviewed and merged) and there is no local merge as far as I can tell, you can name these branches but no "merge back to development branch once done". Completely different workflow, having the ability to merge or "collapse" the anonymous branch to its parent would be nice, when you don't really need to push your feature branches anywhere.
+
+[miah_ replies=2] Oh its from Google? Eh. Pass. It will either be killed in 5 years, or be pitted against Git in an attempt to take over the community.
+
+[Groxx replies=1] > safe replication via rsync, Dropbox, or distributed file system  Neat.  I've been leaning more and more towards systems that are dumb-sync-friendly because I can throw them anywhere with anything and they  just work .  Always glad to see new things doing this!
+
+[9dev replies=11] I haven't really used git on the command line for years now, except for some special cases. In my daily usage, I rely on the built-in IDE integration (IntelliJ, FWIW), and I don't understand why anyone would put up with doing it manually. I can do partial commits by selecting individual lines right in my editor. I can view all branches, merge them, cherry-pick from them, commit stuff or amend it, pull updates, edit tags - everything at once, with keyboard shortcuts. Apparently, I'm in the minority here (also considering all the talk about git being such an essential skill that  real  programmers can issue commands blindfold). Why is that?
+
+[dilap replies=0] Extremely cool looking project which I would love to try, alas I am blocked by the lack of git-lfs support, for now  https://github.com/martinvonz/jj/issues/80 
+
+[Double_a_92 replies=1] I never understand such projects... How is git hard, especially compared to the complexity of most things that you would even commit to your git repository?
+
+[ChrisArchitect replies=0] Some more discussion a year ago:  https://news.ycombinator.com/item?id=30398662  Anything new in the project?
+
+[glencbz replies=0] I've been using jj daily for close to a year and without a doubt, it blows the Git UX out of the water. I'm very particular about breaking up my changes into atomic commits, so a killer feature for me is automatic rebasing. Since conflicts can be recorded in commits, you never have to stop a rebase to fix conflicts like you do in Git and Mercurial - history operations work exactly the way a human would expect. Modify a commit? Delete it altogether? jj just automatically rebases all of the descendants for you (and yes, it handles multiple children like Mercurial evolve and unlike Git rebase). On top of this is a great set of primitives for manipulating commit history - `jj move|restore` to move|copy changes from one commit to another, `jj split` to break up commits, `jj rebase` to move commits around. _Everything_ is inside commit history (no "worktree", no "index"), so one set of command
+
+[predictabl3 replies=0] I'm thrilled to see the comments here. Jujube is a gem, an absolute gem. Ive never felt so empowered or fearless to make changes in a git repo, and never more confident that it would be really hard to lose work, unlike with git.
+
+[kccqzy replies=1] Has anyone tried both this and Sapling?  https://engineering.fb.com/2022/11/15/open-source/sapling-so...  Both of these are on my TODO lists but haven't had time to try them yet.
+
+[ctenb replies=1] Does anyone have experience with large repo's of say, 100 GB? Does jj incur performance penalty's compared to native git?
+
+[bedros replies=1] what's the advantage of native backend compared to git repo backend?
+
+[pyrelight replies=1] Why/how did Git's UX become so bad?
+
+[eviks replies=1] Is there any good GUI client supporting this?
+
+[rcme replies=1] This seems like a really unnecessary amount of overhead. With build times often taking multiple minutes, being able to multi-task is essential. I often work on two things at once. That seems difficult / impossible with this.
+
+[trowaway344988 replies=0] What sourcery is that? 
+It highlights the first character(s) of the hash! Does [git log] have that?
+I think too much hash looks noisy. All I could find was:     $ git rev-parse --short=4 HEAD
+  8f60  
+
+[frizlab replies=0] > I (Martin von Zweigbergk) have almost exclusively used `jj` to develop the project itself since early January 2021. I haven't had to re-clone from source (I don't think I've even had to restore from backup). WTF?? Me neither on none of my git project. Ever. So what? I’m a git genius??
+The truth is I don’t even understand how one can reach a point where re-cloning a (git) repo is needed: git can always reset --hard and it has never ever failed for me, even during complicated interactive rebase and co.

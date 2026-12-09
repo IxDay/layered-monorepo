@@ -1,0 +1,163 @@
+# Layered monorepo: plan
+
+Date: 2026-12-04. Sources: `research/jj/`, `research/google/`,
+`research/ecosystem/`. Each claim below is backed by a link in those notes.
+
+## 1. Goal
+
+One repository, shaped as a tree of layers. A developer checks out one layer
+(or a few) and works as if it were a small repo. A change that spans several
+layers stays one atomic commit.
+
+## 2. Decide first: what is a "layer"?
+
+The research gives two different models. The plan depends on the choice.
+
+| Model | Meaning | Prior art |
+|---|---|---|
+| **A. Partition** (recommended start) | A layer is a subtree (path prefix). Layers can include other layers (`core` ⊂ `platform` ⊂ `product`). Checkout of layer L = L + the layers it includes. | Sapling sparse profiles with `%include`, Perforce stream components, Josh workspaces, Bazel packages and visibility |
+| **B. Overlay** | A higher layer overrides files of a lower layer at the same path (like OCI or OverlayFS). | Perforce `+` view lines, Josh `:[..]` composition, EdenFS overlay (local edits only). No VCS stacks versioned layers like OCI. |
+
+Decision (2026-12-04): both. A first, then B on top of A. Model B has no
+tested prior art as a versioned feature, so it gets its own design:
+
+- **Content-agnostic.** The VCS cannot know the file type, so B is one
+  generic mechanism for any bytes.
+- **Extension points at path level (decided 2026-12-04).** A lower layer
+  declares in its `LAYER.toml`:
+  - `slots`: paths a higher layer is expected to replace. The lower file is
+    a default. A replacement is a planned override: no stale alarm.
+  - `dropins`: directories where each layer adds its own files (union, like
+    `conf.d/`). Two layers adding the same file name is an error. Order by
+    file name (`10-x`, `20-y`), as systemd does.
+  - `sealed`: paths that no higher layer may override or whiteout.
+  Paths with none of these marks take the explicit copy-on-write rules below.
+- **Explicit copy-on-write.** An edit to a lower layer's file goes to that
+  layer (reviewed by its OWNERS). An override is created only on purpose
+  (`layer override <path>`), so no fork happens by accident.
+- **Each override records its base.** An override is `(lower path, base
+  commit, content)`. The diff from base to content is the patch, so the
+  copy model and the patch model are the same data.
+- **Stale override = 3-way merge.** When the lower file changes, rebase the
+  override: merge(base, new lower, override). Text merges as usual. Binary
+  files give a conflict. Store conflicts as first-class objects (jj model),
+  so a stale override never blocks a checkout.
+- **Deletes are whiteouts** with the same base record (OCI `.wh.` idea).
+- **Order:** the higher layer in the include chain wins. Two overrides of
+  one path at the same level is an error.
+
+## 3. Design principles taken from the research
+
+1. **One history, one commit number.** A layer is a path prefix, not a repo.
+   Cross-layer changes stay atomic. (Piper; Jaspan 2018: visibility is the
+   top benefit of a monorepo.)
+2. **The layer spec is a versioned file in the tree**, not server state.
+   (Sapling profiles, Josh `workspace.josh`. Perforce keeps specs on the
+   server, and that is its main weakness.)
+3. **Layers compose by include.** A layer spec can include other specs.
+   (Sapling `%include`, Perforce components, west recursive imports.)
+4. **Checkout costs O(edits), not O(layer).** The final form is a base
+   snapshot plus an overlay of local edits. (CitC, EdenFS, jj at Google.)
+5. **Ownership and visibility are text files.** OWNERS per directory for
+   write control. Build visibility rules stop a lower layer from depending on
+   a higher one. (Google OWNERS, Bazel visibility.)
+6. **CI always sees the whole tree.** Affected layers come from the
+   dependency graph, not from what one developer checked out. (TAP,
+   bazel-diff, Nx affected.)
+
+## 4. Phases
+
+Each phase ends with a demo and a go/no-go. Stop after any phase if it is
+good enough.
+
+### Phase 0: Model and spec (1-2 days)
+
+- Write `spec/layers.md`: layer file format, include rules, conflict rule
+  (last wins or first wins), read-only vs writable includes.
+- Draft format (to iterate on):
+
+  ```toml
+  # layers/platform/LAYER.toml
+  name     = "platform"
+  paths    = ["platform/"]
+  include  = ["core"]          # other layers, recursive, no cycles
+  readonly = ["core"]          # mounted, edits refused at commit
+  owners   = ["@platform-team"]
+  ```
+- Build a small test monorepo (`fixtures/`) with 3-4 layers and some
+  history, to use in every phase.
+
+### Phase 1: Plain Git prototype (about 1 week). Cheapest path.
+
+A small CLI (`layer checkout <name>`) that:
+
+1. Resolves the include graph of `LAYER.toml` files.
+2. Runs `git clone --filter=blob:none --sparse` and
+   `git sparse-checkout set --cone <paths>`, then turns on sparse index.
+   (This is the Scalar setup, with the missing `%include` added on top.)
+3. Adds a pre-commit / pre-push check that refuses edits to read-only layers
+   and to paths outside the checkout.
+
+Gives: separate checkout per layer, one history, works with any Git host.
+Does not give: a per-layer history (`git log` still shows the whole repo) or
+path remapping (the layer stays at its real path).
+
+### Phase 2: Per-layer repos with Josh (about 1 week)
+
+- Run `josh-proxy` in front of the fixture repo.
+- Generate one `workspace.josh` (or filter `:/path`) per layer from the
+  `LAYER.toml` files.
+- Test: clone a layer as its own repo with its own history, push a change,
+  and check that it lands in the monorepo. Test a cross-layer change.
+- Measure the filter cost on a repo of real size. Josh publishes no
+  benchmarks, so this measurement is the main unknown.
+
+Gives: a layer looks like a normal small Git repo, with history and remapped
+paths, for plain Git clients.
+Risks: adding a mapping needs a server-side commit. Mapping changes create
+synthetic merges. Josh is a small project.
+
+### Phase 3: jj-native layers (2-4 weeks, only if Phases 1-2 fall short)
+
+- Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
+  `LAYER.toml` and builds the checkout set, with path remapping.
+- Store the active layer set in the operation log, as the jj "Sparse
+  Patterns v2" design proposes. Switching layers then becomes undoable.
+- Talk to jj maintainers early. Sparse v2 path remapping is unfinished
+  upstream, and Google needs it too. Upstream work could serve both.
+
+Gives: change IDs across layers, first-class conflicts, undo of layer
+switches.
+
+### Phase 4: Server and virtual file system (months, only at large scale)
+
+- A VFS (FUSE / NFS) that shows a base snapshot plus local edits, like CitC
+  and EdenFS. Checkout becomes "move the base pointer".
+- A server that keeps commits and op heads, with per-path read ACLs.
+- Do this only when Phase 1-3 checkouts become too slow. Neither Meta nor
+  Google supports its VFS outside the company.
+
+## 5. Open questions
+
+1. ~~Model A or model B?~~ Both, A first (section 2). Open: where is the
+   override record stored (a file next to the copy, or VCS metadata)?
+2. Must a layer checkout show the layer at the root (remapping), or is its
+   real path fine? Remapping needs Josh (Phase 2) or jj (Phase 3).
+3. Must some layers be secret? A secret layer needs server-side read ACLs,
+   and a Phase-1 sparse checkout does not hide anything.
+4. Target scale: number of files, commits per day, developers. This decides
+   whether Phase 4 is ever needed.
+5. Git compatibility: must GitHub and plain `git` keep working? If yes,
+   Phases 1-2 are the main path and jj is an optional client.
+
+## 6. Where to read more
+
+| Topic | File |
+|---|---|
+| jj backends, working copy, sparse v2, op log, Google's use | `research/jj/README.md` |
+| HN / lobste.rs / GitHub threads about jj | `research/jj/discussions.md` |
+| Piper, CitC, OWNERS, Fig, TAP, Copybara, Perforce views | `research/google/README.md` |
+| Papers (Jaspan 2018, Henderson 2017, Spanner...) | `research/google/papers/` |
+| Sapling, EdenFS, Scalar, Josh, splitters, Pijul, Perforce streams | `research/ecosystem/README.md` |
+| Comparison table and top-3 prior art | `research/ecosystem/README.md` §6-7 |
+| Saved source pages (jj design docs, Josh docs, EdenFS docs) | `research/*/raw/` |

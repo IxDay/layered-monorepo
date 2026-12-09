@@ -1,0 +1,206 @@
+Jujutsu at Google
+Architecture and future plans
+Introduction
+●   Currently in “open beta” state
+     ○   Anyone can use it
+     ○   ~900 users and growing quickly
+●   Linux-only GA planned for early 2026
+     ○   We will then start moving Fig (our Mercurial integration) users over
+●   Available through our web-based IDE Cider and the CLI
+●   10-15 people contributing
+●   Git hosting is a separate server but also uses jj-lib
+     ○   Will mostly ignore this service in this talk
+Client overview
+●   Custom backends for everything (commits, operations, working copy, etc.)
+●   Many custom commands
+●   Using existing extension points – currently no patches
+●   Built using Blaze (internal Bazel), not Cargo
+●   Linux is the only supported OS so far
+     ○   Need to figure out build and authentication on Mac and Windows
+Commit cloud
+●   Commits from all users are stored in a central database
+●   Commits are uploaded transparently, in the background
+●   Repos are also stored in database
+     ○   A repo is basically a repo ID and a set of current op heads
+     ○   Users can have multiple repos
+     ○   Repos can have multiple workspaces
+●   As usual, the current operation has a set of visible heads
+     ○   All ancestors are implicitly visible, i.e. usually hundreds of millions of commits
+     ○   But default log revset hides them
+Piper intro
+●   Piper is Google’s centralized VCS
+●   Similar to Perforce
+●   Changes are called changelists or CLs
+     ○   Given a sequence number
+●   CLs come in two flavors:
+     ○   Submitted CLs (“merged” in GitHub-speak) are immutable and ordered
+     ○   Pending CLs are mutable and unordered
+●   When a pending CL is submitted, a new submitted CL number is created
+     ○   With a link to the pending CL in its description
+●   Does not support branching in version space
+●   Branches are modeled by copying a subset of files to a branches/<branch
+    name> directory
+VFS integration
+●   Our VFS is called CitC (Clients in the Cloud)
+     ○   As the name suggests, CitC workspaces are distributed
+     ○   Current implementation is too tied to internal infra, but we may consider an OSS version later
+●   Makes entire Piper or Git repo (lazily) available where mounted
+●   A workspace exposes baseline + overlay
+●   Baseline is state at a submitted Piper CL
+     ○   Maybe one day it can be a commit
+●   Overlay is files the user has modified
+●   Custom WorkingCopy implementation
+     ○   snapshot() asks VFS for baseline CL and overlay files
+     ○   check_out() tells VFS to update baseline (if necessary)
+   Architecture overview
+                                    HTTP
+
+
+              Cloud IDE                        Cloud IDE
+               Browser                          Server
+                                    gRPC Web
+                                    (HTTP)
+                                                               RPC
+                                               JJ Server
+               JJ CLI                                                Database
+                                               (with jj-lib)
+                   gRPC/UDS         gRPC/TCP          RPC                  RPC
+File system
+                                                               RPC
+calls + RPC
+              JJ Daemon                           Piper              JJ Indexer
+                              RPC
+
+                              RPC
+                VFS
+                                               VFS Server
+               Daemon
+Custom commands
+●   Three most used commands:
+     ○   jj piper sync to rebase to the latest submitted CL
+     ○   jj piper upload to create pending CLs from commits
+     ○   jj piper patch to create commits from pending CLs
+●   Some other commands:
+     ○   jj piper mail to send CLs for review
+     ○   jj piper submit to submit (“merge”) CLs, including chains/graphs
+     ○   jj piper citc init to create a new repo and CitC workspace
+     ○   jj piper citc workspace add to create another CitC workspace for the repo
+     ○   jj piper cls rollback to create a rollback (revert) CL
+     ○   jj piper repo list to list your repos
+●   Many of these have default shortcuts (e.g. jj sync/upload/patch)
+Code review management
+●   cl/123 bookmarks used for linking a commit to a pending Piper CL
+●   jj piper upload creates both cl/123 and cl/123@piper pointing to
+    the uploaded commit
+●   cl/123@piper points to last seen state in Piper (per repo!)
+     ○   Passed to server on subsequent upload to do 3-way merge with remote changes
+     ○   Similarly, jj piper patch will result in divergence if cl/123 has changes compared to
+         cl/123@piper
+●   jj split putting cl/123 on the second commit is a common complaint
+Server
+●   The server exposes two services:
+     ○   One low-level service for CLI
+     ○   One high-level service for Cloud IDE
+●   The low-level service is mostly 1:1 with the backend methods
+     ○   Also has a batch-write method
+     ○   Can evaluate revset queries
+     ○   Returned commits contain some additional information:
+          ■ Submitted CL number
+          ■ Mutable ancestors
+          ■ Modified files
+●   The high-level service exposes command-like operations
+     ○   Includes snapshotting the CitC workspace before and updating it afterwards
+     ○   The Cloud IDE writes files directly to CitC workspace before calling us
+Local daemon
+●   The CLI proxies all requests via a local daemon
+     ○   Optimization: avoids connection and object-fetching latencies to Cloud on all CLI invocations
+     ○   Runs as a user service
+●   Writes:
+     ○   Hashes the object and responds immediately
+     ○   Caches the object
+     ○   Batches multiple requests, while considering dependencies
+     ○   Keeps an on-disk log of outbound requests, in case of daemon restarts
+●   Reads:
+     ○   Caches the object
+     ○   Prefetches related objects (e.g. the mutable commits reachable from an operation)
+Index backend
+●   Supports lookup by commit ID prefix among all commits
+●   Supports lookup by change ID prefix among visible commits
+●   cl/123 can be used for looking up submitted CL
+●   Custom revset functions, such as:
+     ○   green(<project>): last submitted commit that passed <project>’s CI
+     ○   lgtm(): commits in current repo with approved review
+●   revsets.short-prefixes means that we avoid many server requests
+Revset engine
+●   Custom index implementation => custom revset engine
+●   Optimizations for our repo shape:
+     ○   Very long and linear mainline
+     ○   A few small subgraphs of mutable commits off of mainline
+●   Revset engine treats mainline and non-mainline mostly separate
+●   Mainline commits are keyed by generation number
+     ○   There may be gaps in the CL numbers but the generation numbers are dense
+●   Non-mainline subgraphs are assumed to be small enough to be fully read into
+    memory
+Revset engine
+●   Ranges of mainline commits with associated conditions
+     ○   E.g. cl/100::cl/200 is represented by something like “mainline range in generation range
+         [60,130) filtered by constant true”
+●   Part of evaluation can run on client
+     ○   Example: ..@ & immutable() can be determined to be non-empty (they both have long
+         mainline ranges)
+     ○   Example: bisect(cl/100::cl/200) only needs to request midpoint CL from server (by
+         generation number)
+●   Queries like files() or mine() are not just topological
+     ○   Mainline part evaluated server-side using database index
+          ■ Results streamed back
+     ○   Non-mainline subgraphs evaluated locally (which can also be on the server)
+     ○   Both results combined locally
+Custom templates
+●   daemon_unflushed_for() -> Integer: How many seconds this commit
+    has been waiting in the local daemon
+    ○   Used for displaying “(backing up to cloud…)” and “(still not backed up to cloud)” messages in
+        the log
+●   submitted_change_number() -> Integer: The submitted CL if
+    submitted
+    ○   Fetched from the daemon, bypassing the commit backend
+●   submitted_as() -> Integer: The submitted CL number if the
+    associated CL was submitted
+●   has_unresolved_comments() -> Boolean: Whether the associated CL
+    has unresolved comments
+Cog (Git integration)
+●   Google has internal Git hosting and review called Git-on-Borg (Borg ≈
+    Kubernetes) and Gerrit-on-Borg
+●   The Cog project aims to provide a similar experience as in Piper
+     ○   E.g. VFS and Cloud IDE
+●   Migration to jj-lib on the server started in Oct 2024
+     ○   CLI support may come later
+●   Almost the same database schema as Piper backend
+●   Mostly separate server (except for jj-lib)
+     ○   We aim to converge the two server
+Internal feedback
+●   Overall mostly positive
+●   What’s positive:
+     ○   Speed (compared to Fig/Mercurial)
+     ○   First-class conflicts
+     ○   Powerful history-editing
+     ○   Good merge support (Fig/Mercurial supports only 2 parents, and no evil merges)
+     ○   Commit cloud (though I think people will realize this more later)
+     ○   Undo support
+●   Biggest pain points:
+     ○   Getting used to working-copy-as-commit and edit vs. new/squash
+     ○   Copies/renames
+     ○   Format only modified lines
+     ○   jj split leaves bookmark on second commit
+Future plans
+●   Reach Piper GA (Q1 2026?)
+     ○   Support development branches (path-remapping in working copy)
+●   Mac & Windows support
+●   Deprecate Fig (our Mercurial integration)
+●   Allow reviewing commits directly
+     ○   Skip step of exporting to Piper CL
+     ○   Run CI without Piper CL
+●   Integrations with other tools
+     ○   E.g. third-party import/exports (Copybara), repo-wide changes,
+●   Deprecate p4 CLI
+●   Explore new workflows (e.g. collaborating on a change via Commit Cloud)
+

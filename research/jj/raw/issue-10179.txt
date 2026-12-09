@@ -1,0 +1,17 @@
+author:	josephlou5
+association:	contributor
+edited:	false
+status:	none
+--
+Please see https://docs.jj-vcs.dev/latest/contributing/#contributing-large-patches.
+
+1. Perhaps an initial message in the Discord would be good to get some initial feelers for the idea.
+2. I think this might be better as a design doc PR; it's hard to comment on specific things / have discussions in GitHub issue comments.
+--
+author:	philocalyst
+association:	none
+edited:	false
+status:	none
+--
+Ah okay good points, I skipped that section as I thought it was surrounding contributing code, not ideas. I'll close the issue now and start working with the community!!!!!!!!!
+--

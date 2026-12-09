@@ -1,0 +1,17 @@
+# What are the required things to interop with a VCS that is not compatible with git? 2026-02-12
+At my company, we have an SVN-based VCS, which is obviously not compatible with git. jj docs have left an impression that it should be store backend agnostic, but there are still some things like `jj git fetch/push` which don't look like something git agnostic, yet essential.
+
+What are the requirements to build a colocation interop for a vcs which is not compatible with git? Is it even possible to do so with jj, or it was never the point? 
+--- joyously: SVN is easily compatible with Git, actually. A project that does this is WordPress. They might have migrated by now, but there are 20+ years of [history in SVN](https://develop.svn.wordpress.org/trunk/), and that is [mirrored at GitHub](https://github.com/WordPress/wordpress-develop/).
+
+I can't speak to "the point", but the development of `jj` seems to be to get the generic commands implemented while using the Git backend publicly and Piper backend at Google, without one backend specifics affecting the other. Then make the native `jj` backend.
+There are example functions to use as a base to make your own backend. See [here where I asked](https://github.com/jj-vcs/jj/discussions/2065).
+--- thoughtpolice: Take a look at this: https://github.com/jj-vcs/jj/blob/main/cli/examples/custom-backend/main.rs
+
+The `Backend` trait is all you would need to implement if you wanted to interoperate with another system. In short, you must be able to read commits and write commits to the system in some way. How you do this is purely up to you. You would need to look into SVN and how it operates and design this yourself. As an example, the git backend for jj, when it rewrites/updates changes due to snapshotting, will put a reference to the Git objects it creates under `.git/refs` so that they do not get garbage collected; no matter what, even if you abandon a commit (because you might want to undo that, so you don't want Git to remove them). This specific algorithmic detail is something specific to the Git backend. It is up to you to design your own backend with your needs/limitations in mind, which may require a little or a lot of work.
+
+`jj git push` is a special case; jj only abstracts out the storage of objects, it *does not* define or abstract out any protocols at all for "network comms" or "synchronization". It is assumed this is defined elsewhere. In Git's case, Git already has its own network protocol, and so `jj git push` just uses that.
+
+If you had a custom backend (SVN, Mercurial, whatever) you'd also need to write a command like `jj hg push` or `jj svn upload` that would calculate the set of things that need to be sent to the remote system, and then communicate with it over its native network protocol/API. The exact scope of what `jj hg` or `jj svn` (or even `jj git`!) commands should/would/can do is, ultimately, up to you.
+
+As an example, Google has `jj piper` for their Piper backend, and it is a completely custom command that has many differences to interoperate directly with their infrastructure.

@@ -1,0 +1,22 @@
+# FR: sparse checkouts should allow declarative, bidirectional file mappings (thoughtpolice, 2023-09-23)
+I brought this up on Discord and wanted to write down the key idea here so it isn't lost.
+
+Currently, `jj sparse` is powerful, but it only allows you to view a strict subset of the tree; in other words the sparse view can be seen as a "cone" on top of the ordinary working copy tree, where anything outside the cone is excluded. This is also how Git sparse checkouts work, to some extent.
+
+However, I argue that a much more powerful primitive is the ability to arbitrarily apply "bidirectional file mappings" between files in the working copy. That is, a sparse checkout should be able to say:
+
+- Keep this path `x`
+- Delete this path `y`
+- Move this path: rename `x` to `y` (while tracking changes as `x`!)
+- Remove a prefix: the directory `a/b/c` to `b/c`
+- Add a prefix: The directory `f` is now available as `a/b/f`
+
+Together these would effectively allow you to "reshape" the working copy commit in arbitrary ways. My motivation for this use case is to have a powerful alternative to tools like git submodule, worktree, and generally handle the idea of "subprojects" natively.
+
+You could for example have the main project in the root directory and a library (subproject) under the top-level path `/libfoo`. A sparse checkout of this nature would allow you to remove everything except `/libfoo`, then move all the contents of `libfoo` into the root directory.
+
+## Declarative mapping UX
+
+However, the current UX for sparse checkouts is clearly not cut-out for this. Instead, there should be a declarative mapping for sparse checkouts, in some form of a declarative text specification, that `jj` can apply atomically all at once.
+
+A good example to take some motivation from would be **[josh](https://josh-project.github.io/josh)**, which is a bidirectional "filter system" for Git. I strongly recommend reading **[the basic intro](https://josh-project.github.io/josh/guide/gettingstarted.html)** and the "**[Working with workspaces](https://josh-project.github.io/josh/guide/workspaces.html)**" section to get an idea of what it might look like.
