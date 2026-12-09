@@ -337,10 +337,10 @@ fn pre_receive_allows_old_errors_and_new_warnings() {
     let off = mono.join("hooks/off");
     fs::rename(&hook, &off).unwrap();
     fs::write(work.join("product/.layer/tree/core/new.txt"), "x\n").unwrap();
-    assert!(push_as(&work, "e4", "").status.success());
+    assert!(push_as(&work, "e4", "@product-team").status.success());
     fs::rename(&off, &hook).unwrap();
     fs::write(work.join("product/main.txt"), "v2\n").unwrap();
-    let out = push_as(&work, "unrelated", "");
+    let out = push_as(&work, "unrelated", "@product-team");
     assert!(out.status.success(), "{}", stderr(&out));
 
     // A lower-layer change that makes an override stale is a W1, not refused.
@@ -448,4 +448,51 @@ fn setup_records_layer_and_installs_hook() {
     let out = git(&clone, &["commit", "-qam", "edit core"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("E9\tplatform\tcore/LICENSE"));
+}
+
+#[test]
+fn pre_receive_checks_every_commit() {
+    let (_tmp, mono, work) = server();
+    let before = stdout(&git(&mono, &["rev-parse", "main"]));
+    fs::write(work.join("platform/.layer/tree/core/new.txt"), "x\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(git(&work, &["commit", "-qm", "bad"]).status.success());
+    let bad = stdout(&git(&work, &["rev-parse", "--short=12", "HEAD"]));
+    // The next commit fixes it: the tip has no error, the push is refused.
+    assert!(
+        git(&work, &["rm", "-q", "platform/.layer/tree/core/new.txt"])
+            .status
+            .success()
+    );
+    assert!(git(&work, &["commit", "-qm", "fix"]).status.success());
+    let out = push_env(&work, "@platform-team");
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("E4\tplatform\tcore/new.txt\tnew file in core outside a drop-in directory\t({} in refs/heads/main)", bad.trim())),
+        "{err}"
+    );
+    assert_eq!(stdout(&git(&mono, &["rev-parse", "main"])), before);
+}
+
+#[test]
+fn pre_receive_layer_dir_needs_owner() {
+    let (_tmp, _mono, work) = server();
+    fs::write(
+        work.join("platform/.layer/tree/core/config.yaml"),
+        "log: json\nworkers: 8\nport: 8080\n",
+    )
+    .unwrap();
+    let out = push_as(&work, "edit platform override", "@product-team");
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("E10\tplatform\tplatform/.layer/tree/core/config.yaml\t"),
+        "{err}"
+    );
+    assert!(
+        err.contains(".layer/ path needs an owner (@platform-team)"),
+        "{err}"
+    );
+    assert!(push_env(&work, "@platform-team").status.success());
 }

@@ -121,8 +121,9 @@ Status 2026-12-09 (Phase 2b): josh-proxy 26.8.28 works locally with a plain
 git client. A layer clone has only the closure objects: on the 1M-file repo,
 27 MiB of packs and 27 s for a 28% layer, against 94 MiB and 83 s for a full
 clone. A plain `git push` lands in the monorepo. `layer setup` prepares the
-clone. `layer hook pre-receive` refuses new `layer check` errors and changes
-to `LAYER.toml` and sealed paths by non-owners (E10, proposed spec §8). E9
+clone. `layer hook pre-receive` refuses new `layer check` errors in any pushed
+commit, and changes to `LAYER.toml`, `.layer/` and sealed paths by non-owners
+(E10, proposed spec §8). E9
 (read-only) stays a client rule: the server does not know the view. See
 `docs/josh.md` §7-8.
 

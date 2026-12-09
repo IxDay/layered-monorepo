@@ -152,7 +152,7 @@ fn under(path: &str, dir: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn is_reserved(path: &str) -> bool {
+pub fn is_reserved(path: &str) -> bool {
     path == ".layer" || path.starts_with(".layer/") || path.contains("/.layer/")
 }
 

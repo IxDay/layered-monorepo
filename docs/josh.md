@@ -14,8 +14,8 @@ Short answer:
 - **josh-proxy (Phase 2b): yes.** A plain `git clone` through josh-proxy
   gives a per-layer repo with only the closure objects, and a plain `git
   push` lands in the monorepo (§7). A pre-receive hook on the monorepo now
-  refuses new `layer check` errors and changes to protected paths by
-  non-owners (§8).
+  refuses new `layer check` errors in any pushed commit, and changes
+  to protected paths by non-owners (§8).
 - **Model B: partly.** The hypothesis as stated fails. A changed filter
   shape gives the exact `layer view` tree, and edits to existing
   contributions go back to `<layer>/.layer/tree/` on push. New, deleted and
@@ -369,32 +369,36 @@ falls in one of three groups:
 | W1 stale | Yes, but not refused. | A lower layer must be able to change its own files (spec §4.4). |
 | E9 / read-only (spec §3.2-3.3) | **No.** | Read-only is a property of a view, not of a layer. `core` is read-only from `platform` and writable from `core`. The same commit is legal from one view and illegal from another. |
 | "Some view could make this commit" | Yes, but rejected. | It refuses commits that only a full checkout can make (large refactors, CI bots), and it catches almost nothing: a `platform` clone that edits only `core/LICENSE` passes, because a `core` clone could make the same commit. |
-| Who may change `LAYER.toml` and `sealed` paths | **Yes, with the pusher's identity.** | The spec has `owners` per layer. The host knows the pusher. This is new spec text (§8 of the spec, proposed). |
+| Who may change `LAYER.toml`, `.layer/` and `sealed` paths | **Yes, with the pusher's identity.** | The spec has `owners` per layer. The host knows the pusher. This is new spec text (§8 of the spec, proposed). |
 | OWNERS review of all own files | Not in a hook. | Spec `owners` are reviewers. Review is a code-review feature (like CODEOWNERS), not a push rule. A push rule here would stop the atomic cross-layer commits that model A exists for. |
 
 ### 8.2 What the hook does
 
 `layer hook pre-receive` reads `<old> <new> <ref>` lines on stdin. For each
-ref update that is not a delete:
+ref update that is not a delete, it takes each new commit
+(`git rev-list <new> --not --all`, parents first) and compares it with its
+first parent:
 
-- **S1, no new check errors.** Run `layer check` at the new tip and at the
-  base: the old tip, or for a new ref, the first parent of the first new
-  commit. Refuse each E code at the tip that is not at the base. Old errors
-  and new warnings pass, so a repo with an old error is not blocked.
-- **S2, protected paths (E10).** For each new commit (`git rev-list <new>
-  --not --all`), list the changed paths (for a merge: only the paths that
-  differ from every parent, so merging `main` does not count the changes of
-  others). Read the layer config at the first parent. A path is protected
-  when it is:
+- **S1, no new check errors.** Each E code of `layer check` at the commit
+  must also be at its first parent. So a bad commit cannot hide behind a
+  later fix in the same push. Errors that are already at the old tip and
+  new warnings pass, so a repo with an old error is not blocked.
+- **S2, protected paths (E10).** List the changed paths (for a merge: only
+  the paths that differ from every parent, so merging `main` does not count
+  the changes of others). Read the layers at the first parent. A path is
+  protected when it is:
   - the `LAYER.toml` of a layer: its owners decide;
   - a new `LAYER.toml`: the new layer takes files from the layer that owned
     the directory, so the owners of that layer decide;
+  - under the `.layer/` directory of a layer (its contributions:
+    `tree/` files, `contrib.toml`, view files): its owners decide;
   - in a `sealed` entry of its owner: the owners of that layer decide.
 
   The pusher passes when one of its owner names is in the `owners` list.
   The host sets the names in `LAYER_OWNERS` (comma or space separated).
   Without `LAYER_OWNERS`, every protected change is refused (fail closed).
-  A layer with an empty `owners` list has no protected paths.
+  A layer with an empty `owners` list has no protected paths. There are no
+  per-layer push rights: an own file that is not protected needs no owner.
 
 Install on the monorepo:
 
@@ -403,13 +407,23 @@ printf '#!/bin/sh\nexec layer hook pre-receive\n' > mono.git/hooks/pre-receive
 chmod +x mono.git/hooks/pre-receive
 ```
 
-Cost: S1 loads the tree twice per ref (about 0.5 s each at 1M files, see
-`docs/scale.md`). S2 loads the layer config once and loads it again only
-after a commit that changes a `LAYER.toml`.
+Cost. The hook keeps the state (layers, errors, contribution targets) of
+each commit it has read. The `layer check` result changes only when a
+commit changes a `LAYER.toml`, a path under `.layer/`, or a contribution
+target. A commit that changes none of these keeps its parent's state and
+costs one `git diff-tree`. A merge, a root commit and a commit that changes
+such a path load and check the full tree. Measured on the 1M-file repo
+(`group3/l173`), hook only, one run each:
 
-Tests: `tests/cli.rs`, `pre_receive_*` (good push, new E4, old errors and
-new W1 pass, sealed and `LAYER.toml` need an owner, merge counts only its
-own changes).
+| Push | Time |
+|---|---|
+| 20 commits, each changes one plain file | 1.3 s (one full load of the old tip, then about 15 ms per commit) |
+| 5 commits, each changes one `.layer/tree/` file | 3.8 s (about 0.55 s per commit) |
+
+Tests: `tests/cli.rs`, `pre_receive_*` (cross-layer push, new E4, old
+errors and new W1 pass, a bad commit followed by a fix in one push,
+sealed and `LAYER.toml` need an owner, `.layer/` needs an owner, a merge
+counts only its own changes).
 
 ### 8.3 Clone setup: `layer setup <layer>`
 
@@ -420,18 +434,14 @@ Test: `setup_records_layer_and_installs_hook`.
 
 ### 8.4 Open questions
 
-1. `.layer/` is not protected. It is the daily work of a layer (overrides,
-   `layer rebase`). Should a change to another layer's `.layer/` need its
-   owners?
-2. S1 checks the tip only. A push of several commits can have an error in
-   a middle commit that a later commit fixes. Check each commit (slower,
-   but bisectable)?
-3. The host must map the pusher to owner names. Spec `owners` are names
+Decided 2026-12-09: `.layer/` is protected like `LAYER.toml`, and the hook
+checks every pushed commit, not only the tip. No per-layer push rights.
+
+1. The host must map the pusher to owner names. Spec `owners` are names
    like `@core-team`, with no membership list in the repo. Which system is
    the source of truth (the Git host's teams)?
-4. E9 cannot be checked on the server. If a layer must be really read-only
-   for some people, that is an ACL on the layer (who may push to it), a new
-   concept in the spec.
-5. Model B (overlay clones): the server sees B5 (a new file in a drop-in
+2. E9 cannot be checked on the server. The decision is: no per-layer push
+   rights. A read-only layer stays a client rule.
+3. Model B (overlay clones): the server sees B5 (a new file in a drop-in
    directory lands in the lower layer) as a normal own-file change, and B6
    sends nothing. The hook cannot catch either.
