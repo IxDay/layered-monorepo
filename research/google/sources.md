@@ -1,6 +1,6 @@
 # Sources: Google version control and surrounding system
 
-Read on 2026-12-04. "PDF" means a copy is in `papers/`.
+Read on 2026-12-04. "PDF" means a copy was saved (`papers/`, kept outside the repo, for copyright).
 
 ## Primary (Google authors)
 

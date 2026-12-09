@@ -1,6 +1,6 @@
 # Sources read (2026-12-04)
 
-Saved copies are in `raw/` (plain text / JSON only).
+Saved copies (`raw/`, plain text / JSON) are kept outside the repo, for copyright.
 
 ## jj docs and code (github.com/jj-vcs/jj, branch main)
 - https://github.com/jj-vcs/jj/blob/main/docs/technical/architecture.md — crates, storage-independent APIs, Backend/Store/Repo/TreeState types

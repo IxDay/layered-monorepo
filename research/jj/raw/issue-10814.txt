@@ -1,7 +1,0 @@
-author:	PhilipMetzger
-association:	contributor
-edited:	false
-status:	none
---
-Have you looked at the existing `SecretBackend`? It implements a toy ACL model over the Git backend, although Google has a production ready one for their internal backend. 
---

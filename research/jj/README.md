@@ -2,8 +2,8 @@
 
 Collected 2026-12-04. Scope: Jujutsu only (Piper/CitC papers, Sapling, VFS for Git and
 Josh are covered by other notes). Every claim has a source URL. "UNVERIFIED" marks
-what I could not confirm from a primary source. Saved copies of most sources are in
-`raw/`. See `sources.md` for the full list and `discussions.md` for the community
+what I could not confirm from a primary source. Saved copies of most sources (`raw/`) are
+kept outside the repo, for copyright. See `sources.md` for the full list and `discussions.md` for the community
 threads.
 
 Goal of the reader: a monorepo made of layers (subtrees) that a user can check out
