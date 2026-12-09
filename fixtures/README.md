@@ -2,7 +2,7 @@
 
 `build.sh [dir]` builds a small Git repo that uses every rule of
 `spec/layers.md`. Default output: `.work/fixture` (gitignored). The build is
-deterministic: HEAD is always `28e40c7`.
+deterministic: HEAD is always `ba46678`.
 
 | Layer | Includes | Shows |
 |---|---|---|

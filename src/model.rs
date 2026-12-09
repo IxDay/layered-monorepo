@@ -1,0 +1,581 @@
+//! The layer model of spec/layers.md: load layers from a tree, check them,
+//! resolve views. No I/O except through `Blobs`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+pub type Oid = String;
+
+pub trait Blobs {
+    fn read(&mut self, oid: &str) -> Result<Vec<u8>>;
+}
+
+pub const LAYER_FILE: &str = "LAYER.toml";
+pub const ROOT: &str = ".";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerToml {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub readonly: Vec<String>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+    #[serde(default)]
+    pub slots: Vec<String>,
+    #[serde(default)]
+    pub dropins: Vec<String>,
+    #[serde(default)]
+    pub sealed: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContribToml {
+    #[serde(default, rename = "override", skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<Record>,
+    #[serde(default, rename = "whiteout", skip_serializing_if = "Vec::is_empty")]
+    pub whiteouts: Vec<Record>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub path: String,
+    pub base: Oid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Own,
+    Override,
+    Whiteout,
+    Slot,
+    Dropin,
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Kind::Own => "own",
+            Kind::Override => "override",
+            Kind::Whiteout => "whiteout",
+            Kind::Slot => "slot",
+            Kind::Dropin => "dropin",
+        })
+    }
+}
+
+/// A valid contribution of a layer to a path another layer owns (spec §4.2).
+#[derive(Debug, Clone)]
+pub struct Contrib {
+    pub target: String,
+    pub kind: Kind,
+    /// Content blob; `None` for a whiteout.
+    pub oid: Option<Oid>,
+    pub stale: bool,
+}
+
+#[derive(Debug)]
+pub struct Layer {
+    pub id: String,
+    pub cfg: LayerToml,
+    pub contribs: Vec<Contrib>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Diag {
+    pub code: &'static str,
+    pub layer: String,
+    pub path: String,
+    pub msg: String,
+}
+
+impl Diag {
+    fn new(code: &'static str, layer: &str, path: &str, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            layer: layer.into(),
+            path: path.into(),
+            msg: msg.into(),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.code.starts_with('E')
+    }
+}
+
+impl fmt::Display for Diag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{}",
+            self.code, self.layer, self.path, self.msg
+        )
+    }
+}
+
+/// One file of a resolved view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub source: String,
+    pub kind: Kind,
+    pub oid: Oid,
+    pub stale: bool,
+}
+
+pub struct Repo {
+    pub files: BTreeMap<String, Oid>,
+    pub layers: BTreeMap<String, Layer>,
+    pub diags: Vec<Diag>,
+}
+
+/// Directory prefix of a layer, with a trailing slash ("" for the root).
+pub fn prefix(id: &str) -> String {
+    if id == ROOT {
+        String::new()
+    } else {
+        format!("{id}/")
+    }
+}
+
+fn under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_reserved(path: &str) -> bool {
+    path == ".layer" || path.starts_with(".layer/") || path.contains("/.layer/")
+}
+
+impl Repo {
+    pub fn load(files: BTreeMap<String, Oid>, blobs: &mut dyn Blobs) -> Result<Self> {
+        let mut repo = Repo {
+            files,
+            layers: BTreeMap::new(),
+            diags: Vec::new(),
+        };
+
+        let ids: Vec<String> = repo
+            .files
+            .keys()
+            .filter(|p| !is_reserved(p))
+            .filter_map(|p| {
+                if p == LAYER_FILE {
+                    Some(ROOT.to_string())
+                } else {
+                    p.strip_suffix(&format!("/{LAYER_FILE}"))
+                        .map(str::to_string)
+                }
+            })
+            .collect();
+        for id in ids {
+            let file = format!("{}{LAYER_FILE}", prefix(&id));
+            let text = String::from_utf8_lossy(&blobs.read(&repo.files[&file])?).into_owned();
+            let cfg = toml::from_str(&text).unwrap_or_else(|e: toml::de::Error| {
+                repo.diags
+                    .push(Diag::new("E8", &id, &file, e.message().to_string()));
+                LayerToml::default()
+            });
+            repo.layers.insert(
+                id.clone(),
+                Layer {
+                    id,
+                    cfg,
+                    contribs: Vec::new(),
+                },
+            );
+        }
+
+        repo.validate_configs();
+        let ids: Vec<String> = repo.layers.keys().cloned().collect();
+        for id in ids {
+            let contribs = repo.load_contribs(&id, blobs)?;
+            repo.layers.get_mut(&id).unwrap().contribs = contribs;
+        }
+        repo.diags.sort();
+        repo.diags.dedup();
+        Ok(repo)
+    }
+
+    /// The layer that owns `path`: the deepest layer directory above it.
+    pub fn owner(&self, path: &str) -> Option<&str> {
+        self.layers
+            .keys()
+            .filter(|id| *id == ROOT || under(path, id))
+            .max_by_key(|id| if *id == ROOT { 0 } else { id.len() })
+            .map(String::as_str)
+    }
+
+    /// Own files are the owner's files minus its `.layer/` directory.
+    fn is_meta(&self, path: &str, owner: &str) -> bool {
+        path.starts_with(&format!("{}.layer/", prefix(owner)))
+    }
+
+    pub fn closure(&self, id: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![id.to_string()];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(layer) = self.layers.get(&cur) {
+                stack.extend(
+                    layer
+                        .cfg
+                        .include
+                        .iter()
+                        .filter(|i| self.layers.contains_key(*i))
+                        .cloned(),
+                );
+            }
+        }
+        seen
+    }
+
+    /// X is above Y if Y is in the closure of X (spec §3.4).
+    fn above(&self, x: &str, y: &str) -> bool {
+        x != y && self.closure(x).contains(y)
+    }
+
+    /// Spec §3.2: a layer is read-only if any include path marks it so.
+    pub fn writable(&self, id: &str) -> BTreeSet<String> {
+        let mut readonly = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![(id.to_string(), false)];
+        while let Some((cur, ro)) = stack.pop() {
+            if !seen.insert((cur.clone(), ro)) {
+                continue;
+            }
+            if ro {
+                readonly.insert(cur.clone());
+            }
+            if let Some(layer) = self.layers.get(&cur) {
+                for inc in layer
+                    .cfg
+                    .include
+                    .iter()
+                    .filter(|i| self.layers.contains_key(*i))
+                {
+                    stack.push((inc.clone(), ro || layer.cfg.readonly.contains(inc)));
+                }
+            }
+        }
+        self.closure(id)
+            .into_iter()
+            .filter(|l| !readonly.contains(l))
+            .collect()
+    }
+
+    fn validate_configs(&mut self) {
+        let mut diags = Vec::new();
+        for layer in self.layers.values() {
+            let file = format!("{}{LAYER_FILE}", prefix(&layer.id));
+            for inc in &layer.cfg.include {
+                if !self.layers.contains_key(inc) {
+                    diags.push(Diag::new(
+                        "E8",
+                        &layer.id,
+                        &file,
+                        format!("unknown layer {inc}"),
+                    ));
+                }
+            }
+            for ro in &layer.cfg.readonly {
+                if !layer.cfg.include.contains(ro) {
+                    diags.push(Diag::new(
+                        "E8",
+                        &layer.id,
+                        &file,
+                        format!("readonly {ro} is not included"),
+                    ));
+                }
+            }
+            let marks = [
+                ("slots", &layer.cfg.slots),
+                ("dropins", &layer.cfg.dropins),
+                ("sealed", &layer.cfg.sealed),
+            ];
+            for (field, paths) in marks {
+                for p in paths {
+                    if self.owner(p) != Some(&layer.id) {
+                        diags.push(Diag::new(
+                            "E8",
+                            &layer.id,
+                            &file,
+                            format!("{field} entry {p} is not an own path"),
+                        ));
+                    }
+                }
+            }
+            if layer
+                .cfg
+                .include
+                .iter()
+                .any(|i| self.closure(i).contains(&layer.id))
+            {
+                diags.push(Diag::new("E8", &layer.id, &file, "include cycle"));
+            }
+        }
+        self.diags.extend(diags);
+    }
+
+    fn is_sealed(&self, owner: &str, path: &str) -> bool {
+        let cfg = &self.layers[owner].cfg;
+        path == format!("{}{LAYER_FILE}", prefix(owner))
+            || self.is_meta(path, owner)
+            || cfg.sealed.iter().any(|s| path == s || under(path, s))
+    }
+
+    /// Common checks of spec §4.2 (E1, E2). Returns the owner when they pass.
+    pub fn target_owner(&self, layer: &str, path: &str) -> Result<String, Diag> {
+        let owner = match self.owner(path) {
+            Some(o) if o != layer && self.closure(layer).contains(o) => o.to_string(),
+            _ => {
+                return Err(Diag::new(
+                    "E1",
+                    layer,
+                    path,
+                    "target is not owned by an included layer",
+                ));
+            }
+        };
+        if self.is_sealed(&owner, path) {
+            return Err(Diag::new(
+                "E2",
+                layer,
+                path,
+                format!("path is sealed by {owner}"),
+            ));
+        }
+        Ok(owner)
+    }
+
+    fn load_contribs(&mut self, id: &str, blobs: &mut dyn Blobs) -> Result<Vec<Contrib>> {
+        let base = format!("{}.layer/", prefix(id));
+        let contrib_file = format!("{base}contrib.toml");
+        let tree = format!("{base}tree/");
+
+        let records = match self.files.get(&contrib_file) {
+            None => ContribToml::default(),
+            Some(oid) => {
+                let text = String::from_utf8_lossy(&blobs.read(oid)?).into_owned();
+                toml::from_str(&text).unwrap_or_else(|e: toml::de::Error| {
+                    self.diags
+                        .push(Diag::new("E8", id, &contrib_file, e.message().to_string()));
+                    ContribToml::default()
+                })
+            }
+        };
+        let overrides: BTreeMap<&str, &Oid> = records
+            .overrides
+            .iter()
+            .map(|r| (r.path.as_str(), &r.base))
+            .collect();
+
+        let mut out = Vec::new();
+        let mut diags = Vec::new();
+        let mut used = BTreeSet::new();
+        let targets: Vec<(String, Oid)> = self
+            .files
+            .iter()
+            .filter_map(|(p, oid)| p.strip_prefix(&tree).map(|t| (t.to_string(), oid.clone())))
+            .collect();
+
+        for (target, oid) in targets {
+            let owner = match self.target_owner(id, &target) {
+                Ok(o) => o,
+                Err(d) => {
+                    diags.push(d);
+                    continue;
+                }
+            };
+            let cfg = &self.layers[&owner].cfg;
+            let lower = self.files.get(&target);
+            let (kind, stale) = if cfg.slots.contains(&target) {
+                (Kind::Slot, false)
+            } else if lower.is_none() && cfg.dropins.iter().any(|d| under(&target, d)) {
+                (Kind::Dropin, false)
+            } else if let Some(lower) = lower {
+                let Some(base) = overrides.get(target.as_str()) else {
+                    diags.push(Diag::new("E3", id, &target, "override without a record"));
+                    continue;
+                };
+                used.insert(target.clone());
+                if has_conflict_markers(&blobs.read(&oid)?) {
+                    diags.push(Diag::new("E7", id, &target, "unresolved conflict"));
+                }
+                (Kind::Override, *base != lower)
+            } else {
+                diags.push(Diag::new(
+                    "E4",
+                    id,
+                    &target,
+                    format!("new file in {owner} outside a drop-in directory"),
+                ));
+                continue;
+            };
+            if stale {
+                diags.push(Diag::new("W1", id, &target, "stale override"));
+            }
+            out.push(Contrib {
+                target,
+                kind,
+                oid: Some(oid),
+                stale,
+            });
+        }
+
+        for path in overrides.keys().filter(|p| !used.contains(**p)) {
+            diags.push(Diag::new(
+                "E8",
+                id,
+                &contrib_file,
+                format!("override record for {path} has no override file"),
+            ));
+        }
+
+        for rec in &records.whiteouts {
+            if out.iter().any(|c| c.target == rec.path) {
+                diags.push(Diag::new(
+                    "E8",
+                    id,
+                    &rec.path,
+                    "whiteout and content for one path",
+                ));
+                continue;
+            }
+            if let Err(d) = self.target_owner(id, &rec.path) {
+                diags.push(d);
+                continue;
+            }
+            let Some(lower) = self.files.get(&rec.path) else {
+                diags.push(Diag::new(
+                    "E5",
+                    id,
+                    &rec.path,
+                    "whiteout of a path that does not exist",
+                ));
+                continue;
+            };
+            let stale = rec.base != *lower;
+            if stale {
+                diags.push(Diag::new("W1", id, &rec.path, "stale whiteout"));
+            }
+            out.push(Contrib {
+                target: rec.path.clone(),
+                kind: Kind::Whiteout,
+                oid: None,
+                stale,
+            });
+        }
+
+        self.diags.extend(diags);
+        Ok(out)
+    }
+
+    /// Resolve the view of a layer (spec §4.3). E6 diagnostics go to `diags`.
+    pub fn view(&self, id: &str, diags: &mut Vec<Diag>) -> BTreeMap<String, Entry> {
+        let closure = self.closure(id);
+        let mut view = BTreeMap::new();
+        for (path, oid) in &self.files {
+            if let Some(owner) = self.owner(path).filter(|o| closure.contains(*o))
+                && !self.is_meta(path, owner)
+            {
+                let entry = Entry {
+                    source: owner.to_string(),
+                    kind: Kind::Own,
+                    oid: oid.clone(),
+                    stale: false,
+                };
+                view.insert(path.clone(), entry);
+            }
+        }
+
+        let mut by_path: BTreeMap<&str, Vec<(&str, &Contrib)>> = BTreeMap::new();
+        for layer in closure.iter().map(|l| &self.layers[l]) {
+            for c in &layer.contribs {
+                by_path.entry(&c.target).or_default().push((&layer.id, c));
+            }
+        }
+        for (path, cands) in by_path {
+            let winner = cands
+                .iter()
+                .find(|(w, _)| cands.iter().all(|(x, _)| x == w || self.above(w, x)));
+            let Some((source, c)) = winner else {
+                let names: Vec<&str> = cands.iter().map(|(l, _)| *l).collect();
+                diags.push(Diag::new(
+                    "E6",
+                    id,
+                    path,
+                    format!("unordered contributions from {}", names.join(", ")),
+                ));
+                continue;
+            };
+            match &c.oid {
+                None => {
+                    view.remove(path);
+                }
+                Some(oid) => {
+                    let entry = Entry {
+                        source: source.to_string(),
+                        kind: c.kind,
+                        oid: oid.clone(),
+                        stale: c.stale,
+                    };
+                    view.insert(path.to_string(), entry);
+                }
+            }
+        }
+        view
+    }
+
+    /// All diagnostics: load-time ones plus E6 from the view of each layer.
+    pub fn check(&self) -> Vec<Diag> {
+        let mut diags = self.diags.clone();
+        for id in self.layers.keys() {
+            self.view(id, &mut diags);
+        }
+        diags.sort();
+        diags.dedup();
+        diags
+    }
+
+    /// Non-cone sparse-checkout patterns for the closure of a layer (spec §3.1).
+    pub fn sparse_patterns(&self, id: &str) -> Vec<String> {
+        let closure = self.closure(id);
+        let mut rules: Vec<(usize, String)> = Vec::new();
+        for lid in self.layers.keys() {
+            let depth = if lid == ROOT {
+                0
+            } else {
+                lid.split('/').count()
+            };
+            if closure.contains(lid) {
+                rules.push((
+                    depth,
+                    if lid == ROOT {
+                        "/*".into()
+                    } else {
+                        format!("/{lid}/")
+                    },
+                ));
+            } else if closure.iter().any(|c| c == ROOT || under(lid, c)) {
+                rules.push((depth, format!("!/{lid}/")));
+            }
+        }
+        rules.sort();
+        rules.into_iter().map(|(_, r)| r).collect()
+    }
+}
+
+pub fn has_conflict_markers(content: &[u8]) -> bool {
+    content
+        .split(|b| *b == b'\n')
+        .any(|line| line.starts_with(b"<<<<<<< ") || line == b"<<<<<<<")
+}

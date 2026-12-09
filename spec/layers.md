@@ -40,6 +40,7 @@ Rules:
 4. The include graph must have no cycle.
 5. The root directory can have a `LAYER.toml`. Its layer ID is `.`.
 6. The name `.layer` is reserved in each layer directory (§4.1).
+7. `LAYER.toml` and everything under `.layer/` are always sealed.
 
 ## 3. Model A: selection
 

@@ -13,3 +13,20 @@ can be checked out separately.
 
 Research collected on 2026-12-04. Claims that could not be checked are marked
 UNVERIFIED in the notes.
+
+## The `layer` CLI (Phase 1)
+
+```sh
+cargo build
+./fixtures/build.sh                        # test repo in .work/fixture
+L=target/debug/layer R=.work/fixture
+$L --repo $R check                         # E1-E9 errors, W1 warnings
+$L --repo $R view product                  # resolved view: path, source, kind
+$L --repo $R view product --out /tmp/v     # write the view files
+$L --repo $R checkout platform             # sparse checkout + pre-commit hook
+$L --repo $R rebase                        # 3-way merge stale overrides
+$L --repo $R override core/config.yaml     # copy a lower file as an override
+```
+
+`cargo test` builds the fixture and checks every command against
+`fixtures/expected/`, plus one test per spec rule.

@@ -32,6 +32,7 @@ dropins  = ["core/conf.d"]
 sealed   = ["core/LICENSE"]'
 put core/LICENSE 'core license'
 put core/config.yaml 'log: text
+workers: 4
 port: 8080'
 put core/legacy.txt 'old feature'
 put core/branding/logo.txt 'default logo'
@@ -43,6 +44,7 @@ readonly = ["core"]
 owners   = ["@platform-team"]'
 put platform/server.txt 'platform server'
 put platform/.layer/tree/core/config.yaml 'log: json
+workers: 4
 port: 8080'
 put platform/.layer/contrib.toml "[[override]]
 path = \"core/config.yaml\"
@@ -69,6 +71,7 @@ git commit -q -m "fixture: initial layers"
 # Commit 2: core changes the overridden file -> platform override is stale.
 export GIT_AUTHOR_DATE=2026-01-02T00:00:00Z GIT_COMMITTER_DATE=2026-01-02T00:00:00Z
 put core/config.yaml 'log: text
+workers: 4
 port: 9090'
 git commit -q -am "core: change port"
 

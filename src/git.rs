@@ -1,0 +1,145 @@
+//! Thin wrapper over the `git` binary. All reads come from Git objects, not
+//! from the working tree, so they work in a sparse checkout.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::model::{Blobs, Oid};
+
+pub struct Git {
+    dir: PathBuf,
+}
+
+impl Git {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(&self.dir);
+        c
+    }
+
+    /// Run git, return stdout. Fails on a non-zero exit.
+    pub fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let out = self.cmd().args(args).output().context("run git")?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    }
+
+    pub fn run_stdin(&self, args: &[&str], input: &[u8]) -> Result<()> {
+        let mut child = self
+            .cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("run git")?;
+        child.stdin.take().unwrap().write_all(input)?;
+        let status = child.wait()?;
+        if !status.success() {
+            bail!("git {} failed", args.join(" "));
+        }
+        Ok(())
+    }
+
+    /// All blobs of the tree at `rev`, keyed by repo-relative path.
+    pub fn ls_tree(&self, rev: &str) -> Result<BTreeMap<String, Oid>> {
+        let out = self.run(&["ls-tree", "-r", "-z", "--full-tree", rev])?;
+        let mut files = BTreeMap::new();
+        for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let entry = std::str::from_utf8(entry).context("non-UTF-8 path")?;
+            let (meta, path) = entry.split_once('\t').context("bad ls-tree line")?;
+            let mut parts = meta.split(' ');
+            let (_mode, kind, oid) = (parts.next(), parts.next(), parts.next());
+            if kind == Some("blob") {
+                files.insert(
+                    path.to_string(),
+                    oid.context("bad ls-tree line")?.to_string(),
+                );
+            }
+        }
+        Ok(files)
+    }
+
+    /// Paths staged for commit (added, changed or deleted).
+    pub fn staged_paths(&self) -> Result<Vec<String>> {
+        let out = self.run(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect())
+    }
+
+    /// Absolute path of a file inside the git dir (works in worktrees).
+    pub fn git_path(&self, name: &str) -> Result<PathBuf> {
+        let out = self.run(&["rev-parse", "--git-path", name])?;
+        let p = PathBuf::from(String::from_utf8(out)?.trim());
+        Ok(if p.is_absolute() { p } else { self.dir.join(p) })
+    }
+
+    pub fn cat_file(&self) -> Result<CatFile> {
+        let mut child = self
+            .cmd()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("run git cat-file")?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Ok(CatFile {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+}
+
+/// One long-running `git cat-file --batch` process.
+pub struct CatFile {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Blobs for CatFile {
+    fn read(&mut self, oid: &str) -> Result<Vec<u8>> {
+        writeln!(self.stdin, "{oid}")?;
+        self.stdin.flush()?;
+        let mut header = String::new();
+        self.stdout.read_line(&mut header)?;
+        let mut parts = header.split_whitespace();
+        let (_, kind, size) = (parts.next(), parts.next(), parts.next());
+        if kind != Some("blob") {
+            bail!("object {oid}: {}", header.trim());
+        }
+        let size: usize = size.context("bad cat-file header")?.parse()?;
+        let mut buf = vec![0; size + 1];
+        self.stdout.read_exact(&mut buf)?;
+        buf.pop();
+        Ok(buf)
+    }
+}
+
+impl Drop for CatFile {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

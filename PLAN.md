@@ -70,7 +70,7 @@ tested prior art as a versioned feature, so it gets its own design:
 Each phase ends with a demo and a go/no-go. Stop after any phase if it is
 good enough.
 
-### Phase 0: Model and spec (1-2 days)
+### Phase 0: Model and spec (1-2 days) — DONE 2026-12-09
 
 - Write `spec/layers.md`: layer file format, include rules, conflict rule
   (last wins or first wins), read-only vs writable includes.
@@ -87,7 +87,11 @@ good enough.
 - Build a small test monorepo (`fixtures/`) with 3-4 layers and some
   history, to use in every phase.
 
-### Phase 1: Plain Git prototype (about 1 week). Cheapest path.
+### Phase 1: Plain Git prototype (about 1 week). Cheapest path. — IN PROGRESS
+
+Status 2026-12-09: the Rust `layer` CLI has `check`, `view`, `checkout`,
+`override`, `rebase` and the pre-commit hook, with tests. Not yet tried on a
+repo of real size.
 
 A small CLI (`layer checkout <name>`) that:
 
