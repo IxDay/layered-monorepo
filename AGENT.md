@@ -33,6 +33,9 @@ the goal and `spec/layers.md` for the layer model first.
   scripts. Do not add Python, bash or other script languages. If nushell
   seems to lack a feature, look for a way first (for example, let Git
   compute blob IDs; derive random numbers from a hash of a seed).
+- A test server that nushell cannot provide is a Rust example in
+  `examples/` (for example `git-http.rs`, the local Git HTTP upstream for
+  josh-proxy). `mise run release` builds it.
 - Never delete a directory that the script did not create. Check for a
   marker file before `rm -r`.
 

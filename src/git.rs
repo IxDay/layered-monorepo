@@ -86,6 +86,41 @@ impl Git {
             .collect())
     }
 
+    /// Commits reachable from `tip` and from no ref, parents first. In a
+    /// pre-receive hook these are the pushed commits.
+    pub fn new_commits(&self, tip: &str) -> Result<Vec<String>> {
+        let out = self.run(&[
+            "rev-list",
+            "--topo-order",
+            "--reverse",
+            tip,
+            "--not",
+            "--all",
+        ])?;
+        Ok(lines(&out))
+    }
+
+    pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
+        let out = self.run(&["rev-list", "--parents", "-n1", commit])?;
+        Ok(lines(&out).first().map_or_else(Vec::new, |l| {
+            l.split(' ').skip(1).map(str::to_string).collect()
+        }))
+    }
+
+    /// Paths a commit changes. For a merge, only the paths that differ from
+    /// every parent: the changes the merge itself makes.
+    pub fn changed_paths(&self, commit: &str, merge: bool) -> Result<Vec<String>> {
+        let mut args = vec!["diff-tree", "-r", "-z", "--no-commit-id", "--name-only"];
+        args.push(if merge { "-c" } else { "--no-renames" });
+        args.push(commit);
+        let out = self.run(&args)?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect())
+    }
+
     /// Absolute path of a file inside the git dir (works in worktrees).
     pub fn git_path(&self, name: &str) -> Result<PathBuf> {
         let out = self.run(&["rev-parse", "--git-path", name])?;
@@ -109,6 +144,14 @@ impl Git {
             stdout,
         })
     }
+}
+
+fn lines(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// One long-running `git cat-file --batch` process.

@@ -244,3 +244,208 @@ fn josh_filter_overlay_maps_contributions_onto_targets() {
          ::core/config.yaml=platform/.layer/tree/core/config.yaml]\n"
     );
 }
+
+/// Bare copy of the fixture with the pre-receive hook, and a work clone.
+fn server() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (tmp, repo) = fixture();
+    let mono = tmp.path().join("mono.git");
+    let work = tmp.path().join("work");
+    assert!(
+        git(
+            tmp.path(),
+            &["clone", "-q", "--bare", repo.to_str().unwrap(), "mono.git"]
+        )
+        .status
+        .success()
+    );
+    let hook = mono.join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nexec layer hook pre-receive\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(
+        git(tmp.path(), &["clone", "-q", "mono.git", "work"])
+            .status
+            .success()
+    );
+    git(&work, &["config", "user.name", "t"]);
+    git(&work, &["config", "user.email", "t@example.invalid"]);
+    git(&work, &["config", "commit.gpgsign", "false"]);
+    (tmp, mono, work)
+}
+
+/// Commit all changes and push them as a pusher who owns `owners`.
+fn push_as(work: &Path, msg: &str, owners: &str) -> Output {
+    assert!(git(work, &["add", "-A"]).status.success());
+    assert!(git(work, &["commit", "-qm", msg]).status.success());
+    push_env(work, owners)
+}
+
+fn push_env(work: &Path, owners: &str) -> Output {
+    let path = format!(
+        "{}:{}",
+        Path::new(BIN).parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    Command::new("git")
+        .arg("-C")
+        .arg(work)
+        .args(["push", "-q", "origin", "HEAD:main"])
+        .env("PATH", path)
+        .env("LAYER_OWNERS", owners)
+        .output()
+        .unwrap()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn pre_receive_accepts_cross_layer_push() {
+    let (_tmp, mono, work) = server();
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    fs::write(work.join("platform/web/app.txt"), "v2\n").unwrap();
+    let out = push_as(&work, "platform+web", "@platform-team");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let main = git(&mono, &["log", "-1", "--format=%s", "main"]);
+    assert_eq!(stdout(&main), "platform+web\n");
+}
+
+#[test]
+fn pre_receive_refuses_new_check_error() {
+    let (_tmp, mono, work) = server();
+    let before = stdout(&git(&mono, &["rev-parse", "main"]));
+    fs::write(work.join("platform/.layer/tree/core/new.txt"), "x\n").unwrap();
+    let out = push_as(&work, "add into core", "@platform-team");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("E4\tplatform\tcore/new.txt"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(stdout(&git(&mono, &["rev-parse", "main"])), before);
+}
+
+#[test]
+fn pre_receive_allows_old_errors_and_new_warnings() {
+    let (_tmp, mono, work) = server();
+    // An error already on main (pushed with the hook off) does not block.
+    let hook = mono.join("hooks/pre-receive");
+    let off = mono.join("hooks/off");
+    fs::rename(&hook, &off).unwrap();
+    fs::write(work.join("product/.layer/tree/core/new.txt"), "x\n").unwrap();
+    assert!(push_as(&work, "e4", "").status.success());
+    fs::rename(&off, &hook).unwrap();
+    fs::write(work.join("product/main.txt"), "v2\n").unwrap();
+    let out = push_as(&work, "unrelated", "");
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // A lower-layer change that makes an override stale is a W1, not refused.
+    fs::write(work.join("core/legacy.txt"), "old v2\n").unwrap();
+    let out = push_as(&work, "core change", "");
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn pre_receive_sealed_and_layer_file_need_owner() {
+    let (_tmp, _mono, work) = server();
+    fs::write(work.join("core/LICENSE"), "v2\n").unwrap();
+    let out = push_as(&work, "license", "@platform-team");
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("E10\tcore\tcore/LICENSE\t"), "{err}");
+    assert!(
+        err.contains("sealed path needs an owner (@core-team)"),
+        "{err}"
+    );
+    assert!(
+        push_env(&work, "@platform-team @core-team")
+            .status
+            .success()
+    );
+
+    fs::write(work.join("platform/LAYER.toml"), "include = [\"core\"]\n").unwrap();
+    let out = push_as(&work, "drop readonly", "@web-team");
+    assert!(stderr(&out).contains("E10\tplatform\tplatform/LAYER.toml"));
+    assert!(push_env(&work, "@platform-team").status.success());
+
+    // A new layer inside core takes files from core: core's owners decide.
+    fs::write(work.join("core/conf.d/LAYER.toml"), "owners = [\"@x\"]\n").unwrap();
+    let out = push_as(&work, "new layer", "@x");
+    assert!(stderr(&out).contains("E10\tcore\tcore/conf.d/LAYER.toml"));
+
+    let out = push_env(&work, "");
+    assert!(stderr(&out).contains("E10\tcore\tcore/conf.d/LAYER.toml"));
+}
+
+#[test]
+fn pre_receive_merge_checks_only_its_own_changes() {
+    let (tmp, _mono, work) = server();
+    git(&work, &["branch", "feature"]);
+    fs::write(work.join("core/LICENSE"), "v2\n").unwrap();
+    assert!(push_as(&work, "license", "@core-team").status.success());
+
+    let other = tmp.path().join("other");
+    assert!(
+        git(
+            tmp.path(),
+            &["clone", "-q", "-b", "main", "mono.git", "other"]
+        )
+        .status
+        .success()
+    );
+    git(&other, &["config", "user.name", "t"]);
+    git(&other, &["config", "user.email", "t@example.invalid"]);
+    git(&other, &["reset", "-q", "--hard", "HEAD~1"]);
+    fs::write(other.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(
+        git(&other, &["commit", "-qam", "platform"])
+            .status
+            .success()
+    );
+    assert!(
+        git(
+            &other,
+            &["pull", "-q", "--no-rebase", "--no-edit", "origin", "main"]
+        )
+        .status
+        .success()
+    );
+    let out = push_env(&other, "@platform-team");
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn setup_records_layer_and_installs_hook() {
+    let (tmp, repo) = fixture();
+    let clone = tmp.path().join("clone");
+    assert!(
+        git(
+            tmp.path(),
+            &["clone", "-q", repo.to_str().unwrap(), "clone"]
+        )
+        .status
+        .success()
+    );
+    git(&clone, &["config", "user.name", "t"]);
+    git(&clone, &["config", "user.email", "t@example.invalid"]);
+    assert!(!layer(&clone, &["setup", "nope"]).status.success());
+    let out = layer(&clone, &["setup", "platform"]);
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/layer")).unwrap(),
+        "platform\n"
+    );
+    assert!(clone.join(".git/hooks/pre-commit").exists());
+    assert!(
+        clone.join("platform/web/app.txt").exists(),
+        "no sparse-checkout"
+    );
+    fs::write(clone.join("core/LICENSE"), "changed\n").unwrap();
+    let out = git(&clone, &["commit", "-qam", "edit core"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("E9\tplatform\tcore/LICENSE"));
+}

@@ -29,7 +29,12 @@ $L --repo $R checkout platform             # sparse checkout + pre-commit hook
 $L --repo $R rebase                        # 3-way merge stale overrides
 $L --repo $R override core/config.yaml     # copy a lower file as an override
 $L --repo $R josh-filter platform          # Josh filter of a layer (Phase 2)
+$L --repo <josh clone> setup platform      # record the layer + pre-commit hook
 ```
+
+On the monorepo server, `hooks/pre-receive` runs `layer hook pre-receive`
+(see `docs/josh.md` §8). `mise run josh-proxy-e2e` shows a josh-proxy clone
+and push end to end.
 
 `mise run test` builds the fixture and checks every command against
 `fixtures/expected/`, plus one test per spec rule.

@@ -1,12 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use layer::git::Git;
-use layer::model::{Blobs, ContribToml, Kind, Record, Repo, prefix};
+use layer::model::{Blobs, ContribToml, Kind, Record, Repo, layer_file_id, prefix};
 
 /// Layered monorepo tool. Spec: spec/layers.md.
 #[derive(Parser)]
@@ -35,6 +38,9 @@ enum Cmd {
     },
     /// Set sparse-checkout to the closure of a layer and record it.
     Checkout { layer: String },
+    /// Record the layer of a per-layer (Josh) clone and install the
+    /// pre-commit hook. No sparse-checkout.
+    Setup { layer: String },
     /// Copy a lower file into the current layer as an override.
     Override {
         path: String,
@@ -64,6 +70,9 @@ enum Cmd {
 enum HookCmd {
     /// Refuse commits that change files that are not writable (E9).
     PreCommit,
+    /// Server side: refuse pushes that add `layer check` errors, or change
+    /// a protected path without its owner (E10). Spec §8.
+    PreReceive,
 }
 
 fn main() -> ExitCode {
@@ -136,9 +145,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if unborn {
                 git.run(&["checkout", "-q"])?;
             }
-            fs::write(git.git_path("layer")?, format!("{layer}\n"))?;
-            install_hook(&git)?;
+            setup(&git, &layer)?;
             print!("{patterns}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Setup { layer } => {
+            let (repo, _) = load(&git, &cli.rev, false)?;
+            known(&repo, &layer)?;
+            setup(&git, &layer)?;
+            println!("{layer}");
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Override { path, layer } => {
@@ -167,6 +182,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Hook {
             hook: HookCmd::PreCommit,
         } => pre_commit(&git, &cli.rev),
+        Cmd::Hook {
+            hook: HookCmd::PreReceive,
+        } => pre_receive(&git),
     }
 }
 
@@ -193,6 +211,12 @@ fn current(git: &Git, layer: Option<String>) -> Result<String> {
     let text = fs::read_to_string(git.git_path("layer")?)
         .context("no current layer: run `layer checkout` or pass --layer")?;
     Ok(text.trim().to_string())
+}
+
+/// Record the current layer and install the pre-commit hook.
+fn setup(git: &Git, layer: &str) -> Result<()> {
+    fs::write(git.git_path("layer")?, format!("{layer}\n"))?;
+    install_hook(git)
 }
 
 fn install_hook(git: &Git) -> Result<()> {
@@ -241,6 +265,128 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
         eprintln!("E9\t{layer}\t\t{} more paths not shown", refused - SHOWN);
     }
     Ok(exit(refused > 0))
+}
+
+/// Env var with the owner names (`owners` entries of `LAYER.toml`) of the
+/// pusher, separated by commas or spaces. The Git host sets it.
+const OWNERS_ENV: &str = "LAYER_OWNERS";
+
+fn is_zero(oid: &str) -> bool {
+    oid.bytes().all(|b| b == b'0')
+}
+
+fn pre_receive(git: &Git) -> Result<ExitCode> {
+    let pusher: Option<BTreeSet<String>> = std::env::var(OWNERS_ENV).ok().map(|v| {
+        v.split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let mut configs = BTreeMap::new();
+    let mut refused = 0;
+    for line in input.lines() {
+        let [old, new, name] = line.split(' ').collect::<Vec<_>>()[..] else {
+            bail!("bad pre-receive line: {line}");
+        };
+        if is_zero(new) {
+            continue;
+        }
+        let commits = git.new_commits(new)?;
+        let Some(first) = commits.first() else {
+            continue;
+        };
+        // S1: no new `layer check` error at the new tip.
+        let base = if is_zero(old) {
+            git.parents(first)?.into_iter().next()
+        } else {
+            Some(old.to_string())
+        };
+        let before = match &base {
+            Some(b) => check_errors(git, b)?,
+            None => BTreeSet::new(),
+        };
+        for d in check_errors(git, new)?.difference(&before) {
+            eprintln!("{d}\t(new in {name})");
+            refused += 1;
+        }
+        // S2: protected paths need an owner.
+        for c in &commits {
+            refused += protected(git, c, pusher.as_ref(), &mut configs)?;
+        }
+    }
+    if refused > 0 {
+        eprintln!("layer: push refused: {refused} errors (spec §8)");
+    }
+    Ok(exit(refused > 0))
+}
+
+fn check_errors(git: &Git, rev: &str) -> Result<BTreeSet<String>> {
+    let (repo, _) = load(git, rev, true)?;
+    Ok(repo
+        .check()
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.to_string())
+        .collect())
+}
+
+/// E10 for each path of `commit` that is protected at its first parent and
+/// that the pusher does not own. `configs` caches the layer config per commit:
+/// it changes only with a `LAYER.toml`.
+fn protected(
+    git: &Git,
+    commit: &str,
+    pusher: Option<&BTreeSet<String>>,
+    configs: &mut BTreeMap<String, Rc<Repo>>,
+) -> Result<usize> {
+    let parents = git.parents(commit)?;
+    let Some(parent) = parents.first() else {
+        return Ok(0);
+    };
+    let paths = git.changed_paths(commit, parents.len() > 1)?;
+    let repo = match configs.get(parent) {
+        Some(r) => r.clone(),
+        None => Rc::new(load(git, parent, false)?.0),
+    };
+    if !paths.iter().any(|p| layer_file_id(p).is_some()) {
+        configs.insert(commit.to_string(), repo.clone());
+    }
+    let mut refused = 0;
+    for path in &paths {
+        let (layer, what) = match layer_file_id(path) {
+            Some(id) if repo.layers.contains_key(&id) => (id, "layer file"),
+            Some(_) => match repo.owner(path) {
+                Some(o) => (o.to_string(), "new layer inside"),
+                None => continue,
+            },
+            None => match repo.owner(path) {
+                Some(o) if repo.sealed_entry(o, path) => (o.to_string(), "sealed path"),
+                _ => continue,
+            },
+        };
+        let owners = &repo.layers[&layer].cfg.owners;
+        if owners.is_empty() || pusher.is_some_and(|p| owners.iter().any(|o| p.contains(o))) {
+            continue;
+        }
+        let who = pusher.map_or_else(
+            || format!("{OWNERS_ENV} not set"),
+            |p| {
+                format!(
+                    "pusher owns {}",
+                    p.iter().cloned().collect::<Vec<_>>().join(",")
+                )
+            },
+        );
+        eprintln!(
+            "E10\t{layer}\t{path}\t{}: {what} needs an owner ({}); {who}",
+            &commit[..12],
+            owners.join(",")
+        );
+        refused += 1;
+    }
+    Ok(refused)
 }
 
 fn contrib_path(git: &Git, layer: &str) -> PathBuf {

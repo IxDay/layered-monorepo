@@ -144,6 +144,7 @@ A slot fill is never stale: the lower file is only a default.
 | E7 | Unresolved conflict after `layer rebase` |
 | E8 | Include cycle, unknown layer ID, or bad `LAYER.toml` |
 | E9 | Commit changes a file that is not writable in this checkout (§3.3) |
+| E10 | Proposed (§8): push changes a protected path, and the pusher is not an owner |
 | W1 | Stale override or whiteout |
 
 ## 6. Commands (Phase 1 CLI)
@@ -156,6 +157,8 @@ A slot fill is never stale: the lower file is only a default.
 | `layer override <path>` | Copy a lower file into `.layer/tree/` of the current layer and add its record. |
 | `layer rebase` | 3-way merge each stale override (§4.4). |
 | `layer hook pre-commit` | Refuse a commit with E9. |
+| `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and install the pre-commit hook. No sparse-checkout. |
+| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8 or with E10. |
 
 ## 7. Known limits of v0
 
@@ -168,3 +171,34 @@ A slot fill is never stale: the lower file is only a default.
    which are slower on big repos.
 4. Two layers that change parts of one file: not supported. Use a drop-in
    directory instead.
+
+## 8. Server enforcement (PROPOSED ADDITION, Phase 2b)
+
+Status: proposal, not yet part of v0. Reason and test results:
+`docs/josh.md` §8.
+
+The server sees the pushed commits and, through the Git host, the pusher.
+It does not see the pusher's view. So E9 (§3.3) is a client rule only: a
+commit that is legal from one view can be illegal from another.
+
+A server that receives a push of ref R from old tip O to new tip N:
+
+1. Let B be O. If R is new, let B be the first parent of the first commit
+   that the push adds, or no commit.
+2. **No new errors.** Each E1-E8 of `layer check` at N must also be at B.
+   Warnings (W1) do not refuse a push.
+3. **Protected paths.** For each commit C that the push adds, read the
+   layers at the first parent P of C. A path that C changes (for a merge:
+   that differs from every parent) is protected when:
+   - it is the `LAYER.toml` of a layer X at P: protected by X;
+   - it is a `LAYER.toml` that is not at P: protected by the layer that
+     owns that path at P (a new layer takes files from it);
+   - it is in a `sealed` entry of its owner X at P: protected by X.
+4. A change to a path protected by X needs a pusher who is one of the
+   `owners` of X at P. Else error **E10**. A layer with no `owners` protects
+   nothing.
+5. The Git host gives the owner names of the pusher. If it gives none, the
+   pusher owns nothing (fail closed).
+
+`.layer/` is not protected by rule 3, although §2.7 seals it against
+contributions: it holds the layer's daily work.

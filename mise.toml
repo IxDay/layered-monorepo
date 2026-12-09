@@ -5,6 +5,7 @@
 rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
 nushell = "0.117.0"
 "cargo:josh-cli" = { version = "26.8.28", locked = true }
+"cargo:josh-proxy" = { version = "26.8.28", locked = true }
 
 [settings]
 # Build cargo tools from source with their Cargo.lock, not prebuilt binaries.
@@ -34,8 +35,8 @@ description = "Generate a large repo: <dir> [--files N] [--layers N] [--seed N]"
 run = "nu fixtures/gen-large.nu"
 
 [tasks.release]
-description = "Build the release binary that the scripts use"
-run = "cargo build --release --locked"
+description = "Build the release binaries that the scripts use"
+run = "cargo build --release --locked --bins --examples"
 
 [tasks.josh-e2e]
 description = "Josh experiments on the fixture (docs/josh.md §3-4)"
@@ -46,3 +47,8 @@ run = "nu scripts/josh-e2e.nu"
 description = "Josh timings: <repo> <layer> [extra commits] (docs/josh.md §5)"
 depends = ["release"]
 run = "nu scripts/josh-scale.nu"
+
+[tasks.josh-proxy-e2e]
+description = "josh-proxy clone/push + pre-receive hook (docs/josh.md §7): [work] [--large <repo> --large-layer <id>]"
+depends = ["release"]
+run = "nu scripts/josh-proxy-e2e.nu"
