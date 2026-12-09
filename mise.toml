@@ -1,0 +1,49 @@
+# Every tool of the project. Versions are pinned here; checksums are in
+# mise.lock. Bump a version with `mise use <tool>@<version>`, then `mise lock`.
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
+nushell = "0.117.0"
+python = "3.15.2"
+"cargo:josh-cli" = { version = "26.8.28", locked = true }
+
+[settings]
+# Build cargo tools from source with their Cargo.lock, not prebuilt binaries.
+cargo.binstall = false
+
+[tasks.lint]
+description = "Check format and lints"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --locked --all-targets -- -D warnings",
+]
+
+[tasks.test]
+description = "Run all tests"
+run = "cargo test --locked"
+
+[tasks.ci]
+description = "Everything CI runs"
+depends = ["lint", "test"]
+
+[tasks.fixture]
+description = "Build the small fixture repo in .work/fixture"
+run = "nu fixtures/build.nu"
+
+[tasks.gen-large]
+description = "Generate a large repo: <dir> [--files N] [--layers N] [--seed N]"
+run = "python -I fixtures/gen-large.py"
+
+[tasks.release]
+description = "Build the release binary that the scripts use"
+run = "cargo build --release --locked"
+
+[tasks.josh-e2e]
+description = "Josh experiments on the fixture (docs/josh.md §3-4)"
+depends = ["release"]
+run = "nu scripts/josh-e2e.nu"
+
+[tasks.josh-scale]
+description = "Josh timings: <repo> <layer> [extra commits] (docs/josh.md §5)"
+depends = ["release"]
+run = "nu scripts/josh-scale.nu"

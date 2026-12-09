@@ -18,8 +18,9 @@ UNVERIFIED in the notes.
 ## The `layer` CLI (Phase 1)
 
 ```sh
+mise install                               # pinned tools (see AGENT.md)
 cargo build
-./fixtures/build.sh                        # test repo in .work/fixture
+mise run fixture                           # test repo in .work/fixture
 L=target/debug/layer R=.work/fixture
 $L --repo $R check                         # E1-E9 errors, W1 warnings
 $L --repo $R view product                  # resolved view: path, source, kind
@@ -30,5 +31,5 @@ $L --repo $R override core/config.yaml     # copy a lower file as an override
 $L --repo $R josh-filter platform          # Josh filter of a layer (Phase 2)
 ```
 
-`cargo test` builds the fixture and checks every command against
+`mise run test` builds the fixture and checks every command against
 `fixtures/expected/`, plus one test per spec rule.

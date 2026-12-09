@@ -20,21 +20,19 @@ Short answer:
 
 | Item | Value |
 |---|---|
-| Josh | `cargo install --locked josh-cli --version 26.8.28` (crates.io). Gives `josh` and `josh-filter`. |
+| Josh | josh-cli 26.8.28, pinned in `mise.toml` (`cargo:josh-cli`, built with `--locked`). Gives `josh` and `josh-filter`. |
 | josh-proxy | Not tested. The `josh` CLI uses the same filter engine, but it filters on the client (§5). |
 | Machine | Apple M4 Pro, macOS 27.2.1, git 2.56.1 |
 | Filter generator | `layer josh-filter <layer> [--overlay]` (this PR) |
-| Experiments | `scripts/josh-e2e.sh` (fixture), `scripts/josh-scale.sh` (timings) |
+| Experiments | `scripts/josh-e2e.nu` (fixture), `scripts/josh-scale.nu` (timings) |
 
 To repeat:
 
 ```sh
-cargo install --locked josh-cli --version 26.8.28 --root .work/tools
-cargo build --release
-export PATH=$PWD/.work/tools/bin:$PWD/target/release:$PATH
-scripts/josh-e2e.sh                       # writes to .work/josh-e2e
-python3 -I fixtures/gen-large.py .work/scale/r100k --files 100000 --layers 50
-scripts/josh-scale.sh .work/scale/r100k group0/l45 1000
+mise install                                   # josh-cli and the other tools
+mise run josh-e2e                              # writes to .work/josh-e2e
+mise run gen-large .work/scale/r100k --files 100000 --layers 50
+mise run josh-scale .work/scale/r100k group0/l45 1000
 ```
 
 ## 2. The filter
@@ -77,7 +75,7 @@ $ layer josh-filter --overlay product
 ## 3. Model A results
 
 All cases: `josh clone file://<bare monorepo> <filter> <dir>`, edit,
-`git commit`, `josh push origin main`. Output from `scripts/josh-e2e.sh`.
+`git commit`, `josh push origin main`. Output from `scripts/josh-e2e.nu`.
 
 | Case | Result |
 |---|---|
@@ -195,7 +193,7 @@ cannot express it and one case loses data without an error.
 
 ## 5. Timings
 
-`scripts/josh-scale.sh <repo> <layer> [N]`: `josh-filter` on a bare copy,
+`scripts/josh-scale.nu <repo> <layer> [N]`: `josh-filter` on a bare copy,
 biggest layer of the repo, with N extra commits (each changes one file of
 the layer). "first" has an empty Josh cache; "again" is the same filter with
 a warm cache; "+1 commit" is after one more commit. Each value is one run.

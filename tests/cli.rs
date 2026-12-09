@@ -13,13 +13,14 @@ fn root() -> PathBuf {
 fn fixture() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
-    let ok = Command::new(root().join("fixtures/build.sh"))
+    let ok = Command::new("nu")
+        .arg(root().join("fixtures/build.nu"))
         .arg(&repo)
         .output()
         .unwrap()
         .status
         .success();
-    assert!(ok, "fixtures/build.sh failed");
+    assert!(ok, "fixtures/build.nu failed");
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["config", "user.email", "t@example.invalid"]);
     (tmp, repo)
