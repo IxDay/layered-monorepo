@@ -102,7 +102,11 @@ fn serve(stream: TcpStream, root: &Path) -> io::Result<()> {
     let mut out = Vec::new();
     child.stdout.take().unwrap().read_to_end(&mut out)?;
     child.wait()?;
-    writer.join().unwrap()?;
+    // The backend may answer without reading all input (EPIPE): still reply.
+    match writer.join().unwrap() {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e),
+        _ => {}
+    }
 
     let split = out
         .windows(4)

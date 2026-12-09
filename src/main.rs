@@ -213,10 +213,68 @@ fn current(git: &Git, layer: Option<String>) -> Result<String> {
     Ok(text.trim().to_string())
 }
 
-/// Record the current layer and install the pre-commit hook.
+/// Record the current layer and install the pre-commit hook. In a Josh
+/// clone, also record the directories the filter of `origin` excludes:
+/// josh-proxy drops a pushed file under them without an error.
 fn setup(git: &Git, layer: &str) -> Result<()> {
     fs::write(git.git_path("layer")?, format!("{layer}\n"))?;
+    let url = git
+        .run(&["config", "--get", "remote.origin.url"])
+        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+        .unwrap_or_default();
+    let excluded: String = josh_excludes(&url)
+        .iter()
+        .map(|d| format!("{d}\n"))
+        .collect();
+    fs::write(git.git_path("layer-excluded")?, excluded)?;
     install_hook(git)
+}
+
+/// Directories that the Josh filter in a URL includes (`+dir`) or excludes
+/// (`-dir`), except `.layer/` (spec §3.3 covers those). The longest
+/// matching entry decides for a path.
+fn josh_excludes(url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if url.contains(".git:/:") {
+        out.push("+".to_string());
+    }
+    let mut stack = Vec::new();
+    let mut rest = url;
+    while let Some(c) = rest.chars().next() {
+        if let Some(r) = rest.strip_prefix(":exclude[") {
+            stack.push(true);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("::") {
+            let end = r.find([',', '[', ']', ':']).unwrap_or(r.len());
+            let dir = &r[..end];
+            let excluded = stack.last() == Some(&true);
+            if dir.ends_with('/') && !(excluded && dir.ends_with(".layer/")) {
+                out.push(format!("{}{dir}", if excluded { '-' } else { '+' }));
+            }
+            rest = &r[end..];
+        } else {
+            match c {
+                '[' => stack.push(false),
+                ']' => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// The excluded directory that `path` is under, if the longest matching
+/// entry of `entries` (from `josh_excludes`) excludes it.
+fn excluded_dir<'a>(entries: &'a [String], path: &str) -> Option<&'a str> {
+    entries
+        .iter()
+        .filter(|e| path.starts_with(&e[1..]))
+        .max_by_key(|e| e.len())
+        .filter(|e| e.starts_with('-'))
+        .map(|e| &e[1..])
 }
 
 fn install_hook(git: &Git) -> Result<()> {
@@ -246,6 +304,11 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     if git.run(&["rev-parse", "--verify", "-q", rev]).is_err() {
         return Ok(ExitCode::SUCCESS);
     }
+    let excluded: Vec<String> = fs::read_to_string(git.git_path("layer-excluded")?)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
     let (repo, _) = load(git, rev, false)?;
     known(&repo, layer)?;
     let writable = repo.writable(layer);
@@ -253,13 +316,25 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     let mut refused = 0;
     for path in git.staged_paths()? {
         let owner = repo.owner(&path);
-        if !owner.is_some_and(|o| writable.contains(o)) {
-            if refused < SHOWN {
-                let owner = owner.unwrap_or("no layer");
-                eprintln!("E9\t{layer}\t{path}\tnot writable from {layer} (owned by {owner})");
-            }
-            refused += 1;
+        let why = if let Some(d) = excluded_dir(&excluded, &path) {
+            format!("in {d}, a nested layer this clone does not contain")
+        } else if !owner.is_some_and(|o| writable.contains(o)) {
+            format!(
+                "not writable from {layer} (owned by {})",
+                owner.unwrap_or("no layer")
+            )
+        } else if is_reserved(&path) && owner != Some(layer) {
+            format!(
+                "in the .layer/ of {}, not of {layer}",
+                owner.unwrap_or("no layer")
+            )
+        } else {
+            continue;
+        };
+        if refused < SHOWN {
+            eprintln!("E9\t{layer}\t{path}\t{why}");
         }
+        refused += 1;
     }
     if refused > SHOWN {
         eprintln!("E9\t{layer}\t\t{} more paths not shown", refused - SHOWN);
@@ -268,19 +343,25 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
 }
 
 /// Env var with the owner names (`owners` entries of `LAYER.toml`) of the
-/// pusher, separated by commas or spaces. The Git host sets it.
+/// pusher, separated by commas or spaces. Only the Git host may set it.
 const OWNERS_ENV: &str = "LAYER_OWNERS";
+/// Env var: most full tree checks in one push (default below).
+const MAX_CHECKS_ENV: &str = "LAYER_MAX_CHECKS";
+const MAX_CHECKS: usize = 200;
 
 fn is_zero(oid: &str) -> bool {
     oid.bytes().all(|b| b == b'0')
 }
 
-/// Layers, errors and contribution targets at one commit.
+/// An error, compared by code, layer and path (not by message).
+type ErrKey = (String, String, String);
+
+/// `layer check` errors and contribution targets at one commit.
 #[derive(Default)]
 struct State {
-    repo: Option<Repo>,
-    errors: BTreeSet<String>,
-    /// Paths whose change can change the errors: contribution targets.
+    errors: BTreeMap<ErrKey, String>,
+    /// Paths whose change can change the errors. Every `.layer/tree/` file
+    /// gives a contribution or a diagnostic with its target as path.
     targets: BTreeSet<String>,
 }
 
@@ -289,30 +370,51 @@ impl State {
         let (repo, _) = load(git, rev, true)?;
         let diags = repo.check();
         let mut targets: BTreeSet<String> = diags.iter().map(|d| d.path.clone()).collect();
-        for path in repo.files.keys() {
-            let tree = path
-                .strip_prefix(".layer/tree/")
-                .or_else(|| path.split_once("/.layer/tree/").map(|(_, t)| t));
-            targets.extend(tree.map(str::to_string));
-        }
         for l in repo.layers.values() {
             targets.extend(l.contribs.iter().map(|c| c.target.clone()));
         }
         let errors = diags
             .iter()
             .filter(|d| d.is_error())
-            .map(|d| d.to_string())
+            .map(|d| {
+                (
+                    (d.code.to_string(), d.layer.clone(), d.path.clone()),
+                    d.to_string(),
+                )
+            })
             .collect();
-        Ok(Self {
-            repo: Some(repo),
-            errors,
-            targets,
-        })
+        Ok(Self { errors, targets })
     }
 
     /// `path` can change the result of `layer check`.
     fn relevant(&self, path: &str) -> bool {
         layer_file_id(path).is_some() || is_reserved(path) || self.targets.contains(path)
+    }
+}
+
+/// Per-commit states, with a limit on full tree checks.
+struct States<'a> {
+    git: &'a Git,
+    map: BTreeMap<String, Rc<State>>,
+    loads: usize,
+    max: usize,
+}
+
+impl States<'_> {
+    fn get(&mut self, rev: &str) -> Result<Rc<State>> {
+        if let Some(s) = self.map.get(rev) {
+            return Ok(s.clone());
+        }
+        self.loads += 1;
+        if self.loads > self.max {
+            bail!(
+                "push needs more than {} full tree checks: push it in parts, or raise {MAX_CHECKS_ENV}",
+                self.max
+            );
+        }
+        let s = Rc::new(State::load(self.git, rev)?);
+        self.map.insert(rev.to_string(), s.clone());
+        Ok(s)
     }
 }
 
@@ -323,51 +425,67 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             .map(str::to_string)
             .collect()
     });
+    let max = match std::env::var(MAX_CHECKS_ENV) {
+        Ok(v) => v.parse().with_context(|| format!("{MAX_CHECKS_ENV}={v}"))?,
+        Err(_) => MAX_CHECKS,
+    };
+    let default = git.head_ref();
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
-    let mut states: BTreeMap<String, Rc<State>> = BTreeMap::new();
-    let empty = Rc::new(State::default());
+    let mut states = States {
+        git,
+        map: BTreeMap::new(),
+        loads: 0,
+        max,
+    };
     let mut refused = 0;
     for line in input.lines() {
-        let [_old, new, name] = line.split(' ').collect::<Vec<_>>()[..] else {
+        let [old, new, name] = line.split(' ').collect::<Vec<_>>()[..] else {
             bail!("bad pre-receive line: {line}");
         };
         if is_zero(new) {
+            if default.as_deref() == Some(name) {
+                eprintln!("E10\t\t{name}\tthe default branch cannot be deleted");
+                refused += 1;
+            }
             continue;
         }
+        // E10 on the net change of the ref.
+        let base = if is_zero(old) {
+            git.resolve("HEAD")
+        } else {
+            Some(old.to_string())
+        };
+        refused += protected(git, base.as_deref(), new, name, pusher.as_ref())?;
+
+        // S1: each new commit adds no error that none of its parents has.
         for c in git.new_commits(new)? {
-            if states.contains_key(&c) {
+            if states.map.contains_key(&c) {
                 continue;
             }
             let parents = git.parents(&c)?;
-            let before = match parents.first() {
-                Some(p) => match states.get(p) {
-                    Some(s) => s.clone(),
-                    None => Rc::new(State::load(git, p)?),
-                },
-                None => empty.clone(),
-            };
-            let merge = parents.len() > 1;
-            let paths = match parents.first() {
-                Some(_) => git.changed_paths(&c, merge)?,
-                None => Vec::new(),
-            };
-            let short = &c[..12];
-            if let Some(repo) = &before.repo {
-                refused += protected(repo, short, &paths, pusher.as_ref());
+            let mut before = Vec::new();
+            for p in &parents {
+                before.push(states.get(p)?);
             }
-            // S1: each commit adds no error to its first parent. A commit
-            // that touches nothing relevant keeps the parent's state.
-            let after = if parents.is_empty() || merge || paths.iter().any(|p| before.relevant(p)) {
-                Rc::new(State::load(git, &c)?)
+            let simple = parents.len() == 1;
+            let after = if simple
+                && !git
+                    .diff_paths(&parents[0], &c)?
+                    .iter()
+                    .any(|p| before[0].relevant(p))
+            {
+                before[0].clone()
             } else {
-                before.clone()
+                states.get(&c)?
             };
-            for d in after.errors.difference(&before.errors) {
-                eprintln!("{d}\t({short} in {name})");
-                refused += 1;
+            for (key, d) in &after.errors {
+                if !before.iter().any(|b| b.errors.contains_key(key)) {
+                    eprintln!("{d}\t({} in {name})", &c[..12]);
+                    refused += 1;
+                }
             }
-            states.insert(c, after);
+            states.map.insert(c, after);
         }
     }
     if refused > 0 {
@@ -376,48 +494,80 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
     Ok(exit(refused > 0))
 }
 
-/// E10 for each changed path that is protected at the parent `repo` and
-/// that the pusher does not own.
-fn protected(
-    repo: &Repo,
-    commit: &str,
-    paths: &[String],
-    pusher: Option<&BTreeSet<String>>,
-) -> usize {
-    let mut refused = 0;
-    for path in paths {
-        let (layer, what) = match layer_file_id(path) {
-            Some(id) if repo.layers.contains_key(&id) => (id, "layer file"),
-            Some(_) => match repo.owner(path) {
-                Some(o) => (o.to_string(), "new layer inside"),
-                None => continue,
-            },
-            None => match repo.owner(path) {
-                Some(o) if is_reserved(path) => (o.to_string(), ".layer/ path"),
-                Some(o) if repo.sealed_entry(o, path) => (o.to_string(), "sealed path"),
-                _ => continue,
-            },
-        };
-        let owners = &repo.layers[&layer].cfg.owners;
-        if owners.is_empty() || pusher.is_some_and(|p| owners.iter().any(|o| p.contains(o))) {
-            continue;
-        }
-        let who = pusher.map_or_else(
-            || format!("{OWNERS_ENV} not set"),
-            |p| {
-                format!(
-                    "pusher owns {}",
-                    p.iter().cloned().collect::<Vec<_>>().join(",")
-                )
-            },
-        );
-        eprintln!(
-            "E10\t{layer}\t{path}\t{commit}: {what} needs an owner ({}); {who}",
-            owners.join(",")
-        );
-        refused += 1;
+/// The layer that protects `path` in `repo`, and why (spec §8).
+fn protection(repo: &Repo, path: &str) -> Option<(String, &'static str)> {
+    match layer_file_id(path) {
+        Some(id) if repo.layers.contains_key(&id) => Some((id, "layer file")),
+        Some(_) => repo
+            .owner(path)
+            .map(|o| (o.to_string(), "new layer inside")),
+        None => match repo.owner(path) {
+            Some(o) if is_reserved(path) => Some((o.to_string(), ".layer/ path")),
+            Some(o) if repo.sealed_entry(o, path) => Some((o.to_string(), "sealed path")),
+            _ => None,
+        },
     }
-    refused
+}
+
+/// E10 for each path that differs between `base` (none: the empty tree) and
+/// `new`, is protected at `base` (or at `new` by a layer that `base` does not
+/// have), and that the pusher does not own.
+fn protected(
+    git: &Git,
+    base: Option<&str>,
+    new: &str,
+    name: &str,
+    pusher: Option<&BTreeSet<String>>,
+) -> Result<usize> {
+    let paths = match base {
+        Some(b) => git.diff_paths(b, new)?,
+        None => git.ls_tree(new)?.into_keys().collect(),
+    };
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    // repos[0] is the base; repos[1] the new tip (all new layers if no base).
+    let mut repos = Vec::new();
+    if let Some(b) = base {
+        repos.push(load(git, b, false)?.0);
+    }
+    repos.push(load(git, new, false)?.0);
+    let tip = repos.len() - 1;
+    let mut seen = BTreeSet::new();
+    let mut refused = 0;
+    for path in &paths {
+        for (i, repo) in repos.iter().enumerate() {
+            let Some((layer, what)) = protection(repo, path) else {
+                continue;
+            };
+            if i == tip && tip > 0 && repos[0].layers.contains_key(&layer) {
+                continue;
+            }
+            let owners = repo.resolved_owners(&layer);
+            if pusher.is_some_and(|p| owners.iter().any(|o| p.contains(o)))
+                || !seen.insert((layer.clone(), path.clone()))
+            {
+                continue;
+            }
+            let who = pusher.map_or_else(
+                || format!("{OWNERS_ENV} not set"),
+                |p| {
+                    format!(
+                        "pusher owns {}",
+                        p.iter().cloned().collect::<Vec<_>>().join(",")
+                    )
+                },
+            );
+            let need = if owners.is_empty() {
+                "no owners: refused".to_string()
+            } else {
+                owners.into_iter().collect::<Vec<_>>().join(",")
+            };
+            eprintln!("E10\t{layer}\t{path}\t{what} needs an owner ({need}); {who}; in {name}");
+            refused += 1;
+        }
+    }
+    Ok(refused)
 }
 
 fn contrib_path(git: &Git, layer: &str) -> PathBuf {

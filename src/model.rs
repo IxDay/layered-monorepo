@@ -357,6 +357,24 @@ impl Repo {
             || self.sealed_entry(owner, path)
     }
 
+    /// Owners of a layer plus the owners of every layer whose directory
+    /// contains it (like Google OWNERS files).
+    pub fn resolved_owners(&self, id: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut cur = Some(id);
+        while let Some(dir) = cur {
+            if let Some(l) = self.layers.get(dir) {
+                out.extend(l.cfg.owners.iter().cloned());
+            }
+            cur = match dir.rsplit_once('/') {
+                Some((parent, _)) => Some(parent),
+                None if dir != ROOT => Some(ROOT),
+                None => None,
+            };
+        }
+        out
+    }
+
     /// `path` is in a `sealed` entry of `owner`'s `LAYER.toml`.
     pub fn sealed_entry(&self, owner: &str, path: &str) -> bool {
         self.layers[owner]

@@ -59,6 +59,9 @@ def main [
   --large-layer: string # Layer of --large to clone
   --port: int = 8765 # josh-proxy port; the upstream uses port + 1
 ] {
+  if $large != null and $large_layer == null {
+    error make {msg: "--large needs --large-layer"}
+  }
   let root = $env.FILE_PWD | path dirname
   let work = $work | default ($root | path join .work josh-proxy-e2e) | path expand
   if ($work | path exists) {
@@ -148,6 +151,15 @@ def cases [work: path, proxy: string, upstream: string, mono: path, large_layer,
   title "P5 new file in another layer (E4): pre-receive refuses"
   write platform/.layer/tree/core/new.txt 'x'
   push "platform: add into core"
+  ^git reset -q --hard origin/main
+
+  title "P7 new file under platform/web (a nested layer the filter excludes)"
+  mkdir platform/web
+  write platform/web/new.txt 'from the platform clone'
+  push "platform: file under web"
+  print "  again with --no-verify:"
+  push --no-verify "platform: file under web"
+  print $"  in mono: (^git -C $mono ls-tree -r --name-only main -- platform/web/new.txt | str trim | default -e '(absent)')"
   ^git reset -q --hard origin/main
 
   title "P6 one commit over platform/web and platform"

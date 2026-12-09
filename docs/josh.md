@@ -296,23 +296,30 @@ git clone 'http://127.0.0.1:8765/mono.git:[::core/:exclude[::core/.layer/],::pla
 
 ### 7.2 Results on the fixture
 
+Source: one run of `mise run josh-proxy-e2e`. The sample outputs below are
+copied from that run (commit IDs change with each run).
+
 | Case | Result |
 |---|---|
 | P1 clone `platform` | Works. Same 10 files and same 2-commit history as A1 (§3). |
 | P2 `layer setup platform`, edit `core/LICENSE`, commit | Refused by the pre-commit hook: `E9 platform core/LICENSE not writable from platform`. |
 | P3 edit `platform/server.txt`, `git push origin HEAD:main` | Works. Monorepo commit `platform: v2` changes only `platform/server.txt`. |
 | P4 same edit of sealed `core/LICENSE` with `git commit --no-verify` | Refused by the pre-receive hook (E10). Josh passes the hook output to the client. |
-| P5 add `platform/.layer/tree/core/new.txt` | Refused by the pre-receive hook: `E4 platform core/new.txt ... (new in refs/heads/main)`. |
+| P5 add `platform/.layer/tree/core/new.txt` | Refused by the pre-receive hook (E4). |
+| P7 add `platform/web/new.txt` in the `platform` clone (`platform/web` is a nested layer that the filter excludes) | The pre-commit hook refuses it (E9, §8.3). With `--no-verify`, **josh-proxy drops the file without an error**: the push prints `REWRITE(...)` and exit 0, and the monorepo does not change. The server sees nothing, so only the client hook can catch this. |
 | P6 one commit over `platform/web` and `platform`, from a `platform/web` clone | Works. One monorepo commit, 2 files in 2 layers. `layer check` on the monorepo: 0 errors. |
 
-P4 output on the client (the double `remote:` is josh-proxy relaying the
-upstream):
+P4 and P5 output on the client (the double `remote:` is josh-proxy relaying
+the upstream):
 
 ```
-remote: remote: E10	core	core/LICENSE	66659d78fe09: sealed path needs an owner (@core-team); pusher owns @platform-team,@web-team
+remote: remote: E10	core	core/LICENSE	sealed path needs an owner (@core-team); pusher owns @platform-team,@web-team; in refs/heads/main
 remote: remote: layer: push refused: 1 errors (spec §8)
 remote:  ! [remote rejected] JOSH_PUSH -> main (pre-receive hook declined)
  ! [remote rejected] HEAD -> main (hook declined)
+
+remote: remote: E4	platform	core/new.txt	new file in core outside a drop-in directory	(a7e439dc6f35 in refs/heads/main)
+remote: remote: layer: push refused: 1 errors (spec §8)
 ```
 
 ### 7.3 Clone size: layer vs full
@@ -374,31 +381,59 @@ falls in one of three groups:
 
 ### 8.2 What the hook does
 
-`layer hook pre-receive` reads `<old> <new> <ref>` lines on stdin. For each
-ref update that is not a delete, it takes each new commit
-(`git rev-list <new> --not --all`, parents first) and compares it with its
-first parent:
+`layer hook pre-receive` reads `<old> <new> <ref>` lines on stdin. It has
+two checks with different scopes.
 
-- **S1, no new check errors.** Each E code of `layer check` at the commit
-  must also be at its first parent. So a bad commit cannot hide behind a
-  later fix in the same push. Errors that are already at the old tip and
-  new warnings pass, so a repo with an old error is not blocked.
-- **S2, protected paths (E10).** List the changed paths (for a merge: only
-  the paths that differ from every parent, so merging `main` does not count
-  the changes of others). Read the layers at the first parent. A path is
-  protected when it is:
-  - the `LAYER.toml` of a layer: its owners decide;
-  - a new `LAYER.toml`: the new layer takes files from the layer that owned
-    the directory, so the owners of that layer decide;
-  - under the `.layer/` directory of a layer (its contributions:
-    `tree/` files, `contrib.toml`, view files): its owners decide;
-  - in a `sealed` entry of its owner: the owners of that layer decide.
+**S1, no new check errors, per commit.** For each new commit
+(`git rev-list <new> --not --all`, parents first), each E code of
+`layer check` at the commit must be at one of its parents. Errors are
+compared by (code, layer, path), not by message. So:
 
-  The pusher passes when one of its owner names is in the `owners` list.
-  The host sets the names in `LAYER_OWNERS` (comma or space separated).
-  Without `LAYER_OWNERS`, every protected change is refused (fail closed).
-  A layer with an empty `owners` list has no protected paths. There are no
-  per-layer push rights: an own file that is not protected needs no owner.
+- a bad commit cannot hide behind a later fix in the same push;
+- errors already at the old tip do not block, and a merge of `main` into a
+  branch does not count the errors that `main` has;
+- warnings (W1) never refuse a push.
+
+**S2, protected paths (E10), on the net change of each ref update.** A
+per-commit check can be bypassed: a root commit has no parent to compare
+with, a merge can take content from an orphan or an old commit, and a
+force push to a commit the server has already seen adds no new commit. So
+S2 compares the old and the new tip of the ref, whatever the commits are:
+
+- base = the old tip. For a new ref: the tip of the default branch (`HEAD`
+  of the bare repo). If there is none: the empty tree, so every path is
+  changed.
+- paths = `git diff --name-only --no-renames <base> <new>`.
+- A path is protected, read from the layers at base, when it is:
+  - the `LAYER.toml` of a layer: protected by that layer;
+  - a new `LAYER.toml`: protected by the layer that owned the directory
+    (the new layer takes files from it);
+  - under the `.layer/` directory of a layer (its contributions: `tree/`
+    files, `contrib.toml`, view files): protected by that layer;
+  - in a `sealed` entry of its owner: protected by that layer.
+- The same rules apply at the new tip for layers that are not at base. So
+  a new layer needs an owner of its containing layer (at base) and of
+  itself (at new).
+- The owners of a layer X are the `owners` of X plus the `owners` of every
+  layer whose directory contains X (like Google OWNERS files,
+  `research/google/README.md` §2.2). If this set is empty, every change to
+  a path that X protects is refused (fail closed).
+
+Consequence: a new branch is compared with the default branch. A branch
+that starts from an old commit shows the later changes of `main` as its
+own, so a non-owner must start new branches from the current `main`.
+
+**Ref delete.** Delete of the default branch is refused. Other deletes are
+allowed.
+
+**Pusher identity.** The pusher passes S2 when one of its owner names is in
+the owner set. Only the Git host may set `LAYER_OWNERS` (comma or space
+separated) in the hook environment. Do not use a transport that passes the
+pusher's own environment to the hook (for example a local `file://` or SSH
+`git-receive-pack` that the pusher starts): then the pusher can choose its
+own owner names. Without `LAYER_OWNERS`, every protected change is refused
+(fail closed). There are no per-layer push rights: an own file that is not
+protected needs no owner.
 
 Install on the monorepo:
 
@@ -407,41 +442,70 @@ printf '#!/bin/sh\nexec layer hook pre-receive\n' > mono.git/hooks/pre-receive
 chmod +x mono.git/hooks/pre-receive
 ```
 
-Cost. The hook keeps the state (layers, errors, contribution targets) of
-each commit it has read. The `layer check` result changes only when a
-commit changes a `LAYER.toml`, a path under `.layer/`, or a contribution
-target. A commit that changes none of these keeps its parent's state and
-costs one `git diff-tree`. A merge, a root commit and a commit that changes
-such a path load and check the full tree. Measured on the 1M-file repo
-(`group3/l173`), hook only, one run each:
+**Cost.** S2 loads the layer files at base and at the new tip, once per ref
+update. S1 keeps the state (errors, contribution targets) of each commit it
+has read. A commit with one parent that changes no `LAYER.toml`, no path
+under `.layer/` and no contribution target keeps its parent's state: it
+costs one `git diff`. Every other commit (merge, root, or a change to such
+a path) costs one full load and `layer check` of its tree. The first parent
+outside the push costs one full check too. `LAYER_MAX_CHECKS` (default
+200) limits the full checks per push; above it the hook refuses with
+`push it in parts, or raise LAYER_MAX_CHECKS`.
+
+One manual run on the 1M-file repo (200 layers), hook only: a bare copy of
+the repo; commits made with `git commit-tree` on top of `main`; then
+`echo "<old> <new> refs/heads/main" | layer --repo <bare> hook
+pre-receive`. One run each:
 
 | Push | Time |
 |---|---|
-| 20 commits, each changes one plain file | 1.3 s (one full load of the old tip, then about 15 ms per commit) |
-| 5 commits, each changes one `.layer/tree/` file | 3.8 s (about 0.55 s per commit) |
+| 20 commits, each changes `group3/l173/conf.d/00-base.conf` (not a target) | 2.1 s: about 1.7 s fixed (S2 loads, first parent check), then about 20 ms per commit |
+| 5 commits, each changes a `.layer/tree/` file | 4.2 s: about 0.6 s per commit |
 
-Tests: `tests/cli.rs`, `pre_receive_*` (cross-layer push, new E4, old
-errors and new W1 pass, a bad commit followed by a fix in one push,
-sealed and `LAYER.toml` need an owner, `.layer/` needs an owner, a merge
-counts only its own changes).
+Tests (`tests/cli.rs`): `pre_receive_*`: cross-layer push, new E4, old
+errors and new W1 pass, bad commit then fix in one push, sealed and
+`LAYER.toml` need an owner, `.layer/` needs an owner, orphan commit to a new
+branch and to `main`, merge of an orphan, merge that takes an old sealed
+file, force push to `main~1` that reverts an owners change, owners inherit
+from containing layers, fail closed without `LAYER_OWNERS`, merge of `main`
+keeps the errors of `main`, default-branch delete, full-check limit.
 
 ### 8.3 Clone setup: `layer setup <layer>`
 
 After a josh-proxy clone, run `layer setup <layer>` in the clone. It writes
 `.git/layer` and installs the pre-commit hook, as `layer checkout` does,
 but it does not touch sparse-checkout (the clone has only the closure).
-Test: `setup_records_layer_and_installs_hook`.
+
+The clone does not contain the nested layers that the filter excludes (for
+`platform`: `platform/web/`). Without them, the hook sees a new file under
+`platform/web/` as a `platform` file, and josh-proxy drops it on push
+without an error (P7). So `layer setup` also reads the filter in the URL of
+`origin`, and writes its included (`+dir`) and excluded (`-dir`, not
+`.layer/`) directories to `.git/layer-excluded`. The pre-commit hook
+refuses a path when the longest matching entry is an exclude (E9). So a
+`platform/web` clone can still change `platform/web/`: that filter excludes
+it from the `platform` part, but includes it as its own part.
+The hook also refuses a path under the `.layer/` of another layer (spec
+§3.3), which the filter also drops.
+
+Tests: `setup_records_layer_and_installs_hook`,
+`setup_refuses_paths_the_josh_filter_drops`,
+`setup_allows_a_nested_layer_the_filter_includes`,
+`pre_commit_refuses_layer_dir_of_another_layer`.
 
 ### 8.4 Open questions
 
-Decided 2026-12-09: `.layer/` is protected like `LAYER.toml`, and the hook
-checks every pushed commit, not only the tip. No per-layer push rights.
+Decided 2026-12-09: `.layer/` is protected like `LAYER.toml`; S1 checks
+every pushed commit; S2 checks the net change of each ref; owners inherit
+from containing layers; no per-layer push rights.
 
 1. The host must map the pusher to owner names. Spec `owners` are names
    like `@core-team`, with no membership list in the repo. Which system is
    the source of truth (the Git host's teams)?
-2. E9 cannot be checked on the server. The decision is: no per-layer push
-   rights. A read-only layer stays a client rule.
+2. A non-owner cannot push a new branch that starts from an old commit
+   when `main` has since changed a protected path (§8.2). Is that
+   acceptable, or should the base of a new ref be the merge base with the
+   default branch (which an orphan or a merge can game)?
 3. Model B (overlay clones): the server sees B5 (a new file in a drop-in
    directory lands in the lower layer) as a normal own-file change, and B6
-   sends nothing. The hook cannot catch either.
+   and P7 send nothing. Only the client hook can catch these.

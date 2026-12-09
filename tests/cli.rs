@@ -367,7 +367,11 @@ fn pre_receive_sealed_and_layer_file_need_owner() {
             .success()
     );
 
-    fs::write(work.join("platform/LAYER.toml"), "include = [\"core\"]\n").unwrap();
+    fs::write(
+        work.join("platform/LAYER.toml"),
+        "include = [\"core\"]\nowners = [\"@platform-team\"]\n",
+    )
+    .unwrap();
     let out = push_as(&work, "drop readonly", "@web-team");
     assert!(stderr(&out).contains("E10\tplatform\tplatform/LAYER.toml"));
     assert!(push_env(&work, "@platform-team").status.success());
@@ -495,4 +499,343 @@ fn pre_receive_layer_dir_needs_owner() {
         "{err}"
     );
     assert!(push_env(&work, "@platform-team").status.success());
+}
+
+/// Push a refspec; `env` sets (Some) or removes (None) variables.
+fn push_ref(work: &Path, refspec: &str, env: &[(&str, Option<&str>)]) -> Output {
+    let path = format!(
+        "{}:{}",
+        Path::new(BIN).parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(work)
+        .args(["push", "-q", "origin", refspec])
+        .env("PATH", path);
+    for (k, v) in env {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    cmd.output().unwrap()
+}
+
+fn as_owner(o: &str) -> [(&str, Option<&str>); 1] {
+    [("LAYER_OWNERS", Some(o))]
+}
+
+fn rev(work: &Path, r: &str) -> String {
+    stdout(&git(work, &["rev-parse", r])).trim().to_string()
+}
+
+/// A merge commit with the current index as tree; returns its ID.
+fn merge_commit(work: &Path, tree: &str, parents: &[&str]) -> String {
+    let mut args = vec!["commit-tree", tree, "-m", "merge"];
+    for p in parents {
+        args.extend(["-p", p]);
+    }
+    stdout(&git(work, &args)).trim().to_string()
+}
+
+#[test]
+fn pre_receive_orphan_commit_needs_owner() {
+    let (_tmp, _mono, work) = server();
+    assert!(
+        git(&work, &["checkout", "-q", "--orphan", "o"])
+            .status
+            .success()
+    );
+    fs::write(work.join("core/LICENSE"), "orphan\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(git(&work, &["commit", "-qm", "orphan"]).status.success());
+    for refspec in ["o:refs/heads/o", "+o:main"] {
+        let out = push_ref(&work, refspec, &as_owner("@platform-team"));
+        assert!(!out.status.success(), "{refspec}");
+        assert!(
+            stderr(&out).contains("E10\tcore\tcore/LICENSE\t"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    for refspec in ["o:refs/heads/o", "+o:main"] {
+        let out = push_ref(&work, refspec, &as_owner("@core-team"));
+        assert!(out.status.success(), "{refspec}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn pre_receive_merge_of_orphan_needs_owner() {
+    let (_tmp, _mono, work) = server();
+    let main = rev(&work, "main");
+    assert!(
+        git(&work, &["checkout", "-q", "--orphan", "o"])
+            .status
+            .success()
+    );
+    fs::write(work.join("core/LICENSE"), "orphan\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(git(&work, &["commit", "-qm", "orphan"]).status.success());
+    let tree = rev(&work, "o^{tree}");
+    let m = merge_commit(&work, &tree, &[&main, "o"]);
+    let refspec = format!("{m}:refs/heads/main");
+    let out = push_ref(&work, &refspec, &as_owner("@platform-team"));
+    assert!(
+        stderr(&out).contains("E10\tcore\tcore/LICENSE\t"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        push_ref(&work, &refspec, &as_owner("@core-team"))
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn pre_receive_merge_with_old_sealed_file_needs_owner() {
+    let (_tmp, _mono, work) = server();
+    fs::write(work.join("core/LICENSE"), "v2\n").unwrap();
+    assert!(push_as(&work, "license v2", "@core-team").status.success());
+    // Merge the old parent back and take its LICENSE.
+    assert!(
+        git(&work, &["checkout", "-q", "main~1", "--", "core/LICENSE"])
+            .status
+            .success()
+    );
+    let tree = stdout(&git(&work, &["write-tree"])).trim().to_string();
+    let m = merge_commit(&work, &tree, &["main", "main~1"]);
+    let refspec = format!("{m}:refs/heads/main");
+    let out = push_ref(&work, &refspec, &as_owner("@platform-team"));
+    assert!(
+        stderr(&out).contains("E10\tcore\tcore/LICENSE\t"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        push_ref(&work, &refspec, &as_owner("@core-team"))
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn pre_receive_force_push_revert_needs_owner() {
+    let (_tmp, _mono, work) = server();
+    let toml = fs::read_to_string(work.join("core/LAYER.toml")).unwrap();
+    fs::write(
+        work.join("core/LAYER.toml"),
+        toml.replace("[\"@core-team\"]", "[\"@core-team\", \"@ops\"]"),
+    )
+    .unwrap();
+    assert!(push_as(&work, "add owner", "@core-team").status.success());
+    // No new commit: the server already has main~1.
+    let out = push_ref(&work, "+HEAD~1:main", &as_owner("@platform-team"));
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("E10\tcore\tcore/LAYER.toml\t"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        push_ref(&work, "+HEAD~1:main", &as_owner("@ops"))
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn pre_receive_owners_inherit_from_containing_layers() {
+    let (_tmp, _mono, work) = server();
+    fs::create_dir_all(work.join("core/sub")).unwrap();
+    fs::write(work.join("core/sub/LAYER.toml"), "owners = []\n").unwrap();
+    fs::write(work.join("core/sub/a.txt"), "a\n").unwrap();
+    let out = push_as(&work, "new layer", "@core-team");
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::write(
+        work.join("core/sub/LAYER.toml"),
+        "owners = []\ninclude = []\n",
+    )
+    .unwrap();
+    let out = push_as(&work, "edit layer", "@x");
+    assert!(
+        stderr(&out).contains("E10\tcore/sub\tcore/sub/LAYER.toml\t"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(push_env(&work, "@core-team").status.success());
+}
+
+#[test]
+fn pre_receive_fails_closed_without_owners_env() {
+    let (_tmp, _mono, work) = server();
+    fs::write(work.join("core/LICENSE"), "v2\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "license"]).status.success());
+    let out = push_ref(&work, "HEAD:main", &[("LAYER_OWNERS", None)]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("LAYER_OWNERS not set"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn pre_receive_merge_of_main_keeps_errors_of_main() {
+    let (_tmp, mono, work) = server();
+    assert!(
+        push_ref(&work, "main:refs/heads/b", &as_owner(""))
+            .status
+            .success()
+    );
+    // An error lands on main with the hook off.
+    let hook = mono.join("hooks/pre-receive");
+    let off = mono.join("hooks/off");
+    fs::rename(&hook, &off).unwrap();
+    fs::write(work.join("product/.layer/tree/core/new.txt"), "x\n").unwrap();
+    assert!(push_as(&work, "e4", "").status.success());
+    fs::rename(&off, &hook).unwrap();
+    // Branch b merges main: the E4 comes from a parent, it is not new.
+    assert!(
+        git(&work, &["checkout", "-q", "-b", "b", "main~1"])
+            .status
+            .success()
+    );
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "platform"]).status.success());
+    assert!(
+        git(&work, &["merge", "-q", "--no-edit", "main"])
+            .status
+            .success()
+    );
+    let out = push_ref(&work, "b:refs/heads/b", &as_owner("@product-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn pre_receive_refuses_default_branch_delete() {
+    let (_tmp, _mono, work) = server();
+    assert!(
+        push_ref(&work, "main:refs/heads/b", &as_owner(""))
+            .status
+            .success()
+    );
+    assert!(
+        push_ref(&work, ":refs/heads/b", &as_owner(""))
+            .status
+            .success()
+    );
+    let out = push_ref(&work, ":refs/heads/main", &as_owner("@core-team"));
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("default branch cannot be deleted"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn pre_receive_limits_full_checks() {
+    let (_tmp, _mono, work) = server();
+    for i in 0..3 {
+        fs::write(
+            work.join("product/.layer/tree/core/conf.d/20-product.conf"),
+            format!("{i}\n"),
+        )
+        .unwrap();
+        assert!(git(&work, &["commit", "-qam", "drop-in"]).status.success());
+    }
+    let env = [
+        ("LAYER_OWNERS", Some("@product-team")),
+        ("LAYER_MAX_CHECKS", Some("2")),
+    ];
+    let out = push_ref(&work, "HEAD:main", &env);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("push it in parts"),
+        "{}",
+        stderr(&out)
+    );
+    let env = [("LAYER_OWNERS", Some("@product-team"))];
+    assert!(push_ref(&work, "HEAD:main", &env).status.success());
+}
+
+#[test]
+fn setup_refuses_paths_the_josh_filter_drops() {
+    let (tmp, repo) = fixture();
+    let clone = tmp.path().join("clone");
+    assert!(
+        git(
+            tmp.path(),
+            &["clone", "-q", repo.to_str().unwrap(), "clone"]
+        )
+        .status
+        .success()
+    );
+    git(&clone, &["config", "user.name", "t"]);
+    git(&clone, &["config", "user.email", "t@example.invalid"]);
+    let filter = stdout(&layer(&repo, &["josh-filter", "platform"]));
+    let url = format!("http://127.0.0.1:1/mono.git{}.git", filter.trim());
+    assert!(
+        git(&clone, &["remote", "set-url", "origin", &url])
+            .status
+            .success()
+    );
+    assert!(layer(&clone, &["setup", "platform"]).status.success());
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/layer-excluded")).unwrap(),
+        "+core/\n+platform/\n-platform/web/\n"
+    );
+    fs::write(clone.join("platform/web/new.txt"), "x\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    let out = git(&clone, &["commit", "-qm", "into web"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("E9\tplatform\tplatform/web/new.txt\tin platform/web/"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn pre_commit_refuses_layer_dir_of_another_layer() {
+    let (_tmp, repo) = fixture();
+    assert!(layer(&repo, &["checkout", "platform/web"]).status.success());
+    fs::write(repo.join("platform/.layer/tree/core/config.yaml"), "x\n").unwrap();
+    let out = git(&repo, &["commit", "-qam", "edit platform override"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("in the .layer/ of platform"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn setup_allows_a_nested_layer_the_filter_includes() {
+    let (tmp, repo) = fixture();
+    let clone = tmp.path().join("clone");
+    assert!(
+        git(
+            tmp.path(),
+            &["clone", "-q", repo.to_str().unwrap(), "clone"]
+        )
+        .status
+        .success()
+    );
+    git(&clone, &["config", "user.name", "t"]);
+    git(&clone, &["config", "user.email", "t@example.invalid"]);
+    let filter = stdout(&layer(&repo, &["josh-filter", "platform/web"]));
+    let url = format!("http://127.0.0.1:1/mono.git{}.git", filter.trim());
+    assert!(
+        git(&clone, &["remote", "set-url", "origin", &url])
+            .status
+            .success()
+    );
+    assert!(layer(&clone, &["setup", "platform/web"]).status.success());
+    fs::write(clone.join("platform/web/app.txt"), "v2\n").unwrap();
+    fs::write(clone.join("platform/server.txt"), "v2\n").unwrap();
+    let out = git(&clone, &["commit", "-qam", "web+platform"]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
