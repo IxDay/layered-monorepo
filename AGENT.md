@@ -29,8 +29,10 @@ the goal and `spec/layers.md` for the layer model first.
   parsing with `grep`, `awk` and `sed`.
 - An external command that fails stops the script. Use `complete` only
   when a failure is an expected result, and check `exit_code`.
-- Exception: `fixtures/gen-large.py` stays Python (it needs Git blob SHA-1
-  of a million files; nushell has no SHA-1). Run Python with `python3 -I`.
+- Tooling uses two languages only: Rust for the product, nushell for
+  scripts. Do not add Python, bash or other script languages. If nushell
+  seems to lack a feature, look for a way first (for example, let Git
+  compute blob IDs; derive random numbers from a hash of a seed).
 - Never delete a directory that the script did not create. Check for a
   marker file before `rm -r`.
 

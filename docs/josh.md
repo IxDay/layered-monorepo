@@ -194,7 +194,7 @@ cannot express it and one case loses data without an error.
 ## 5. Timings
 
 `scripts/josh-scale.nu <repo> <layer> [N]`: `josh-filter` on a bare copy,
-biggest layer of the repo, with N extra commits (each changes one file of
+biggest layer of the repo (made by the former Python generator; `gen-large.nu` makes the same shape), with N extra commits (each changes one file of
 the layer). "first" has an empty Josh cache; "again" is the same filter with
 a warm cache; "+1 commit" is after one more commit. Each value is one run.
 The 1002-commit columns were re-run after the review fixes; "again" rows
