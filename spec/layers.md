@@ -52,8 +52,9 @@ Rules:
    on the include path marks as read-only. If one include path marks a
    layer read-only, the layer is read-only. (The most restrictive type wins,
    as in Perforce stream components.)
-3. A commit made from the checkout of L may change only the own files of
-   writable layers, and the `.layer/` directory of L.
+3. A commit made from the checkout of L may change only the own files and
+   the `.layer/` directory of each writable layer. (An edit of a
+   contribution goes to the layer that made it, reviewed by its owners.)
 4. Layer order: X is **above** Y if Y is in the closure of X. Two layers
    are **unordered** if neither is above the other.
 

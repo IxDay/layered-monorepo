@@ -485,8 +485,11 @@ without an error (P7). So `layer setup` also reads the filter in the URL of
 refuses a path when the longest matching entry is an exclude (E9). So a
 `platform/web` clone can still change `platform/web/`: that filter excludes
 it from the `platform` part, but includes it as its own part.
-The hook also refuses a path under the `.layer/` of another layer (spec
-§3.3), which the filter also drops.
+Spec §3.3 lets a commit change the `.layer/` of each writable layer. A
+model A filter keeps only the `.layer/` of L, and Josh drops a push under
+an excluded path with no error (P7). So in a Josh clone, `layer setup`
+records those `.layer/` directories as excluded, and the hook refuses them
+(`setup_refuses_layer_dir_the_josh_filter_drops`).
 
 Tests: `setup_records_layer_and_installs_hook`,
 `setup_refuses_paths_the_josh_filter_drops`,

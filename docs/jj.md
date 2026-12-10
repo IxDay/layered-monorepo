@@ -1,0 +1,218 @@
+# Phase 3, spike 1: a live layer view with a jj working copy, 2026-12-09
+
+Question: can a custom jj working copy show the model B view of a layer
+(spec §4.3) as a live directory, and map each edit back to the correct
+repo path? Josh failed this for new, deleted and whited-out contributions
+(`docs/josh.md` §4, B5-B8), and lost one edit with no error (B6).
+
+Short answer: **yes.** Every case works, B5-B8 and B6 included. After each
+snapshot, the files on disk are equal to `layer view <L>` of the new
+commit. Edits that the spec does not allow are refused, and nothing is
+lost. The jj API (0.48.0) did not block any part of the spike. The limits
+are in §5.
+
+## 1. Setup
+
+| Item | Value |
+|---|---|
+| jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and one command. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. |
+| Working copy | `crates/jj-layer/src/wc.rs` |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 12 tests). Both run in `mise run ci`. |
+
+To repeat:
+
+```sh
+mise run ci                                  # all tests
+mise x -- cargo build -p jj-layer            # builds target/debug/jj-layer
+J=$PWD/target/debug/jj-layer
+mise x -- nu fixtures/build.nu /tmp/x/fixture
+cd /tmp/x && $J git clone --no-colocate fixture mono
+cd mono && $J layer-add ../ws product        # a workspace for one layer
+cd ../ws && $J new main                      # check out: disk = layer view
+```
+
+## 2. Write-back rules
+
+`write_back(repo, L, edits)` takes the repo tree that the view came from
+and the edits of the view (path -> new blob, or deleted). It returns repo
+changes, or refusals. A change in `<S>/.layer/` of another writable layer
+S is allowed: spec §3.3 lets a commit change the own files and the
+`.layer/` directory of each writable layer. The rules, first match wins:
+
+| Edit in the view of L | Repo change |
+|---|---|
+| Path under `<owner>/.layer/` | Refused, E9. The view does not show it (same rule as `Repo::view`). A `.layer` directory deeper in a layer is a normal own file. |
+| Path outside the closure of L | Refused, E1. |
+| Edit of an own file of layer O | O writable: write the file in O (explicit copy-on-write). O read-only: refused, E9. |
+| Edit of an override of S back to the exact lower content (no other contribution) | Delete `<S>/.layer/tree/<p>` and its record, as for a delete. |
+| Edit of an override, slot fill or drop-in of layer S | S writable: write `<S>/.layer/tree/<p>`. The `base` of an override does not change, so a stale override stays stale (W1). S read-only: refused, E9. |
+| Delete of an own file of a writable layer | Delete the file. |
+| Delete of an own file of a read-only layer | Refused, E9 (decision 2026-12-09). No implicit whiteout. |
+| Delete of an override of S | Delete `<S>/.layer/tree/<p>` and its record. The next lower file shows again. |
+| Delete of a slot fill or drop-in of S | Delete `<S>/.layer/tree/<p>`. A slot default shows again. |
+| New file at a path that S whited out | Remove the whiteout record of S. If the content equals the lower file and no other contribution exists, stop. Else write `<S>/.layer/tree/<p>`, plus an override record (not for a slot). |
+| New file at a slot, or in a drop-in directory, of a lower layer | Drop-in or slot fill of L: write `<L>/.layer/tree/<p>`. |
+| New file in a writable layer | A new own file. |
+| New file in a read-only layer, outside a drop-in directory | Refused, E4. |
+
+Decision on explicit copy-on-write (spec §2): an edit never creates an
+override. An edit of a writable lower file goes to that file, as the spec
+says. An edit of a read-only file is refused. To fork a read-only file,
+use `layer override` (§5, item 3). Decision (Max, 2026-12-09): a delete of
+a read-only file is refused (E9), the same as an edit. A delete never
+creates a whiteout. To hide a lower file on purpose, use a future
+`layer whiteout <path>` or `jj layer-whiteout` command (§5, item 3). A
+delete of a file of a writable lower layer deletes that file.
+
+`sealed` limits contributions only (spec §2). The owner, or a layer for
+which the owner is writable, edits or deletes a sealed file in place
+(test `sealed_file_of_writable_layer_is_edited_in_place`). Each repo
+change keeps the file mode of the view path it came from (test
+`same_content_keeps_each_file_mode`).
+
+A `contrib.toml` that becomes empty is deleted. A rewritten
+`contrib.toml` is serialized again with `toml`, so comments in it are lost.
+
+## 3. Results per case
+
+All cases use the fixture (`fixtures/build.nu`) and the view of
+`product`. "Mapping" is a test in `tests/writeback.rs`; "jj" is a test in
+`crates/jj-layer/tests/e2e.rs`. Each jj test also checks that the files on
+disk equal `layer view product` of the new commit
+(`assert_disk_is_view`).
+
+| Case | Josh result | jj result | Evidence |
+|---|---|---|---|
+| B0 check-out = view | Same tree | **Works.** 12 files, same content. | jj `b0_check_out_shows_the_view` |
+| B1 edit an override | Works | **Works.** `M platform/.layer/tree/core/config.yaml` | mapping `b1_...`, jj `b1_b2_b3_...` |
+| B2 edit a slot fill | Works | **Works.** `M product/.layer/tree/core/branding/logo.txt` | mapping `b2_edit_slot_fill`, jj `b1_b2_b3_...` |
+| B3 edit a drop-in | Works | **Works.** `M product/.layer/tree/core/conf.d/20-product.conf` | mapping `b3_edit_dropin`, jj `b1_b2_b3_...` |
+| B4 edit a read-only lower file | Wrong: lands in `core` | **Refused** with E9. The snapshot fails, jj records nothing, the edit stays on disk. Revert it and jj works again. | mapping `b4_...`, jj `b4_...` |
+| B5 new file in a lower drop-in dir | Wrong: lands in `core` | **Works.** `A product/.layer/tree/core/conf.d/30-new.conf`, kind `dropin` | mapping `b5_...`, jj `b5_...` |
+| B6 re-create a whited-out file | **Lost silently** | **Works.** Whiteout removed, override added in `product`. Same content as the lower file: only the whiteout is removed. | mapping `b6_...` (2 tests), jj `b6_...` |
+| B7 delete an override | Dangling record, E8 | **Works.** Tree file and record deleted, `layer check` clean, lower file back on disk. A second delete is refused (E9): `core` is read-only. | mapping `b7_...`, jj `b7_...` |
+| B8 delete a slot fill | Path vanishes | **Works.** Default `core/branding/logo.txt` back on disk. | mapping `b8_...`, jj `b8_...` |
+| B9 stale override | Not visible in the clone | **Visible.** jj shows the whole history, and `layer check` on `@` gives W1. An edit keeps the base. | mapping `b1_...`, jj `b1_b2_b3_...` (`check == [W1]`) |
+| B10/B13 filter changes with contributions | Needs a stored filter per commit | **Not needed.** The view is built from the tree of each commit at check-out. | jj `commit_and_new_keep_the_view` (`new main`, `undo`) |
+| B12 hook false E9 | False E9 | **Not needed.** The working copy refuses at snapshot, with the view-to-repo map. | jj `b4_...` |
+| Delete of a read-only lower file | n/a | **Refused**, E9. No implicit whiteout. Restore the file and jj works again. | mapping and jj `delete_read_only_lower_file_is_refused` |
+| Sealed (read-only layer, E9), E1, E4, `.layer/` paths | n/a | **Refused.** | mapping `delete_sealed_file_of_read_only_layer_is_refused`, `new_file_outside_...`, `layer_dir_and_outside_...` |
+| Contribution of a read-only layer | n/a | **Refused**, E9. | mapping `edit_contribution_of_read_only_layer_is_refused` |
+| B11 unordered contributions (E6) | Later one wins silently | **Not tested.** The view shows the lower file, so an edit is handled as an edit of that file. | — |
+
+Command output from a manual run (edits of B1, B5, B6 and B8 together,
+then B4):
+
+```
+$ printf 'log: none\n' > core/config.yaml; echo n=1 > core/conf.d/30-new.conf
+$ echo back > core/legacy.txt; rm core/branding/logo.txt
+$ jj-layer diff --summary
+M platform/.layer/tree/core/config.yaml
+M product/.layer/contrib.toml
+D product/.layer/tree/core/branding/logo.txt
+A product/.layer/tree/core/conf.d/30-new.conf
+A product/.layer/tree/core/legacy.txt
+$ cat core/branding/logo.txt
+default logo
+$ echo x > core/conf.d/10-core.conf; jj-layer diff --summary
+Internal error: Failed to snapshot the working copy
+Caused by:
+1: layer working copy
+2: layer product: edits refused, revert them:
+E9	product	core/conf.d/10-core.conf	core is read-only in this view
+```
+
+## 4. How the working copy works
+
+- The commit tree is the whole repo, as in Phase 1. Only the working copy
+  is a view. So history, change IDs, conflicts, `jj git push` and other
+  workspaces stay normal jj (push not tested here).
+- jj's own `TreeState` (the engine of the local working copy) tracks the
+  **view** tree on disk. The spike adds no file-system code.
+- `check_out(commit)`: read the commit tree, load the `layer` model, build
+  the view tree (each view path points to the blob of its source path),
+  and call `TreeState::check_out(view)`.
+- `snapshot()`: call `TreeState::snapshot()`, diff the old and new view
+  trees, call `write_back`, and write the repo changes into the commit
+  tree with `MergedTreeBuilder`. Then build the view of the new commit
+  tree. If it differs from the disk (B7, B8), keep it as a pending view.
+  `finish()` runs after jj commits the operation: it calls
+  `TreeState::check_out` with the pending view to show the uncovered
+  lower files, then saves the state. So disk = view after each command.
+- A commit that does not have the layer (for example `jj new root()`)
+  has an empty view; edits there are refused. `layer-add` refuses an
+  unknown layer before it creates anything.
+- `reset` and `recover` build the view tree and call the same methods of
+  `TreeState`. Sparse patterns go to `TreeState` and apply to view paths.
+- State: jj's `tree_state` file (view tree and file stats) plus our
+  `layer_state` file (layer ID, operation ID, workspace name, repo tree ID)
+  in `.jj/working_copy/`.
+
+jj API surface used:
+
+| API | Use |
+|---|---|
+| `working_copy::{WorkingCopy, LockedWorkingCopy, WorkingCopyFactory}` | The working copy. All methods are implemented. |
+| `local_working_copy::{TreeState, TreeStateSettings}` | Disk state of the view tree: `init`, `load`, `snapshot`, `check_out`, `reset`, `recover`, `set_sparse_patterns`, `save`. |
+| `merged_tree::MergedTree` (`entries`, `diff`, `tree_ids`), `merged_tree_builder::MergedTreeBuilder` | Read the repo tree, diff view trees, write trees. |
+| `store::Store` (`read_file`, `write_file`, `empty_merged_tree`) | Blobs of `LAYER.toml`, `contrib.toml` and `.layer/tree/`; new `contrib.toml`. |
+| `lock::FileLock` | Working-copy lock, as in `LocalWorkingCopy`. |
+| `workspace::Workspace::init_workspace_with_existing_repo` | `jj layer-add`. |
+| `jj_cli::cli_util::CliRunner` (`add_working_copy_factories`, `add_subcommand`) | The binary. |
+
+## 5. Limits found
+
+1. **A refusal is an "Internal error" (exit 255).** `SnapshotError` has
+   no user-error variant, so jj-cli prints a refused edit as an internal
+   error. Each jj command fails until the user reverts the file by hand,
+   because each command snapshots first; `jj restore` fails too. To get
+   the old content, read it from `@` without a snapshot:
+   `jj-layer --ignore-working-copy file show -r @ root-file:<repo path> > <view path>`.
+   The repo path of a contribution is `<S>/.layer/tree/<p>` (test
+   `b4_edit_of_read_only_lower_file_is_refused`). A clean UX needs a user-error
+   variant in jj, or a status that keeps the refused file out of the
+   snapshot (like an untracked file, `SnapshotStats::untracked_paths`).
+2. **Conflicted commits are not supported.** The spike reads only resolved
+   tree values. The API does not block this: `MergedTree` gives per-path
+   merge values, so the view of a conflicted tree can map each term. The
+   `layer` model must then work on merge values, not on blob IDs.
+3. **No explicit override or whiteout from the view.** The view hides
+   `.layer/`, so a user cannot fork or hide a read-only file there. Next
+   step: `jj layer-override <path>` and `jj layer-whiteout <path>` (and
+   `layer whiteout <path>` for plain Git), commands that rewrite `@` in a
+   transaction. The API allows them (`add_subcommand`, as `layer-add`
+   does). Not built in this spike.
+4. **The layer is not in the operation log.** It is in `layer_state`, so a
+   layer switch is not undoable. Sparse patterns v2 (patterns in the View)
+   is not in jj 0.48.0. The `WorkingCopy` trait has no hook to store data
+   in the View. This is the only item that needs a change in jj.
+5. **Cost is O(repo), not O(edits).** A check-out, and each snapshot with
+   changes, reads the full repo tree and all `.layer/` blobs. Not measured
+   at scale. A cache of the view tree per commit tree, or a lazy view, is
+   the fix.
+6. **No path remapping.** The view keeps real paths, as in Phase 1. Remap
+   is now easy: the spike builds the view tree itself, so it can put a
+   layer at the root.
+7. **Commits from other clients are not checked.** The working copy
+   refuses E9 only for edits made through it. A push from a full checkout
+   needs `layer check` and the pre-commit rules on the server or in CI.
+8. **Per-layer history:** `jj log` shows the whole repo. A revset alias
+   with `files()` over the closure can give a per-layer log. Not tested.
+
+## 6. Recommendation for the rest of Phase 3
+
+- Keep this design: full-repo commits, a view-only working copy, and the
+  pure `write_back` shared by all clients (a future VFS, or a `layer`
+  command for plain Git).
+- Next, in this order: `jj layer-override` and `jj layer-whiteout` (limit 3), a user-facing
+  refusal (limit 1, ask jj maintainers for a `SnapshotError` user variant
+  or a "refused path" stat), conflicted trees (limit 2), and a timing on
+  the large synthetic repo (limit 5).
+- Talk to jj maintainers about sparse patterns v2 (limit 4). A layer
+  working copy is a concrete user of a per-workspace projection stored in
+  the View, with path remapping.
+- Josh (Phase 2) stays the answer for plain Git clients and model A. For
+  model B, jj is the better base: the view is computed per commit, so no
+  stored filter and no data loss.
