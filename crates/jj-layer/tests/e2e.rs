@@ -1,0 +1,380 @@
+//! End-to-end: clone the fixture with `jj-layer`, add a `product` layer
+//! workspace, edit files on disk, let jj snapshot, then check the commit.
+//! After each snapshot the files on disk must equal `layer view` of the new
+//! commit. Case IDs B1-B9 are the Josh cases of docs/josh.md §4.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use layer::git::Git;
+use layer::model::{Blobs, Repo};
+
+const BIN: &str = env!("CARGO_BIN_EXE_jj-layer");
+
+struct Ws {
+    tmp: tempfile::TempDir,
+}
+
+impl Ws {
+    /// Fixture repo -> jj clone `mono` -> layer workspace `ws` on `main`.
+    fn new(layer: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = tmp.path().join("fixture");
+        let ok = Command::new("nu")
+            .arg(root.join("fixtures/build.nu"))
+            .arg(&fixture)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "fixtures/build.nu failed");
+        fs::write(
+            tmp.path().join("jj.toml"),
+            "[user]\nname = \"t\"\nemail = \"t@example.invalid\"\n",
+        )
+        .unwrap();
+        let ws = Self { tmp };
+        let fx = fixture.to_str().unwrap();
+        ws.ok(
+            ws.tmp.path(),
+            &["git", "clone", "--no-colocate", fx, "mono"],
+        );
+        ws.ok(&ws.tmp.path().join("mono"), &["layer-add", "../ws", layer]);
+        ws.ok(&ws.dir(), &["new", "main"]);
+        ws
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.tmp.path().join("ws")
+    }
+
+    fn jj(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .current_dir(cwd)
+            .args(args)
+            .env("JJ_CONFIG", self.tmp.path().join("jj.toml"))
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, cwd: &Path, args: &[&str]) -> String {
+        let out = self.jj(cwd, args);
+        assert!(
+            out.status.success(),
+            "jj {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let p = self.dir().join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, format!("{content}\n")).unwrap();
+    }
+
+    fn rm(&self, path: &str) {
+        fs::remove_file(self.dir().join(path)).unwrap();
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.dir().join(path))
+            .ok()
+            .map(|s| s.trim_end().to_string())
+    }
+
+    /// Snapshot; return the repo paths that `@` changes.
+    fn summary(&self) -> Vec<String> {
+        self.ok(&self.dir(), &["diff", "--summary"])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn show(&self, path: &str) -> String {
+        self.ok(
+            &self.dir(),
+            &["file", "show", "-r", "@", &format!("root-file:{path}")],
+        )
+        .trim_end()
+        .to_string()
+    }
+
+    /// Load the `@` commit from jj's Git store with the `layer` model.
+    fn repo(&self) -> (Repo, impl Blobs) {
+        let commit = self.ok(
+            &self.dir(),
+            &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+        );
+        let git = Git::new(self.tmp.path().join("mono/.jj/repo/store/git"));
+        let files = git.ls_tree(commit.trim()).unwrap();
+        let mut blobs = git.cat_file().unwrap();
+        let mut repo = Repo::load(files, &mut blobs).unwrap();
+        repo.load_contribs(&mut blobs).unwrap();
+        (repo, blobs)
+    }
+
+    fn check(&self) -> Vec<String> {
+        let (repo, _) = self.repo();
+        repo.check()
+            .iter()
+            .map(|d| format!("{} {} {}", d.code, d.layer, d.path))
+            .collect()
+    }
+
+    /// The files on disk equal `layer view <layer>` of `@`.
+    fn assert_disk_is_view(&self, layer: &str) {
+        let (repo, mut blobs) = self.repo();
+        let want: BTreeMap<String, String> = repo
+            .view(layer, &mut Vec::new())
+            .into_iter()
+            .map(|(p, e)| (p, String::from_utf8(blobs.read(&e.oid).unwrap()).unwrap()))
+            .collect();
+        let mut got = BTreeMap::new();
+        disk(&self.dir(), &self.dir(), &mut got);
+        assert_eq!(got, want);
+    }
+}
+
+fn disk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+    for e in fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.file_name().unwrap() == ".jj" {
+            continue;
+        }
+        if p.is_dir() {
+            disk(root, &p, out);
+        } else {
+            let rel = p.strip_prefix(root).unwrap().to_str().unwrap().to_string();
+            out.insert(rel, fs::read_to_string(&p).unwrap());
+        }
+    }
+}
+
+const W1: &str = "W1 platform core/config.yaml";
+
+#[test]
+fn b0_check_out_shows_the_view() {
+    let ws = Ws::new("product");
+    ws.assert_disk_is_view("product");
+    assert_eq!(
+        ws.read("core/config.yaml").unwrap(),
+        "log: json\nworkers: 4\nport: 8080"
+    );
+    assert_eq!(ws.read("core/legacy.txt"), None);
+    assert!(ws.summary().is_empty());
+}
+
+#[test]
+fn b1_b2_b3_edits_go_to_the_contributing_layer() {
+    let ws = Ws::new("product");
+    ws.write("core/config.yaml", "log: none");
+    ws.write("core/branding/logo.txt", "new logo");
+    ws.write("core/conf.d/20-product.conf", "product=2");
+    ws.write("product/main.txt", "v2");
+    assert_eq!(
+        ws.summary(),
+        [
+            "M platform/.layer/tree/core/config.yaml",
+            "M product/.layer/tree/core/branding/logo.txt",
+            "M product/.layer/tree/core/conf.d/20-product.conf",
+            "M product/main.txt",
+        ]
+    );
+    assert_eq!(
+        ws.show("platform/.layer/tree/core/config.yaml"),
+        "log: none"
+    );
+    // B9: the override base does not move, so it stays stale.
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn b4_edit_of_read_only_lower_file_is_refused() {
+    let ws = Ws::new("product");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("E9\tproduct\tcore/conf.d/10-core.conf\tcore is read-only in this view"),
+        "{err}"
+    );
+    // `jj restore` snapshots first, so it fails too.
+    let out = ws.jj(&ws.dir(), &["restore", "core/conf.d/10-core.conf"]);
+    assert!(!out.status.success());
+    // Recovery: read the file from `@` without a snapshot. Nothing is lost.
+    let old = ws.ok(
+        &ws.dir(),
+        &[
+            "--ignore-working-copy",
+            "file",
+            "show",
+            "-r",
+            "@",
+            "root-file:core/conf.d/10-core.conf",
+        ],
+    );
+    fs::write(ws.dir().join("core/conf.d/10-core.conf"), old).unwrap();
+    assert!(ws.summary().is_empty());
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn b5_new_file_in_lower_dropin_dir_is_a_dropin() {
+    let ws = Ws::new("product");
+    ws.write("core/conf.d/30-new.conf", "new=1");
+    assert_eq!(
+        ws.summary(),
+        ["A product/.layer/tree/core/conf.d/30-new.conf"]
+    );
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn b6_recreate_whited_out_file_is_kept() {
+    let ws = Ws::new("product");
+    ws.write("core/legacy.txt", "new feature");
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/legacy.txt",
+        ]
+    );
+    let contrib = ws.show("product/.layer/contrib.toml");
+    assert!(
+        contrib.starts_with("[[override]]\npath = \"core/legacy.txt\""),
+        "{contrib}"
+    );
+    assert!(!contrib.contains("whiteout"), "{contrib}");
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn b7_delete_override_removes_file_and_record() {
+    let ws = Ws::new("product");
+    ws.rm("core/config.yaml");
+    assert_eq!(
+        ws.summary(),
+        [
+            "D platform/.layer/contrib.toml",
+            "D platform/.layer/tree/core/config.yaml",
+        ]
+    );
+    assert!(ws.check().is_empty());
+    // The lower file shows again on disk.
+    assert_eq!(
+        ws.read("core/config.yaml").unwrap(),
+        "log: text\nworkers: 4\nport: 9090"
+    );
+    ws.assert_disk_is_view("product");
+    // A second delete is refused: core is read-only, no implicit whiteout.
+    ws.rm("core/config.yaml");
+    let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("E9\tproduct\tcore/config.yaml"));
+}
+
+#[test]
+fn b8_delete_slot_fill_brings_back_the_default() {
+    let ws = Ws::new("product");
+    ws.rm("core/branding/logo.txt");
+    assert_eq!(
+        ws.summary(),
+        ["D product/.layer/tree/core/branding/logo.txt"]
+    );
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "default logo");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn delete_read_only_lower_file_is_refused() {
+    let ws = Ws::new("product");
+    ws.rm("core/conf.d/10-core.conf");
+    let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("E9\tproduct\tcore/conf.d/10-core.conf\tcore is read-only in this view"),
+        "{err}"
+    );
+    // Nothing is lost: restore the file and jj works again.
+    ws.write("core/conf.d/10-core.conf", "core=1");
+    assert!(ws.summary().is_empty());
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn commit_and_new_keep_the_view() {
+    let ws = Ws::new("product");
+    ws.write("core/conf.d/30-new.conf", "new=1");
+    ws.ok(&ws.dir(), &["commit", "-m", "product: add drop-in"]);
+    ws.assert_disk_is_view("product");
+    ws.ok(&ws.dir(), &["new", "main"]);
+    assert_eq!(ws.read("core/conf.d/30-new.conf"), None);
+    ws.assert_disk_is_view("product");
+    ws.ok(&ws.dir(), &["undo"]);
+    assert_eq!(ws.read("core/conf.d/30-new.conf").unwrap(), "new=1");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn same_content_keeps_each_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new("product");
+    ws.write("product/run.sh", "echo hi");
+    ws.write("core/conf.d/30-run.sh", "echo hi");
+    let p = ws.dir().join("product/run.sh");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ws.summary(),
+        [
+            "A product/.layer/tree/core/conf.d/30-run.sh",
+            "A product/run.sh"
+        ]
+    );
+    let commit = ws.ok(
+        &ws.dir(),
+        &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+    );
+    let git = Git::new(ws.tmp.path().join("mono/.jj/repo/store/git"));
+    let mode = |path: &str| {
+        let out = git.run(&["ls-tree", commit.trim(), path]).unwrap();
+        String::from_utf8(out).unwrap()[..6].to_string()
+    };
+    assert_eq!(mode("product/run.sh"), "100755");
+    assert_eq!(mode("product/.layer/tree/core/conf.d/30-run.sh"), "100644");
+}
+
+#[test]
+fn commit_without_the_layer_has_an_empty_view() {
+    let ws = Ws::new("product");
+    ws.ok(&ws.dir(), &["new", "root()"]);
+    let mut files = BTreeMap::new();
+    disk(&ws.dir(), &ws.dir(), &mut files);
+    assert!(files.is_empty(), "{files:?}");
+    // An edit there is refused, not lost.
+    ws.write("x.txt", "x");
+    assert!(!ws.jj(&ws.dir(), &["diff", "--summary"]).status.success());
+    ws.rm("x.txt");
+    ws.ok(&ws.dir(), &["new", "main"]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_add_refuses_an_unknown_layer() {
+    let ws = Ws::new("product");
+    let mono = ws.tmp.path().join("mono");
+    let out = ws.jj(&mono, &["layer-add", "../nope", "nope"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown layer nope"), "{err}");
+    assert!(!ws.tmp.path().join("nope").exists());
+}

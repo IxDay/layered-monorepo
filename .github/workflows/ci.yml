@@ -19,4 +19,6 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         with:
           install_args: rust nushell
+      # Swatinem/rust-cache v2.9.3; bump the tag and the SHA together.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: mise run ci

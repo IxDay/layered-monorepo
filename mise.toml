@@ -14,13 +14,13 @@ cargo.binstall = false
 [tasks.lint]
 description = "Check format and lints"
 run = [
-  "cargo fmt --check",
-  "cargo clippy --locked --all-targets -- -D warnings",
+  "cargo fmt --all --check",
+  "cargo clippy --locked --workspace --all-targets -- -D warnings",
 ]
 
 [tasks.test]
 description = "Run all tests"
-run = "cargo test --locked"
+run = "cargo test --locked --workspace"
 
 [tasks.ci]
 description = "Everything CI runs"

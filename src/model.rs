@@ -96,7 +96,7 @@ pub struct Diag {
 }
 
 impl Diag {
-    fn new(code: &'static str, layer: &str, path: &str, msg: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, layer: &str, path: &str, msg: impl Into<String>) -> Self {
         Self {
             code,
             layer: layer.into(),
@@ -147,7 +147,7 @@ pub fn prefix(id: &str) -> String {
     }
 }
 
-fn under(path: &str, dir: &str) -> bool {
+pub fn under(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir)
         .is_some_and(|rest| rest.starts_with('/'))
 }
@@ -234,7 +234,7 @@ impl Repo {
     }
 
     /// Own files are the owner's files minus its `.layer/` directory.
-    fn is_meta(&self, path: &str, owner: &str) -> bool {
+    pub fn is_meta(&self, path: &str, owner: &str) -> bool {
         path.starts_with(&format!("{}.layer/", prefix(owner)))
     }
 
@@ -264,7 +264,7 @@ impl Repo {
     }
 
     /// X is above Y if Y is in the closure of X (spec §3.4).
-    fn above(&self, x: &str, y: &str) -> bool {
+    pub fn above(&self, x: &str, y: &str) -> bool {
         x != y && self.closure(x).contains(y)
     }
 
@@ -351,7 +351,7 @@ impl Repo {
         self.diags.extend(diags);
     }
 
-    fn is_sealed(&self, owner: &str, path: &str) -> bool {
+    pub fn is_sealed(&self, owner: &str, path: &str) -> bool {
         path == format!("{}{LAYER_FILE}", prefix(owner))
             || self.is_meta(path, owner)
             || self.sealed_entry(owner, path)
@@ -382,6 +382,19 @@ impl Repo {
             .sealed
             .iter()
             .any(|s| path == s || under(path, s))
+    }
+
+    /// Spec §4.2: `Slot` or `Dropin` when `target` is an extension point of
+    /// `owner`; `None` when a contribution there must be an override.
+    pub fn extension_kind(&self, owner: &str, target: &str) -> Option<Kind> {
+        let cfg = &self.layers[owner].cfg;
+        if cfg.slots.iter().any(|s| s == target) {
+            Some(Kind::Slot)
+        } else if !self.files.contains_key(target) && cfg.dropins.iter().any(|d| under(target, d)) {
+            Some(Kind::Dropin)
+        } else {
+            None
+        }
     }
 
     /// Common checks of spec §4.2 (E1, E2). Returns the owner when they pass.
@@ -447,12 +460,9 @@ impl Repo {
                     continue;
                 }
             };
-            let cfg = &self.layers[&owner].cfg;
             let lower = self.files.get(&target);
-            let (kind, stale) = if cfg.slots.contains(&target) {
-                (Kind::Slot, false)
-            } else if lower.is_none() && cfg.dropins.iter().any(|d| under(&target, d)) {
-                (Kind::Dropin, false)
+            let (kind, stale) = if let Some(k) = self.extension_kind(&owner, &target) {
+                (k, false)
             } else if let Some(lower) = lower {
                 let Some(base) = overrides.get(target.as_str()) else {
                     diags.push(Diag::new("E3", id, &target, "override without a record"));
@@ -570,7 +580,7 @@ impl Repo {
 
     /// The winning contribution for each contributed path of a view (spec
     /// §4.3 steps 2-4). E6 diagnostics go to `diags`.
-    fn winners(&self, id: &str, diags: &mut Vec<Diag>) -> BTreeMap<&str, (&str, &Contrib)> {
+    pub fn winners(&self, id: &str, diags: &mut Vec<Diag>) -> BTreeMap<&str, (&str, &Contrib)> {
         let mut by_path: BTreeMap<&str, Vec<(&str, &Contrib)>> = BTreeMap::new();
         for layer in self.closure(id).iter().map(|l| &self.layers[l]) {
             for c in &layer.contribs {

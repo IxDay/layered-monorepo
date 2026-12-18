@@ -231,8 +231,7 @@ fn setup(git: &Git, layer: &str) -> Result<()> {
 }
 
 /// Directories that the Josh filter in a URL includes (`+dir`) or excludes
-/// (`-dir`), except `.layer/` (spec §3.3 covers those). The longest
-/// matching entry decides for a path.
+/// (`-dir`). The longest matching entry decides for a path.
 fn josh_excludes(url: &str) -> Vec<String> {
     let mut out = Vec::new();
     if url.contains(".git:/:") {
@@ -248,7 +247,7 @@ fn josh_excludes(url: &str) -> Vec<String> {
             let end = r.find([',', '[', ']', ':']).unwrap_or(r.len());
             let dir = &r[..end];
             let excluded = stack.last() == Some(&true);
-            if dir.ends_with('/') && !(excluded && dir.ends_with(".layer/")) {
+            if dir.ends_with('/') {
                 out.push(format!("{}{dir}", if excluded { '-' } else { '+' }));
             }
             rest = &r[end..];
@@ -317,15 +316,10 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     for path in git.staged_paths()? {
         let owner = repo.owner(&path);
         let why = if let Some(d) = excluded_dir(&excluded, &path) {
-            format!("in {d}, a nested layer this clone does not contain")
+            format!("in {d}, which the filter of this clone drops")
         } else if !owner.is_some_and(|o| writable.contains(o)) {
             format!(
                 "not writable from {layer} (owned by {})",
-                owner.unwrap_or("no layer")
-            )
-        } else if is_reserved(&path) && owner != Some(layer) {
-            format!(
-                "in the .layer/ of {}, not of {layer}",
                 owner.unwrap_or("no layer")
             )
         } else {

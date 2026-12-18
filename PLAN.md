@@ -43,6 +43,8 @@ tested prior art as a versioned feature, so it gets its own design:
   files give a conflict. Store conflicts as first-class objects (jj model),
   so a stale override never blocks a checkout.
 - **Deletes are whiteouts** with the same base record (OCI `.wh.` idea).
+  A whiteout is made only on purpose (a future `layer whiteout <path>`); a
+  delete of a read-only file in a layer view is refused (E9, 2026-12-09).
 - **Order:** the higher layer in the include chain wins. Two overrides of
   one path at the same level is an error.
 
@@ -141,6 +143,13 @@ Risks: adding a mapping needs a server-side commit. Mapping changes create
 synthetic merges. Josh is a small project.
 
 ### Phase 3: jj-native layers (2-4 weeks, only if Phases 1-2 fall short)
+
+Status 2026-12-09: spike 1 done. `jj-layer` (jj 0.48.0 with a custom
+`layer` working copy) shows the live model B view of a layer and maps each
+edit back with `layer::writeback`. All Josh failure cases work (B5-B8, and
+B6 no longer loses data); edits of read-only layers are refused. Limits:
+refusal shows as an internal error, no conflicted commits, no explicit
+override command yet, layer not in the op log. See `docs/jj.md`.
 
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
