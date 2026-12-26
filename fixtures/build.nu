@@ -6,6 +6,7 @@
 #   platform        includes core (read-only), overrides core/config.yaml
 #   platform/web    nested layer, includes platform
 #   product         includes platform/web: slot fill, drop-in, whiteout
+#   vault           secret (readers), includes core, overrides core/legacy.txt
 #
 # Commit 2 changes core/config.yaml, so the platform override is stale (W1).
 
@@ -77,6 +78,15 @@ owners   = ["@product-team"]'
     product/.layer/tree/core/branding/logo.txt: 'product logo'
     product/.layer/tree/core/conf.d/20-product.conf: 'product=1'
     product/.layer/contrib.toml: $"[[whiteout]]\npath = \"core/legacy.txt\"\nbase = \"(blob core/legacy.txt)\""
+  }
+
+  put {
+    vault/LAYER.toml: 'include  = ["core"]
+owners   = ["@vault-team"]
+readers  = ["@vault-team"]'
+    vault/keys.txt: 'vault keys'
+    vault/.layer/tree/core/legacy.txt: 'vault legacy'
+    vault/.layer/contrib.toml: $"[[override]]\npath = \"core/legacy.txt\"\nfrom = \"core\"\nbase = \"(blob core/legacy.txt)\""
   }
 
   ^git add -A
