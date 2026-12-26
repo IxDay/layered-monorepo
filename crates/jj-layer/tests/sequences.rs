@@ -1014,8 +1014,10 @@ impl Case {
             let base = st.repo.files[t].clone();
             c.whiteouts.retain(|r| r.path != t);
             c.overrides.retain(|r| r.path != t);
+            // An old record (no `from`): its base is the file of the owner.
             let r = Record {
                 path: t.to_string(),
+                from: None,
                 base,
             };
             if whiteout {
