@@ -54,7 +54,7 @@ pub async fn restore(
         .get_wc_commit()
         .await?
         .ok_or_else(|| user("this workspace has no working-copy commit"))?;
-    let mut rt = read_tree(&commit.tree()).await.map_err(user)?;
+    let mut rt = read_tree(&commit.tree(), wc.layer()).await.map_err(user)?;
     let repo = load_repo(&mut rt).map_err(user)?;
     check_metadata(&repo, &rt, wc.layer()).map_err(user)?;
     let mut todo = Vec::new();
@@ -146,7 +146,7 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
         .get_wc_commit()
         .await?
         .ok_or_else(|| user("this workspace has no working-copy commit"))?;
-    let mut rt = read_tree(&commit.tree()).await.map_err(user)?;
+    let mut rt = read_tree(&commit.tree(), &layer).await.map_err(user)?;
     let repo = load_repo(&mut rt).map_err(user)?;
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
@@ -237,7 +237,7 @@ pub async fn explicit(
     ws.check_rewritable([commit.id()]).await?;
 
     let tree = commit.tree();
-    let mut rt = read_tree(&tree).await.map_err(user)?;
+    let mut rt = read_tree(&tree, &layer).await.map_err(user)?;
     let repo = load_repo(&mut rt).map_err(user)?;
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
