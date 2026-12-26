@@ -19,7 +19,7 @@ are in §5.
 | Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add`, `layer-override` and `layer-whiteout`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
-| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 16 tests). Both run in `mise run ci`. |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 23 tests). Both run in `mise run ci`. |
 
 To repeat:
 
@@ -196,10 +196,54 @@ jj API surface used:
    `refused_edit_is_put_back_by_a_check_out`,
    `restore_puts_back_refused_edit_with_other_changes`,
    `allowed_edit_lands_next_to_a_refused_one`.
-2. **Conflicted commits are not supported.** The spike reads only resolved
-   tree values. The API does not block this: `MergedTree` gives per-path
-   merge values, so the view of a conflicted tree can map each term. The
-   `layer` model must then work on merge values, not on blob IDs.
+2. **Conflicted commits: DONE (2026-12-26).** Before, the working copy
+   read only resolved tree values, so a check-out of a conflicted commit
+   (for example after `jj rebase`) failed. Now a conflict is a
+   first-class value in the view, as in jj (PLAN.md §2: a conflict never
+   blocks a checkout). The rules:
+   - **Content conflict.** A conflicted own file, or a conflicted
+     contribution (`<S>/.layer/tree/<p>`), shows at its view path as the
+     same jj conflict. `TreeState` writes it with conflict markers, as the
+     local working copy does. An edit that keeps markers keeps a conflict
+     at the repo path, with the new terms. A resolution writes the
+     resolved file to the repo path, by the normal write-back rules (§2).
+     So a conflict in a read-only layer shows in the view, but its
+     resolution is refused (E9), the same as any edit of that layer.
+   - **Metadata conflict.** A conflicted `LAYER.toml` or `contrib.toml`
+     of a layer in the closure makes the view fail. The error names the
+     file. The check-out stops before it changes the disk, so the
+     workspace keeps the old view. The same applies to a conflicted
+     `LAYER.toml` where one side deletes the file and the parent layer is
+     in the closure: the sides do not agree on the owner of its files.
+     Fix: resolve the file in a workspace without a layer working copy
+     (`jj resolve`, or edit it there), then move the layer workspace to
+     the resolved commit with `jj-layer --ignore-working-copy new <rev>`
+     and `jj workspace update-stale`.
+   - **Outside the closure.** A conflict of any kind in a layer outside
+     the closure does not change the view.
+
+   Why refuse metadata conflicts instead of using one side: the metadata
+   decides the closure, the owners, the contributions and the override
+   records. With one side, the view can show files from a layer that the
+   other side removed, or hide a contribution that it added. A
+   write-back that rewrites `contrib.toml` (B6, B7) would also drop the
+   records of the other sides with no warning. A refusal loses nothing,
+   and the fix is a normal jj resolve.
+
+   How: `read_tree` keeps conflicted paths as `MergedTreeValue`s. The
+   model sees each one as a file with a stand-in blob ID, so
+   `layer::writeback` does not change: a conflict maps like a file. The
+   model reports E7 for a conflicted override. The view tree has the
+   terms and labels of the repo tree, so each conflict keeps its sides.
+   `layer_state` stores conflicted trees as one `tree` line per term,
+   plus the labels. Limit: when the view tree has fewer terms than the
+   repo tree (two or more unrelated conflicts in the repo, and the view
+   shows only part of them), an edit that keeps markers fails. A
+   resolution works. `jj layer-override` and `jj layer-whiteout` read the
+   tree the same way, but do not check for metadata conflicts yet.
+   Tests: `conflict_in_a_contribution_shows_with_markers_and_resolves`,
+   `conflicted_contrib_toml_refuses_the_view`,
+   `conflict_outside_the_closure_does_not_change_the_view`.
 3. **Explicit override and whiteout from the view: DONE (2026-12-26).**
    The view hides `.layer/`, so a user cannot fork or hide a read-only
    file with an edit. `jj layer-override <path>` and
@@ -241,8 +285,8 @@ jj API surface used:
   command for plain Git).
 - Next, in this order: ~~`jj layer-override` and `jj layer-whiteout`
   (limit 3)~~ done 2026-12-26, `jj layer-restore <path>` (limit 1),
-  conflicted trees (limit 2), and a timing on the large synthetic repo
-  (limit 5).
+  ~~conflicted trees (limit 2)~~ done 2026-12-26, and a timing on the
+  large synthetic repo (limit 5).
 - Ask jj maintainers for a "refused path" reason in `UntrackedReason`
   with a message, so jj-cli prints the warning itself (limit 1). This is
   a nice-to-have: the current warning works with jj 0.48.
