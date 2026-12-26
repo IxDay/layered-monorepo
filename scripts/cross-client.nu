@@ -269,10 +269,9 @@ def alive [mark: string, name: string, what: string] {
 }
 
 # Run `body` with a fresh josh-proxy (own cache) for one layer and mode.
-# One shared proxy failed: after the core and platform filter cases, each
-# push through some later filters failed in josh-proxy 26.8.28 ("range
-# walk: old filtered oid not found", "hook declined"), with or without
-# background housekeeping. docs/clients.md §5.
+# josh-proxy 26.8.28 refuses every push once its overlay repo has more
+# than 32 pack files (gix slot limit, docs/josh.md §9); one proxy for all
+# cases reaches it. A group has at most 7 pushes.
 def with-josh [srv: record, group: string, body: closure] {
   let data = $srv.work | path join josh-data $group
   let log = $srv.work | path join $"josh-proxy-($group).log"
