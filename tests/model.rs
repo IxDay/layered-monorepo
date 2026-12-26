@@ -174,6 +174,26 @@ fn nested_layer_and_root_patterns() {
 }
 
 #[test]
+fn closure_fileset_cuts_nested_layers() {
+    let r = repo(&[
+        ("LAYER.toml", ""),
+        ("a/LAYER.toml", "include = [\"a/b/c\"]"),
+        ("a/b/LAYER.toml", ""),
+        ("a/b/c/LAYER.toml", ""),
+        ("x/LAYER.toml", "include = [\".\"]"),
+    ]);
+    assert_eq!(
+        r.closure_fileset("a"),
+        "(root:\"a\" ~ (root:\"a/b\" | root:\"a/b/c\")) | root:\"a/b/c\""
+    );
+    assert_eq!(
+        r.closure_fileset("x"),
+        "(all() ~ (root:\"a\" | root:\"a/b\" | root:\"a/b/c\" | root:\"x\")) | root:\"x\""
+    );
+    assert_eq!(r.closure_fileset("nope"), "none()");
+}
+
+#[test]
 fn josh_filter_root_and_nested_layers() {
     let r = repo(&[
         ("LAYER.toml", ""),
