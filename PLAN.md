@@ -156,6 +156,13 @@ Status 2026-12-26: explicit override and whiteout everywhere (spec §4.5):
 `jj layer-whiteout <path>` in a layer workspace. One shared plan
 (`src/explicit.rs`) for all four commands. See `docs/jj.md` §5, item 3.
 
+Status 2026-12-26: conflicted commits work in a layer workspace. A
+conflicted file or contribution shows at its view path as a jj conflict
+with markers; its resolution goes back to the repo path. A conflicted
+`LAYER.toml` or `contrib.toml` in the closure stops the check-out with an
+error that names the file; resolve it in a full workspace. Conflicts
+outside the closure do not change the view. See `docs/jj.md` §5, item 2.
+
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
 - Store the active layer set in the operation log, as the jj "Sparse
