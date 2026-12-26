@@ -145,6 +145,27 @@ make its author an owner. The owner names of the author come from the CI
 workflow. Example workflow: `docs/examples/layer-check.yml`. See
 `docs/josh.md` §8.5 and spec §8 rule 8.
 
+Status 2026-12-26: the model A filter keeps the `.layer/` of every layer
+of the closure, read-only ones too (spec §3.1). A Josh clone then has the
+same files as a Phase 1 sparse checkout: a `platform/web` clone can edit
+the `platform` override, `layer view` in a clone is complete, and
+`layer override` copies the visible lower content. The pre-commit hook
+refuses edits of a read-only `.layer/` (E9). Josh maps pushes of those
+paths back exactly. The filter is shorter; the clone grows by the
+contributions of the included layers only. See `docs/clients.md` §3.
+
+Status 2026-12-26: `mise run cross-client` (`docs/clients.md`) checks
+Phase 1, Josh (filter, remap, overlay) and jj (view, remap) on the
+fixture: the same files per layer, and the same monorepo tree for each
+edit kind (edit, new and deleted own file, explicit override and
+whiteout, stale-override rebase, and a LAYER.toml change by a non-owner,
+which the pre-receive hook refuses with E10). All 24 read and 130 edit
+cases match; 38 unsupported combinations show as N/A with the reason.
+Open: one josh-proxy 26.8.28 for all cases failed pushes of later
+filters ("old filtered oid not found"); the check now starts one proxy
+per layer and mode. Reproduce and report upstream
+(`docs/clients.md` §5).
+
 - ~~Run `josh-proxy` in front of the fixture repo.~~ Done (Phase 2b).
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
   `LAYER.toml` files.

@@ -5,8 +5,8 @@
 # tree. Results: docs/clients.md. Tools: `mise install` (josh-proxy),
 # `mise run release` (layer, jj-layer, example git-http).
 #
-# Each case (layer x client x mode) gets its own bare copy of the fixture,
-# served by examples/git-http, with the pre-receive hook installed.
+# Each case (layer x client x mode x edit kind) gets its own bare copy of
+# the fixture, served by examples/git-http, with the pre-receive hook.
 
 def write [path: path, text: string] {
   mkdir ($path | path dirname)
@@ -62,22 +62,15 @@ def model-a [repo: path, layer: string] {
   | select path oid
 }
 
-# Drop the `.layer/` of each layer except `layer` (a Josh model A filter
-# keeps only the `.layer/` of the requested layer, docs/josh.md §2).
-def own-dot-layer-only [rows: list, layer: string, ids: list<string>] {
-  $rows | where {|r|
-    let o = owner $r.path $ids
-    $o == $layer or not ($r.path | str starts-with (if $o == "." { ".layer/" } else { $"($o)/.layer/" }))
-  }
+# Spec §4.6: a path owned by `layer` moves to the root.
+def remap-path [path: string, layer: string, ids: list<string>] {
+  if (owner $path $ids) == $layer and $layer != "." {
+    $path | str substring ($"($layer)/" | str length)..
+  } else { $path }
 }
 
-# Spec §4.6: a path owned by `layer` moves to the root.
 def remap [rows: list, layer: string, ids: list<string>] {
-  $rows | each {|r|
-    if (owner $r.path $ids) == $layer and $layer != "." {
-      $r | update path ($r.path | str substring ($"($layer)/" | str length)..)
-    } else { $r }
-  } | sort-by path
+  $rows | each {|r| $r | update path (remap-path $r.path $layer $ids) } | sort-by path
 }
 
 # Files on disk (paths and blob IDs), without .git/ and .jj/.
@@ -112,38 +105,69 @@ def tree-rows [repo: path, rev: string] {
   ^git -C $repo ls-tree -r $rev | lines | parse "{mode} {type} {oid}\t{path}" | select path oid
 }
 
-# The edit of each fixture layer: an own file, and a contribution that the
-# view of the layer shows and that a writable layer made (null: none).
+# The edits of each fixture layer, at repo paths (null: none):
+# - own: an own file to edit; ov: a contribution that the view shows and
+#   that a writable layer made (view path, and the layer that made it);
+# - del: an own file to delete;
+# - lower: a lower file for an explicit override and a whiteout;
+# - rebase: the layer has a stale override with a clean 3-way merge.
 const EDITS = {
-  core: {own: core/conf.d/10-core.conf, ov: null}
-  platform: {own: platform/server.txt, ov: {view: core/config.yaml, by: platform}}
-  platform/web: {own: platform/web/app.txt, ov: {view: core/config.yaml, by: platform}}
-  product: {own: product/main.txt, ov: {view: core/branding/logo.txt, by: product}}
+  core: {own: core/conf.d/10-core.conf, ov: null, del: core/conf.d/10-core.conf, lower: null, rebase: false}
+  platform: {own: platform/server.txt, ov: {view: core/config.yaml, by: platform}, del: platform/server.txt, lower: core/conf.d/10-core.conf, rebase: true}
+  platform/web: {own: platform/web/app.txt, ov: {view: core/config.yaml, by: platform}, del: platform/web/app.txt, lower: core/config.yaml, rebase: false}
+  product: {own: product/main.txt, ov: {view: core/branding/logo.txt, by: product}, del: product/main.txt, lower: core/config.yaml, rebase: false}
 }
+const KINDS = [edit new delete override whiteout rebase e10]
 const OWN_TEXT = "cross-client own edit"
 const OV_TEXT = "cross-client contribution edit"
+const NEW_TEXT = "cross-client new file"
+const NEW_NAME = "cross-client-new.txt"
+const E10_LINE = "# cross-client: a LAYER.toml change needs an owner"
 
-def ov-repo-path [ov: record] { $"($ov.by)/.layer/tree/($ov.view)" }
+# Why a case does not apply, by key. A case with a reason is N/A.
+const NA = {
+  no-lower: "the layer includes no layer: nothing to override or white out"
+  overlay: "an overlay clone hides every .layer/: it cannot create a contribution (docs/josh.md §4, B5-B8) or run `layer` commands (B12)"
+  no-stale: "the layer has no stale contribution in the fixture (only platform has one)"
+  remap-rebase: "`layer rebase` refuses a remapped clone: it writes repo paths"
+}
 
-# Client path of the contribution edit, or null where the client cannot
-# reach the contribution.
-def ov-client-path [client: string, mode: string, layer: string, ov] {
-  if $ov == null { return null }
-  match [$client $mode] {
-    ["phase1", _] => (ov-repo-path $ov)
-    ["josh", "filter"] => (if $ov.by == $layer { ov-repo-path $ov } else { null })
-    ["josh", "remap"] => (if $ov.by == $layer { $".layer/tree/($ov.view)" } else { null })
-    _ => $ov.view
+def na-reason [layer: string, client: string, mode: string, kind: string] {
+  let e = $EDITS | get $layer
+  match $kind {
+    override | whiteout => {
+      if $e.lower == null { "no-lower" } else if $mode == overlay { "overlay" } else { null }
+    }
+    rebase => {
+      if not $e.rebase { "no-stale" } else if $mode == overlay { "overlay" } else if $client == josh and $mode == remap { "remap-rebase" } else { null }
+    }
+    _ => null
   }
 }
 
-def own-client-path [mode: string, layer: string, own: string] {
-  if $mode == remap { $own | str substring ($"($layer)/" | str length).. } else { $own }
+def ov-repo-path [ov: record] { $"($ov.by)/.layer/tree/($ov.view)" }
+
+# Client path of a repo path: a remapped client moves the own paths of the
+# layer to the root (spec §4.6); the others keep repo paths.
+def client-path [mode: string, layer: string, path: string, ids: list<string>] {
+  if $mode == remap { remap-path $path $layer $ids } else { $path }
+}
+
+# Client path of the contribution edit. A model A client (phase1, josh
+# filter, josh remap) edits the `.layer/tree/` file; a model B client
+# (josh overlay, jj) edits the view path.
+def ov-client-path [client: string, mode: string, layer: string, ov, ids: list<string>] {
+  if $ov == null { return null }
+  match [$client $mode] {
+    ["phase1", _] | ["josh", "filter"] | ["josh", "remap"] => (client-path $mode $layer (ov-repo-path $ov) $ids)
+    _ => $ov.view
+  }
 }
 
 def main [
   work?: path # Work directory. Default: .work/cross-client
   --port: int = 8851 # josh-proxy port; the upstream uses port + 1
+  --only: string # Only these layers, comma-separated. Default: all
 ] {
   let root = $env.FILE_PWD | path dirname
   let work = $work | default ($root | path join .work cross-client) | path expand
@@ -170,7 +194,8 @@ def main [
   write ($work | path join jj.toml) "[user]\nname = \"t\"\nemail = \"t@example.invalid\""
   $env.JJ_CONFIG = $work | path join jj.toml
   # The pusher owns every layer, so the pre-receive hook refuses only
-  # `layer check` errors (E1-E8), not ownership (E10).
+  # `layer check` errors (E1-E8), not ownership (E10). The e10 case sets
+  # its own owners in its hook.
   $env.LAYER_OWNERS = "@core-team,@platform-team,@web-team,@product-team"
 
   let up = $work | path join up
@@ -182,26 +207,45 @@ def main [
 
   let upport = $port + 1
   job spawn { try { ^git-http $up $upport o+e> ($work | path join git-http.log) } } | ignore
-  job spawn {
-    try { ^josh-proxy --remote $"http://127.0.0.1:($upport)" --local ($work | path join josh-data) --port $port o+e> ($work | path join josh-proxy.log) }
-  } | ignore
-  let proxy = $"http://127.0.0.1:($port)"
+  let srv = {work: $work, port: $port, upport: $upport}
 
   let rows = try {
     wait-for $"http://127.0.0.1:($upport)/mono.git"
-    wait-for $"($proxy)/mono.git"
-    cases $work $mono $proxy
+    alive $work git-http $"port ($upport)"
+    cases $srv $mono (if $only == null { $EDITS | columns } else { $only | split row , })
   } catch {|e|
     stop $work
     error make {msg: $e.msg}
   }
   stop $work
-  print ($rows | table --expand)
-  let bad = $rows | where {|r| not ($r.read | str starts-with MATCH) or not ($r.edit | str starts-with MATCH) }
+  # One short word per cell; the details of each other cell follow.
+  let cols = $KINDS | prepend read
+  print ($rows | each {|r| $cols | reduce --fold ($r | select layer client mode) {|k, acc| $acc | insert $k (short $k ($r | get $k)) } } | table --width 250)
+  for r in $rows {
+    for k in $cols {
+      let c = $r | get $k
+      if not (($c | str starts-with MATCH) or ($c | str starts-with N/A)) { print $"($r.layer) ($r.client) ($r.mode) ($k): ($c)" }
+    }
+  }
+  print "N/A reasons:"
+  $NA | transpose key why | each {|r| print $"  ($r.key): ($r.why)" } | ignore
+  let cells = $rows | each {|r| $KINDS | prepend read | each {|k| $r | get $k } } | flatten
+  let bad = $cells | where {|c| not ($c | str starts-with MATCH) and not ($c | str starts-with N/A) }
   if ($bad | is-not-empty) {
-    print $"($bad | length) case\(s\) differ"
+    print $"($bad | length) cell\(s\) differ or fail"
     exit 1
   }
+}
+
+# A short form of a cell: the first word, or the whole N/A or read MATCH.
+def short [kind: string, cell: string] {
+  if ($cell | str starts-with N/A) or ($kind == read and ($cell | str starts-with MATCH)) { $cell } else { $cell | split row ' ' | first }
+}
+
+# The lines of a failed push that name an error code, else the last lines.
+def why [err: string] {
+  let codes = $err | lines | where ($it =~ 'E[0-9]+\t') | each { str replace -r '^(remote: )+' '' | str trim }
+  if ($codes | is-empty) { $err | lines | last 3 | str join ' | ' } else { $codes | uniq | str join ' | ' }
 }
 
 def wait-for [url: string] {
@@ -212,65 +256,197 @@ def wait-for [url: string] {
   error make {msg: $"($url) does not answer"}
 }
 
-# Kill the two servers this script started (matched by the work dir).
+# Kill the servers this script started (matched by the work dir).
 def stop [work: path] {
   ps --long | where name in [git-http josh-proxy] and ($it.command | str contains $work) | each {|p| kill $p.pid } | ignore
 }
 
-def cases [work: path, mono: path, proxy: string] {
+# Another server on a port also answers: check that ours runs.
+def alive [mark: string, name: string, what: string] {
+  if (ps --long | where name == $name and ($it.command | str contains $mark) | is-empty) {
+    error make {msg: $"($name) did not start \(($what) in use?\): see its log"}
+  }
+}
+
+# Run `body` with a fresh josh-proxy (own cache) for one layer and mode.
+# One shared proxy failed: after the core and platform filter cases, each
+# push through some later filters failed in josh-proxy 26.8.28 ("range
+# walk: old filtered oid not found", "hook declined"), with or without
+# background housekeeping. docs/clients.md §5.
+def with-josh [srv: record, group: string, body: closure] {
+  let data = $srv.work | path join josh-data $group
+  let log = $srv.work | path join $"josh-proxy-($group).log"
+  job spawn {
+    try { ^josh-proxy --remote $"http://127.0.0.1:($srv.upport)" --local $data --port $srv.port --no-background o+e> $log }
+  } | ignore
+  let proxy = $"http://127.0.0.1:($srv.port)"
+  let r = try {
+    wait-for $"($proxy)/mono.git"
+    alive $data josh-proxy $"port ($srv.port)"
+    do $body $proxy
+  } catch {|e| stop $data; error make {msg: $e.msg} }
+  stop $data
+  # Wait until the port is free for the next proxy.
+  for i in 1..100 {
+    if (^git ls-remote $"($proxy)/mono.git" | complete | get exit_code) != 0 { break }
+    sleep 100ms
+  }
+  $r
+}
+
+def cases [srv: record, mono: path, layers: list<string>] {
+  let work = $srv.work
   let ids = layer-ids $mono
-  let layers = $EDITS | columns
   let modes = [[client mode]; [phase1 sparse] [josh filter] [josh remap] [josh overlay] [jj view] [jj remap]]
-  # Reference result of each edit: the same files written at repo paths in
-  # a full clone. Key: layer, and whether the contribution edit applies.
-  let refs = $layers | each {|l|
-    [true false] | each {|with_ov| {layer: $l, ov: $with_ov, tree: (reference $work $mono $l $with_ov)} }
-  } | flatten
+  let base = tree-rows $mono main
   $layers | each {|layer|
     let a = model-a $mono $layer
     let vdir = $work | path join views ($layer | str replace -a / _)
     must "layer view" { ^layer --repo $mono view $layer --out $vdir } | ignore
     let view = disk $vdir
+    # A model A clone (phase1, josh filter, josh remap) has every file of
+    # the closure, `.layer/` included (spec §3.3); model B clients show
+    # `layer view`.
     let expect = {
       sparse: $a
-      filter: (own-dot-layer-only $a $layer $ids)
-      josh-remap: (remap (own-dot-layer-only $a $layer $ids) $layer $ids)
+      filter: $a
+      josh-remap: (remap $a $layer $ids)
       overlay: $view
       view: $view
       jj-remap: (remap $view $layer $ids)
     }
+    # Reference result of each edit kind: the same change made at repo
+    # paths in a full clone, with `layer --layer <L>` for the commands.
+    let refs = $KINDS | where {|k| $k != e10 } | each {|k|
+      {kind: $k, tree: (reference $work $mono $layer $k)}
+    } | append {kind: e10, tree: $base}
     $modes | each {|m|
       let key = if $m.mode == remap { $"($m.client)-remap" } else { $m.mode }
       let id = $"($m.client)-($m.mode)-($layer | str replace -a / _)"
-      let r = try {
-        one-case $work $mono $proxy $id $layer $m.client $m.mode ($expect | get $key) $refs
-      } catch {|e| print -e $e.rendered; {read: $"ERROR ($e.msg)", edit: ""} }
-      {layer: $layer, client: $m.client, mode: $m.mode} | merge $r
+      let group = {|proxy|
+        mut row = {layer: $layer, client: $m.client, mode: $m.mode, read: ""}
+        for kind in $KINDS {
+          let na = na-reason $layer $m.client $m.mode $kind
+          if $na != null {
+            $row = $row | insert $kind $"N/A ($na)"
+            continue
+          }
+          let r = try {
+            one-case $work $mono $proxy $"($id)-($kind)" $layer $m.client $m.mode $kind ($expect | get $key) ($refs | where kind == $kind | first | get tree) $ids
+          } catch {|e| print -e $e.rendered; {read: $"ERROR ($e.msg)", result: "ERROR"} }
+          if $kind == edit { $row = $row | update read $r.read }
+          $row = $row | insert $kind $r.result
+        }
+        $row
+      }
+      if $m.client == josh { with-josh $srv $id $group } else { do $group "" }
     }
   } | flatten
 }
 
-def reference [work: path, mono: path, layer: string, with_ov: bool] {
+def reference [work: path, mono: path, layer: string, kind: string] {
   let e = $EDITS | get $layer
-  let dir = $work | path join ref $"($layer | str replace -a / _)-($with_ov)"
+  let dir = $work | path join ref $"($layer | str replace -a / _)-($kind)"
   ^git clone -q $mono $dir
-  write ($dir | path join $e.own) $OWN_TEXT
-  if $with_ov and $e.ov != null { write ($dir | path join (ov-repo-path $e.ov)) $OV_TEXT }
-  ^git -C $dir commit -qam ref
+  cd $dir
+  match $kind {
+    edit => {
+      write $e.own $OWN_TEXT
+      if $e.ov != null { write (ov-repo-path $e.ov) $OV_TEXT }
+    }
+    new => { write $"($layer)/($NEW_NAME)" $NEW_TEXT }
+    delete => { rm $e.del }
+    override => {
+      if $e.lower != null {
+        must "ref layer override" { ^layer override --layer $layer $e.lower } | ignore
+        write $"($layer)/.layer/tree/($e.lower)" $OV_TEXT
+      }
+    }
+    whiteout => {
+      if $e.lower != null { must "ref layer whiteout" { ^layer whiteout --layer $layer $e.lower } | ignore }
+    }
+    rebase => {
+      if $e.rebase { must "ref layer rebase" { ^layer rebase --layer $layer } | ignore }
+    }
+  }
+  ^git add -A
+  ^git commit -qm ref --allow-empty
   tree-rows $dir HEAD
 }
 
-# One case: clone through the client, compare the files with `want`, then
-# make the edit, push it, and compare the monorepo tree with the reference.
-def one-case [work: path, mono: path, proxy: string, id: string, layer: string, client: string, mode: string, want: list, refs: list] {
+# Make the edit `kind` in the client directory (the current directory).
+def apply-edit [client: string, mode: string, layer: string, kind: string, ids: list<string>] {
+  let e = $EDITS | get $layer
+  let cp = {|p| client-path $mode $layer $p $ids }
+  match $kind {
+    edit => {
+      write (do $cp $e.own) $OWN_TEXT
+      let ov = ov-client-path $client $mode $layer $e.ov $ids
+      if $ov != null { write $ov $OV_TEXT }
+    }
+    new => { write (do $cp $"($layer)/($NEW_NAME)") $NEW_TEXT }
+    delete => { rm (do $cp $e.del) }
+    override => {
+      if $client == jj {
+        must "jj layer-override" { ^jj-layer layer-override $e.lower } | ignore
+        write $e.lower $OV_TEXT
+      } else {
+        must "layer override" { ^layer override $e.lower } | ignore
+        write (do $cp $"($layer)/.layer/tree/($e.lower)") $OV_TEXT
+      }
+    }
+    whiteout => {
+      if $client == jj {
+        must "jj layer-whiteout" { ^jj-layer layer-whiteout $e.lower } | ignore
+      } else {
+        must "layer whiteout" { ^layer whiteout $e.lower } | ignore
+      }
+    }
+    rebase => {
+      if $client == jj {
+        must "jj layer-rebase" { ^jj-layer layer-rebase } | ignore
+      } else {
+        must "layer rebase" { ^layer rebase } | ignore
+      }
+    }
+    e10 => {
+      let file = do $cp $"($layer)/LAYER.toml"
+      $"(open --raw $file)($E10_LINE)\n" | save --force $file
+    }
+  }
+}
+
+# Commit and push. Returns null, or the error (with the remote output).
+def commit-push [client: string] {
+  let steps = if $client == jj {
+    [
+      {|| ^jj-layer commit -m "cross-client edit" }
+      {|| ^jj-layer bookmark set main -r "@-" }
+      {|| ^jj-layer git push --bookmark main }
+    ]
+  } else {
+    [{|| ^git add -A } {|| ^git commit -qm "cross-client edit" } {|| ^git push -q origin HEAD:main }]
+  }
+  for s in $steps {
+    let r = do $s | complete
+    # jj refuses an edit with a warning at snapshot, not an exit code.
+    if $r.exit_code != 0 or ($client == jj and ($r.stderr | str contains refused)) {
+      return ($r.stderr | str trim)
+    }
+  }
+  null
+}
+
+# One case: clone through the client, compare the files with `want`, make
+# the edit, push it, and compare the monorepo tree with `ref`.
+def one-case [work: path, mono: path, proxy: string, id: string, layer: string, client: string, mode: string, kind: string, want: list, ref: list, ids: list<string>] {
   let upstream = $work | path join up $"($id).git"
   ^git clone -q --bare $mono $upstream
-  write ($upstream | path join hooks pre-receive) "#!/bin/sh\nexec layer hook pre-receive"
+  # The e10 pusher owns no layer: a LAYER.toml change needs an owner.
+  let owners = if $kind == e10 { "LAYER_OWNERS=@nobody " } else { "" }
+  write ($upstream | path join hooks pre-receive) $"#!/bin/sh\n($owners)exec layer hook pre-receive"
   chmod +x ($upstream | path join hooks pre-receive)
   let dir = $work | path join clients $id
-  let e = $EDITS | get $layer
-  let own = own-client-path $mode $layer $e.own
-  let ov = ov-client-path $client $mode $layer $e.ov
 
   match $client {
     phase1 => {
@@ -304,32 +480,20 @@ def one-case [work: path, mono: path, proxy: string, id: string, layer: string, 
   let read = if $c == MATCH { $"MATCH \(($got | length) files\)" } else { $c }
 
   cd $dir
-  write $own $OWN_TEXT
-  if $ov != null { write $ov $OV_TEXT }
-  let pushed = try {
-    match $client {
-      jj => {
-        let c = must "jj commit" { ^jj-layer commit -m "cross-client edit" }
-        if ($c.stderr | str contains refused) { error make {msg: ($c.stderr | str trim)} }
-        must "jj bookmark set" { ^jj-layer bookmark set main -r "@-" } | ignore
-        must "jj git push" { ^jj-layer git push --bookmark main } | ignore
-      }
-      _ => {
-        must "git add" { ^git add -A } | ignore
-        must "git commit" { ^git commit -qm "cross-client edit" } | ignore
-        must "git push" { ^git push -q origin HEAD:main } | ignore
-      }
+  let err = try { apply-edit $client $mode $layer $kind $ids; commit-push $client } catch {|e| $e.msg }
+  let tree = compare $ref (tree-rows $upstream main)
+  let result = if $kind == e10 {
+    if $err == null {
+      "DIFF push accepted"
+    } else if ($err | str contains "E10") and $tree == MATCH {
+      "MATCH (refused, E10)"
+    } else {
+      $"FAIL (why $err)"
     }
-    null
-  } catch {|err| $err.msg }
-  let edit = if $pushed != null {
-    $"FAIL ($pushed)"
-  } else {
-    let with_ov = $ov != null
-    let ref = $refs | where layer == $layer and ov == $with_ov | first | get tree
-    let what = if $e.ov == null { "own" } else if $with_ov { "own+contrib" } else { "own (contrib n/a)" }
-    let c = compare $ref (tree-rows $upstream main)
-    if $c == MATCH { $"MATCH ($what)" } else { $"($c) ($what)" }
-  }
-  {read: $read, edit: $edit}
+  } else if $err != null {
+    $"FAIL (why $err)"
+  } else if $kind == edit and ($EDITS | get $layer | get ov) != null {
+    $"($tree) \(own+contrib\)"
+  } else { $tree }
+  {read: $read, result: $result}
 }
