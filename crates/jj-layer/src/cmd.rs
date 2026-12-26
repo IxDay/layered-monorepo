@@ -34,12 +34,12 @@ use crate::wc::{
     record_selection, repo_path, view_tree,
 };
 
-fn user(e: impl ToString) -> CommandError {
+pub(crate) fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
 }
 
 /// The layer working copy of the workspace.
-fn layer_wc(ws: &WorkspaceCommandHelper) -> Result<&LayerWorkingCopy, CommandError> {
+pub(crate) fn layer_wc(ws: &WorkspaceCommandHelper) -> Result<&LayerWorkingCopy, CommandError> {
     ws.working_copy()
         .downcast_ref::<LayerWorkingCopy>()
         .ok_or_else(|| user("not a layer workspace: create one with `jj layer-add`"))
@@ -425,6 +425,11 @@ pub async fn rebase(
     let mut targets = Vec::new();
     for p in paths {
         let view = ws.parse_file_path(p)?;
+        // The root of the view holds all contributions.
+        if view.is_root() {
+            targets.clear();
+            break;
+        }
         targets.push(map.to_repo(view.as_internal_file_string()).map_err(user)?);
     }
     let plan = rebase::plan(&repo, &layer, &targets, accept).map_err(user)?;
@@ -510,7 +515,7 @@ pub async fn rebase(
         .write()
         .await?;
     tx.repo_mut().rebase_descendants().await?;
-    let what = if paths.is_empty() {
+    let what = if targets.is_empty() {
         layer.clone()
     } else {
         targets.join(" ")

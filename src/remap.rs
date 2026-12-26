@@ -48,21 +48,25 @@ impl Remap {
         self.layer.is_none()
     }
 
-    /// View path of a repo view path.
+    /// View path of a repo view path. The path can be a directory: the
+    /// directory of an included layer keeps its path, and the directory of
+    /// the remapped layer maps to the root (`""`).
     pub fn to_view(&self, path: &str) -> Result<String> {
         let Some(layer) = &self.layer else {
             return Ok(path.to_string());
         };
-        // The deepest layer of the closure that contains the path decides.
+        // The deepest layer of the closure that is or contains the path
+        // decides.
         let deepest = self
             .included
             .iter()
             .chain(std::iter::once(layer))
-            .filter(|c| under(path, c))
+            .filter(|c| path == c.as_str() || under(path, c))
             .max_by_key(|c| c.len());
         match deepest {
             None => bail!("{path} is outside the closure of layer {layer}"),
             Some(c) if c != layer => Ok(path.to_string()),
+            Some(_) if path == layer => Ok(String::new()),
             Some(_) => {
                 let view = &path[prefix(layer).len()..];
                 if let Some(i) = self.included.iter().find(|i| clash(view, i)) {
@@ -76,12 +80,15 @@ impl Remap {
         }
     }
 
-    /// Repo view path of a view path. The result maps back to `path`.
+    /// Repo view path of a view path (a file or a directory). The result
+    /// maps back to `path`.
     pub fn to_repo(&self, path: &str) -> Result<String> {
         let Some(layer) = &self.layer else {
             return Ok(path.to_string());
         };
-        let repo = if self.included.iter().any(|i| under(path, i)) {
+        let repo = if path.is_empty() {
+            layer.clone()
+        } else if self.included.iter().any(|i| path == i || under(path, i)) {
             path.to_string()
         } else {
             format!("{}{path}", prefix(layer))
