@@ -17,6 +17,8 @@ def --wrapped jj [cwd: path, ...args: string] {
     error make {msg: $"jj-layer ($args | str join ' ') failed in ($cwd):\n($r.stderr)"}
   }
   let lines = $r.stderr | lines
+  # JJ_LAYER_CHECKOUT_PROFILE=1: the parallel check-out prints its times.
+  $lines | where ($it | str starts-with "profile: ") | each { print $in } | ignore
   # "  1.23 real  0.90 user  0.20 sys"
   let t = $lines | where ($it | str ends-with " sys") | last | str trim | split row -r '\s+'
   let rss = $lines | where ($it | str contains "maximum resident set size") | last | str trim | split row -r '\s+' | first | into int

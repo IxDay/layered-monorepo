@@ -665,8 +665,8 @@ average 50-58. At 100k each count ran twice. Wall s / CPU s:
   `can_create_new_file`, checks of `.git` and `.jj` per parent, `chmod`
   by path). Our path needs `open`, `write`, `fchmod`, `fstat` per file
   and one `mkdir` per directory.
-- 8 threads are only 10% faster than 4 at 1M. jj's Git backend reads
-  each blob under one mutex, so the blob reads run one at a time.
+- 8 threads are only 10% faster than 4 at 1M. The cause is the file
+  system, not the blob reads (see "Profile" below).
 - The first `status` after the parallel check-out costs the same as
   after jj's check-out (same CPU), so the recorded states are clean by
   stat.
@@ -674,6 +674,52 @@ average 50-58. At 100k each count ran twice. Wall s / CPU s:
   (1M: 11.8 s). The parallel check-out is the path for the first
   workspace of a layer, for Linux, and for the fallback of
   `layer-add --from`.
+
+#### Profile: blob reads vs. file writes, 2026-12-27
+
+Hypothesis: the writer threads wait on blob reads. jj-lib 0.48
+(`jj-git-backend`, `git_backend.rs`) keeps one `Mutex<gix::Repository>`.
+`read_file` and `read_symlink` hold that lock for the full object
+lookup and decompression, so the reads run one at a time.
+
+`JJ_LAYER_CHECKOUT_PROFILE=1` prints, per writer thread, the wall time
+and the thread CPU time of the blob reads and of the file writes. Read
+wall time minus read CPU time is the wait (lock or I/O).
+`scripts/jj-scale.nu` prints these lines. jj's reader, load average
+40-80:
+
+| | 100k, 8 threads (8 runs) | 1M, 8 threads (2 runs) |
+|---|---|---|
+| Read wait, sum of threads | 9-27 s | 212-302 s |
+| Read CPU, sum of threads | 0.10-0.14 s (3 µs per blob) | 1.7 s (4 µs per blob) |
+| Write wall, sum of threads | 15-30 s | 312-381 s |
+| Read wait, share of thread time | 36-47% | 35-49% |
+
+So the mutex is real: each thread waits on it for 35-49% of its time,
+but holds it for only a few microseconds per blob.
+
+Test: each writer thread read its blobs with its own thread-local gix
+handle (`GitBackend::git_repo()`, the same lookup as `read_file`),
+without the mutex. Same disk tree for each thread count (100k:
+`57a5fc3`, 1M with a view of 420,091 files: `f9e4a97`), and a clean
+`status`. Sum of read time: 0.2-0.9 s at 100k, 7-13 s at 1M. But the
+write wall time grew by about the same amount (1M, 8 threads: 312-381 s
+to 440-554 s), with the same write CPU (55-65 s). Wall s of the first
+check-out, median of the runs (100k: 5 to 8 runs, 1M: 1 to 2 runs):
+
+| Threads | 100k jj reader | 100k thread-local | 1M jj reader | 1M thread-local |
+|---|---|---|---|---|
+| 4 | 5.98 | 7.08 | 63.6 | 114.3 |
+| 8 | 4.74 | 3.95 | 84.1-87.2 | 74.2-81.5 |
+| 12 | 4.19 | 3.57 | 55.3 | 95.2 |
+
+Result: the hypothesis is rejected. The reads do run one at a time, but
+they are not the bottleneck. A thread that does not wait on the lock
+waits in the file system instead: APFS creates files at a fixed rate
+for all threads together. The gain at 8 threads is 1.0-1.2x, below the
+1.3x bar, so the thread-local reader is not kept. Only the profile
+stays. The run-to-run spread under this load (100k, 8 threads: 3.4-8.7 s
+with jj's reader) is larger than the difference.
 
 #### Not built: a parallel switch
 
@@ -689,8 +735,8 @@ With watchman, a 20,000-file switch at 1M costs 5-13 s wall (`docs/jj.md`
 §7.7). So the switch stays with jj; the upstream proposal of §3.3
 (a parallel `update`) is the right fix for it.
 
-Limits: the blob reads go through one mutex in jj's Git backend (see
-above). A command that fails after the parallel write and before
+Limits: the file system limits the write rate (see "Profile" above).
+A command that fails after the parallel write and before
 `finish` leaves the files without a saved tree state, as jj's own
 check-out does; the next snapshot sees them as new files.
 
