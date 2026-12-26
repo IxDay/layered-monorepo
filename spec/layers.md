@@ -162,8 +162,27 @@ stays without `from`). If only the source changed, not the blob, only
 `from` changes. If a layer below whites out `<p>`, the rebase does not
 merge: it reports W1, and a user resolves it. On a conflict, the content
 keeps conflict markers and `layer check` reports error E7 until a user
-resolves it. Binary files always conflict. A stale whiteout is not
-rebased: review it, then update its record by hand.
+resolves it. In a jj layer workspace, the conflict is a jj conflict in
+the commit, and the view shows it with markers (`docs/jj.md`). Binary
+files always conflict. In both cases `base` and `from` already follow
+the current lower content, so the resolved file is not stale.
+
+**Stale whiteout** (decision 2026-12-26). The lower content changed
+after the whiteout was made. A whiteout has no content, so there is
+nothing to merge: a rebase can only refresh the record (`base` becomes
+the current lower blob, `from` its source; an old record stays without
+`from`). The view does not change. `layer rebase` does this only with
+`--accept`. Without it, the rebase does not change the record, reports
+W1 with the old and the new lower content (`from` and short blob ID),
+and exits 1.
+
+Reason: the whiteout is a deliberate hide of content that its author
+read. The new lower content can be a fix or a new feature that the
+layer must see. W1 is the only signal of that change. A refresh with
+only a warning would remove the signal in a bulk rebase, with no
+review and no record. `--accept` makes the review a deliberate act, and
+the change of `contrib.toml` shows in the commit for the owners. A
+refusal loses nothing: the view is the same until the user decides.
 
 A slot fill is never stale: the lower file is only a default.
 
@@ -264,7 +283,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer checkout <layer>` | Set Git sparse-checkout to the closure of the layer and record the layer in `.git/layer`. |
 | `layer override <path>` | Copy the lower content (what the view shows) into `.layer/tree/` of the current layer and add its record (§4.5). |
 | `layer whiteout <path>` | Add a whiteout record for the lower content to the current layer (§4.5). |
-| `layer rebase` | 3-way merge each stale override (§4.4). |
+| `layer rebase [<path>...] [--accept]` | 3-way merge each stale override (§4.4). With `--accept`, also refresh the record of each stale whiteout. The paths are targets or directories above them (default: all). Exit 1 if a stale contribution is left. `jj layer-rebase` does the same in a live view. |
 | `layer hook pre-commit` | Refuse a commit with E9. |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
 | `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8 or with E10. |

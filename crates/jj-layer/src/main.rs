@@ -67,6 +67,20 @@ enum LayerCommand {
         /// View path of the file
         path: String,
     },
+    /// 3-way merge each stale override of the current layer, in the
+    /// working-copy commit (spec §4.4)
+    ///
+    /// A text merge that does not resolve becomes a jj conflict in the
+    /// commit; the view shows it with conflict markers. A stale whiteout
+    /// changes only with --accept.
+    LayerRebase {
+        /// View paths of the contributions to rebase. Default: all
+        paths: Vec<String>,
+        /// Also refresh the record of each stale whiteout. Review the
+        /// change of the lower content first
+        #[arg(long)]
+        accept: bool,
+    },
     /// Write the view of the working-copy commit over refused edits
     ///
     /// `jj restore` does nothing at a refused edit: the commit has no
@@ -119,6 +133,9 @@ async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<
         }
         LayerCommand::LayerWhiteout { path } => {
             cmd::explicit(ui, command, &path, Op::Whiteout).await
+        }
+        LayerCommand::LayerRebase { paths, accept } => {
+            cmd::rebase(ui, command, &paths, accept).await
         }
         LayerCommand::LayerRestore { paths } => cmd::restore(ui, command, &paths).await,
         // `cmd::log` reads the raw arguments, so `jj log` gets them as typed.
