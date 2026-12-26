@@ -4,6 +4,8 @@
 //! `product/.layer/tree/core/config.yaml` for an override that the view
 //! shows at `core/config.yaml`). These commands diff the view trees, which
 //! have view paths, with jj's own diff renderer.
+//!
+//! `layer-file-show`: `jj file show` on the view of a commit.
 
 use std::io::Write as _;
 
@@ -12,19 +14,30 @@ use jj_cli::cli_util::{
     CommandHelper, RevisionArg, WorkspaceCommandHelper, print_conflicted_paths,
     print_unmatched_explicit_paths,
 };
-use jj_cli::command_error::CommandError;
-use jj_cli::diff_util::{DiffFormat, DiffFormatArgs};
+use jj_cli::command_error::{CommandError, user_error};
+use jj_cli::diff_util::{DiffFormat, DiffFormatArgs, get_copy_records};
 use jj_cli::formatter::FormatterExt as _;
 use jj_cli::ui::Ui;
+use jj_lib::backend::{CopyRecord, MergedTreeValue, MergedTreeValueExt as _};
 use jj_lib::commit::Commit;
+use jj_lib::conflicts::{
+    ConflictMaterializeOptions, MaterializedTreeValue, materialize_merge_result,
+    materialize_tree_value,
+};
 use jj_lib::copies::CopyRecords;
+use jj_lib::file_util::copy_async_to_sync;
+use jj_lib::fileset::{FilePattern, FilesetExpression};
+use jj_lib::matchers::{EverythingMatcher, Matcher};
 use jj_lib::merge::Diff;
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::ui_path::RepoPathUiConverter;
+use layer::model::Kind;
 
 use crate::cmd::{layer_wc, user};
-use crate::wc::view_tree;
+use crate::wc::{load_repo, path_map, read_tree, view_sources, view_tree};
 
 /// The view tree of `tree` in this workspace. The view of the last
 /// check-out or snapshot needs no rebuild.
@@ -48,6 +61,59 @@ async fn parent_tree(
     Ok(merge_commit_trees(ws.repo().as_ref(), &parents).await?)
 }
 
+/// The copy records of the backend from each of `roots` to `head` (as
+/// `jj diff` gets them), at view paths. `before` is the repo tree that
+/// the view of `roots` comes from. A record stays only if its source is
+/// visible in the view of `before` and its target in the view of `head`;
+/// the matcher applies to the view path of the target.
+async fn view_copies(
+    ws: &WorkspaceCommandHelper,
+    roots: &[Commit],
+    before: &MergedTree,
+    head: &Commit,
+    matcher: &dyn Matcher,
+) -> Result<CopyRecords, CommandError> {
+    let store = ws.repo().store();
+    let mut raw = Vec::new();
+    for root in roots {
+        raw.extend(get_copy_records(store, root.id(), head.id(), &EverythingMatcher).await?);
+    }
+    let mut records = CopyRecords::default();
+    // No copies: skip the reads of the closure.
+    if raw.is_empty() {
+        return Ok(records);
+    }
+    let wc = layer_wc(ws)?;
+    let (layer, remap) = (wc.layer(), wc.remap());
+    let (_, from) = view_sources(before, layer, remap).await.map_err(user)?;
+    let (_, to) = view_sources(&head.tree(), layer, remap)
+        .await
+        .map_err(user)?;
+    let shown = |map: &std::collections::BTreeMap<String, String>, p: &RepoPath| {
+        map.get(p.as_internal_file_string())
+            .map(|v| RepoPathBuf::from_internal_string(v.as_str()))
+            .transpose()
+    };
+    let mut kept = Vec::new();
+    for r in raw {
+        let (Some(source), Some(target)) = (
+            shown(&from, &r.source).map_err(user)?,
+            shown(&to, &r.target).map_err(user)?,
+        ) else {
+            continue;
+        };
+        if matcher.matches(&target) {
+            kept.push(CopyRecord {
+                source,
+                target,
+                ..r
+            });
+        }
+    }
+    records.add_records(kept);
+    Ok(records)
+}
+
 /// `jj layer-diff`: the diff of the views of two commits. With `-r`: the
 /// parents of the revision and the revision. With `--from`/`--to`: those
 /// two revisions (each `@` by default).
@@ -65,16 +131,18 @@ pub async fn diff(
         let r = r.map_or(RevisionArg::AT, RevisionArg::from);
         ws.resolve_single_rev(ui, &r).await
     };
-    let (before, after) = if from.is_some() || to.is_some() {
-        (resolve(from).await?.tree(), resolve(to).await?.tree())
+    let (roots, head) = if from.is_some() || to.is_some() {
+        (vec![resolve(from).await?], resolve(to).await?)
     } else {
         let commit = resolve(revision).await?;
-        (parent_tree(&ws, &commit).await?, commit.tree())
+        (commit.parents().await?, commit)
     };
-    let before = view_of(&ws, &before).await?;
-    let after = view_of(&ws, &after).await?;
+    let before_repo = merge_commit_trees(ws.repo().as_ref(), &roots).await?;
+    let before = view_of(&ws, &before_repo).await?;
+    let after = view_of(&ws, &head.tree()).await?;
     let fileset = ws.parse_file_patterns(ui, paths)?;
     let matcher = fileset.to_matcher();
+    let copies = view_copies(&ws, &roots, &before_repo, &head, matcher.as_ref()).await?;
     let renderer = ws.diff_renderer_for(format)?;
     ui.request_pager();
     renderer
@@ -83,7 +151,7 @@ pub async fn diff(
             ui.stdout_formatter().as_mut(),
             Diff::new(&before, &after),
             matcher.as_ref(),
-            &CopyRecords::default(),
+            &copies,
             ui.term_width(),
         )
         .await?;
@@ -105,10 +173,12 @@ pub async fn status(
         .await?
         .ok_or_else(|| user("this workspace has no working-copy commit"))?;
     let parents = commit.parents().await?;
-    let before = view_of(&ws, &parent_tree(&ws, &commit).await?).await?;
+    let before_repo = parent_tree(&ws, &commit).await?;
+    let before = view_of(&ws, &before_repo).await?;
     let after = view_of(&ws, &commit.tree()).await?;
     let fileset = ws.parse_file_patterns(ui, paths)?;
     let matcher = fileset.to_matcher();
+    let copies = view_copies(&ws, &parents, &before_repo, &commit, matcher.as_ref()).await?;
     print_unmatched_explicit_paths(ui, &ws, &fileset, [&after]).await?;
 
     let mut changes = Vec::new();
@@ -118,7 +188,7 @@ pub async fn status(
             ui.new_formatter(&mut changes).as_mut(),
             Diff::new(&before, &after),
             matcher.as_ref(),
-            &CopyRecords::default(),
+            &copies,
             ui.term_width(),
         )
         .await?;
@@ -184,6 +254,117 @@ pub async fn status(
             };
             print_conflicted_paths(conflicts, formatter, &converter)?;
         }
+    }
+    Ok(())
+}
+
+/// `jj layer-file-show`: the content of view paths in the view of a
+/// revision, as `jj file show` prints it. A conflict shows with markers.
+pub async fn file_show(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    revision: Option<String>,
+    paths: &[String],
+) -> Result<(), CommandError> {
+    let ws = command.workspace_helper(ui).await?;
+    let rev = revision.map_or(RevisionArg::AT, RevisionArg::from);
+    let commit = ws.resolve_single_rev(ui, &rev).await?;
+    let view = view_of(&ws, &commit.tree()).await?;
+    let fileset = ws.parse_file_patterns(ui, paths)?;
+    // One path: an error that says why the view does not have it.
+    if let FilesetExpression::Pattern(FilePattern::FilePath(path) | FilePattern::PrefixPath(path)) =
+        &fileset
+    {
+        let value = view.path_value(path).await?;
+        if value.is_absent() {
+            return Err(not_in_view(&ws, &commit, path).await?);
+        }
+        if !value.is_tree() {
+            ui.request_pager();
+            return write_entry(ui, &ws, &view, path, value).await;
+        }
+    }
+    let matcher = fileset.to_matcher();
+    ui.request_pager();
+    let mut entries = view.entries_matching(matcher.as_ref());
+    while let Some((path, value)) = entries.next().await {
+        write_entry(ui, &ws, &view, &path, value?).await?;
+    }
+    print_unmatched_explicit_paths(ui, &ws, &fileset, [&view]).await?;
+    Ok(())
+}
+
+/// The error for a view path that the view of `commit` does not have.
+async fn not_in_view(
+    ws: &WorkspaceCommandHelper,
+    commit: &Commit,
+    path: &RepoPath,
+) -> Result<CommandError, CommandError> {
+    let wc = layer_wc(ws)?;
+    let layer = wc.layer();
+    let shown = ws.format_file_path(path);
+    let mut rt = read_tree(&commit.tree(), layer).await.map_err(user)?;
+    let repo = load_repo(&mut rt).map_err(user)?;
+    let target = path_map(&repo, layer, wc.remap())
+        .ok()
+        .and_then(|m| m.to_repo(path.as_internal_file_string()).ok());
+    let winners = repo.winners(layer, &mut Vec::new());
+    let whiteout = target
+        .as_deref()
+        .and_then(|t| winners.get(t))
+        .filter(|(_, c)| c.kind == Kind::Whiteout);
+    Ok(match whiteout {
+        Some((source, _)) => user_error(format!(
+            "{shown} is not in the view of layer {layer}: layer {source} whites it out"
+        )),
+        None => user_error(format!(
+            "No such path in the view of layer {layer}: {shown}"
+        )),
+    })
+}
+
+/// Print one file of a view, as `jj file show` does.
+async fn write_entry(
+    ui: &Ui,
+    ws: &WorkspaceCommandHelper,
+    view: &MergedTree,
+    path: &RepoPath,
+    value: MergedTreeValue,
+) -> Result<(), CommandError> {
+    let store = ws.repo().store();
+    match materialize_tree_value(store, path, value, view.labels()).await? {
+        MaterializedTreeValue::File(file) => {
+            copy_async_to_sync(file.reader, ui.stdout_formatter().as_mut()).await?;
+        }
+        MaterializedTreeValue::FileConflict(file) => {
+            let options = ConflictMaterializeOptions {
+                marker_style: ws.env().conflict_marker_style(),
+                marker_len: None,
+                merge: store.merge_options().clone(),
+            };
+            materialize_merge_result(
+                &file.contents,
+                &file.labels,
+                &mut ui.stdout_formatter(),
+                &options,
+            )?;
+        }
+        MaterializedTreeValue::OtherConflict { id, labels } => {
+            ui.stdout_formatter()
+                .write_all(id.describe(&labels).as_bytes())?;
+        }
+        MaterializedTreeValue::AccessDenied(err) => {
+            let p = ws.format_file_path(path);
+            writeln!(
+                ui.warning_default(),
+                "Path '{p}' exists but access is denied: {err}"
+            )?;
+        }
+        MaterializedTreeValue::Symlink { .. } | MaterializedTreeValue::GitSubmodule(_) => {
+            let p = ws.format_file_path(path);
+            writeln!(ui.warning_default(), "Path '{p}' exists but is not a file.")?;
+        }
+        MaterializedTreeValue::Absent | MaterializedTreeValue::Tree(_) => {}
     }
     Ok(())
 }

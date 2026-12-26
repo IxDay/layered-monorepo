@@ -195,6 +195,27 @@ fn closure_fileset_cuts_nested_layers() {
 }
 
 #[test]
+fn target_fileset_adds_the_contribution_path_of_each_closure_layer() {
+    let r = repo(&[
+        ("LAYER.toml", ""),
+        ("a/LAYER.toml", "include = [\"b\"]"),
+        ("b/LAYER.toml", ""),
+        ("x/LAYER.toml", "include = [\".\"]"),
+    ]);
+    assert_eq!(
+        r.target_fileset("a", &["b/f".to_string()]),
+        "root:\"b/f\" | root:\"a/.layer/tree/b/f\" | root:\"b/.layer/tree/b/f\""
+    );
+    // The root layer keeps its contributions in `.layer/tree/`.
+    assert_eq!(
+        r.target_fileset("x", &["f".to_string()]),
+        "root:\"f\" | root:\".layer/tree/f\" | root:\"x/.layer/tree/f\""
+    );
+    assert_eq!(r.target_fileset("a", &[String::new()]), "all()");
+    assert_eq!(r.target_fileset("a", &[]), "none()");
+}
+
+#[test]
 fn josh_filter_root_and_nested_layers() {
     let r = repo(&[
         ("LAYER.toml", ""),
