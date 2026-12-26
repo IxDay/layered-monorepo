@@ -6,7 +6,8 @@
 //! - `layer-rebase`: rewrite `@` with the plan of `layer::rebase` (spec
 //!   §4.4); a text conflict stays a jj conflict.
 //! - `layer-restore`: write the view over refused edits.
-//! - `layer-log`: `jj log` limited to the closure of the layer.
+//! - `layer-log`: `jj log` limited to the closure of the layer, or to
+//!   view paths.
 
 use std::fs;
 use std::io::Write as _;
@@ -146,7 +147,8 @@ async fn write_disk(
 pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandError> {
     // No snapshot here: the `jj log` child takes it.
     let ws = command.workspace_helper_no_snapshot(ui).await?;
-    let layer = layer_wc(&ws)?.layer().to_string();
+    let wc = layer_wc(&ws)?;
+    let (layer, remap) = (wc.layer().to_string(), wc.remap());
     let commit = ws
         .get_wc_commit()
         .await?
@@ -156,9 +158,22 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
     }
-    let files = format!("files({})", repo.closure_fileset(&layer));
+    let (mut args, at, revs, paths, print) = split_log_args(command.string_args())?;
+    let closure = repo.closure_fileset(&layer);
+    let files = if paths.is_empty() {
+        format!("files({closure})")
+    } else {
+        // View paths: their repo view paths in the tree of `@`.
+        let map = path_map(&repo, &layer, remap).map_err(user)?;
+        let mut targets = Vec::new();
+        for p in &paths {
+            let view = ws.parse_file_path(p)?;
+            targets.push(map.to_repo(view.as_internal_file_string()).map_err(user)?);
+        }
+        let fileset = repo.target_fileset(&layer, &targets);
+        format!("files(({closure}) & ({fileset}))")
+    };
 
-    let (mut args, at, revs, print) = split_log_args(command.string_args())?;
     let revset = if revs.is_empty() {
         files
     } else {
@@ -168,7 +183,6 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
         writeln!(ui.stdout(), "{revset}")?;
         return Ok(());
     }
-    // Right after `log`: a `--` later makes the rest file paths.
     args.splice(at + 1..at + 1, ["-r".to_string(), revset]);
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(args)
@@ -180,14 +194,16 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
     Ok(())
 }
 
-/// `jj log` arguments, index of `log` in them, `-r` revsets, `--print-revset`.
-type LogArgs = (Vec<String>, usize, Vec<String>, bool);
+/// `jj log` arguments, index of `log` in them, `-r` revsets, view paths
+/// (after `--`), `--print-revset`.
+type LogArgs = (Vec<String>, usize, Vec<String>, Vec<String>, bool);
 
 /// Split the full command line (after alias expansion). Global arguments
 /// stay where they are; `layer-log` becomes `log`.
 fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
     let mut args = Vec::new();
     let mut revs = Vec::new();
+    let mut paths = Vec::new();
     let mut print = false;
     let mut at = None;
     let mut it = argv.iter().skip(1);
@@ -200,8 +216,7 @@ fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
                 args.push(a.clone());
             }
         } else if a == "--" {
-            args.push(a.clone());
-            args.extend(it.by_ref().cloned());
+            paths.extend(it.by_ref().cloned());
         } else if a == "--print-revset" {
             print = true;
         } else if a == "-r" || a == "--revisions" {
@@ -218,7 +233,7 @@ fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
         }
     }
     let at = at.ok_or_else(|| user("no layer-log in the command line"))?;
-    Ok((args, at, revs, print))
+    Ok((args, at, revs, paths, print))
 }
 
 /// `path` is a view path (relative to the current directory) of the
