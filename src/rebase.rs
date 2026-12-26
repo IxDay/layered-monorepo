@@ -63,24 +63,34 @@ impl Plan {
         contrib_file(&self.layer)
     }
 
-    /// Replace the records of the steps in `c`.
-    pub fn apply(&self, c: &mut ContribToml) {
+    /// Replace the records of the steps in `c`. Each record in `c` must
+    /// equal the one the plan was made from (`Step::old`): else `c` is not
+    /// the `contrib.toml` of the planned tree, for example an uncommitted
+    /// change, and the step would drop that change or do nothing.
+    pub fn apply(&self, c: &mut ContribToml) -> Result<()> {
         for s in &self.steps {
             let list = match s.kind {
                 Kind::Whiteout => &mut c.whiteouts,
                 _ => &mut c.overrides,
             };
-            if let Some(r) = list.iter_mut().find(|r| r.path == s.target) {
-                *r = s.new.clone();
+            match list.iter_mut().find(|r| r.path == s.target) {
+                Some(r) if *r == s.old => *r = s.new.clone(),
+                Some(_) => bail!(
+                    "the {} record of {} is not the one the rebase was planned from",
+                    s.kind,
+                    s.target
+                ),
+                None => bail!("no {} record of {}", s.kind, s.target),
             }
         }
+        Ok(())
     }
 
-    /// The new `contrib.toml` from the old one.
+    /// The new `contrib.toml` from the old one (see `apply`).
     pub fn rewrite_contrib(&self, old: &[u8]) -> Result<Vec<u8>> {
         let mut c: ContribToml = toml::from_str(std::str::from_utf8(old)?)
             .with_context(|| format!("parse {}", self.contrib_file()))?;
-        self.apply(&mut c);
+        self.apply(&mut c)?;
         Ok(toml::to_string(&c)?.into_bytes())
     }
 }

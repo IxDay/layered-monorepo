@@ -631,6 +631,25 @@ fn skipped(plan: &rebase::Plan) -> Vec<String> {
     plan.skipped.iter().map(|d| d.to_string()).collect()
 }
 
+/// The records to rewrite must be the planned ones (an uncommitted
+/// change of `contrib.toml` is an error, not a silent skip).
+#[test]
+fn rebase_refuses_a_contrib_toml_with_other_records() {
+    let r = top_mine_then(&[("mid/.layer/tree/core/a", Some("B2"))]);
+    let plan = rebase_plan(&r, &[], false).unwrap();
+    let file = &r.files[&plan.contrib_file()];
+    assert!(plan.rewrite_contrib(file.as_bytes()).is_ok());
+    let other = file.replace("base = \"B\"", "base = \"Z\"");
+    assert_ne!(&other, file);
+    let err = plan.rewrite_contrib(other.as_bytes()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "the override record of core/a is not the one the rebase was planned from"
+    );
+    let err = plan.rewrite_contrib(b"").unwrap_err();
+    assert_eq!(err.to_string(), "no override record of core/a");
+}
+
 #[test]
 fn rebase_merges_a_middle_layer_change() {
     let r = top_mine_then(&[("mid/.layer/tree/core/a", Some("B2"))]);

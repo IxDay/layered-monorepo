@@ -548,7 +548,20 @@ layer setup --remap product
   (spec §4.6 rule 6). `override` and `whiteout` write to `.layer/` at the
   clone root, and refuse `--layer` of another layer (the filter drops its
   `.layer/`). `check` and `josh-filter` load the mapped tree.
-- `layer rebase` and `layer checkout` refuse in a remapped clone.
+- `layer rebase` (added 2026-12-26) takes clone paths. A target or a
+  directory maps with the same map; an included layer (`core`) or a
+  directory above one keeps its path. The plan comes from the mapped tree.
+  The merge reads and writes the override at its clone path
+  (`.layer/tree/<target>`), and the new records go to `.layer/contrib.toml`
+  at the clone root. `--layer` of another layer is refused, as in
+  `override`. A stale whiteout needs `--accept`, as in a monorepo checkout.
+- In every checkout, `layer rebase` plans from `HEAD` (`--rev`) but writes
+  the files on disk. If `contrib.toml` or an override file that it merges
+  differs from `HEAD`, it stops before any write and names the file
+  (exit 2). Before, it rewrote only the records it found and skipped the
+  others without a message, or merged into uncommitted content that Git
+  cannot restore.
+- `layer checkout` refuses in a remapped clone.
 - Limit for every model A clone, remapped or not: the filter drops the
   `.layer/` of the included layers, so `layer view` in the clone does not
   show their contributions (in the fixture, the `platform` override of
@@ -566,7 +579,12 @@ through josh-proxy with the `--remap` filter):
 
 Tests: `setup_checks_the_remapped_layout`,
 `pre_commit_maps_remapped_clone_paths`,
-`view_and_override_use_remapped_clone_paths` (`tests/cli.rs`),
+`view_and_override_use_remapped_clone_paths`,
+`rebase_merges_a_stale_override_in_a_remapped_clone`,
+`rebase_conflict_in_a_remapped_clone_keeps_markers`,
+`rebase_accepts_a_stale_whiteout_in_a_remapped_clone`,
+`rebase_refuses_uncommitted_records_and_overrides` (`tests/cli.rs`),
+`rebase_refuses_a_contrib_toml_with_other_records` (`tests/model.rs`),
 `remap_from_a_clone_tree_equals_the_repo_remap` (`tests/remap.rs`).
 
 ### 8.4 Open questions

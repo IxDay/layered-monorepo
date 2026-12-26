@@ -133,9 +133,10 @@ Status 2026-12-26: a remapped Josh clone (`layer josh-filter --remap`,
 spec §4.6) is a full client. `layer setup <layer> --remap` checks the
 layout of the clone and records the remap. The pre-commit hook maps clone
 paths to repo paths before the E9 rules, and reports clone paths. `layer
-view`, `override`, `whiteout`, `check` and `josh-filter` use the same map;
-`layer rebase` and `layer checkout` refuse in a remapped clone. See
-`docs/josh.md` §8.3.
+view`, `override`, `whiteout`, `rebase`, `check` and `josh-filter` use the
+same map; only `layer checkout` refuses in a remapped clone. `layer rebase`
+stops before any write when `contrib.toml` or an override it merges has an
+uncommitted change (all checkouts). See `docs/josh.md` §8.3.
 
 Status 2026-12-26: `layer hook ci --base <rev> --head <rev>` runs the same
 rules on each pull request, for hosts without a pre-receive hook (GitHub).
