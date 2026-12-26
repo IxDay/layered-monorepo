@@ -1,6 +1,7 @@
 #!/usr/bin/env nu
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
-# loop and the refresh of the other mirrors. Tools: `mise install`
+# loop, the refresh of the other mirrors, a killed push-back and stale
+# locks (K1-K4), release branches (B1-B4) and gc (GC1). Tools: `mise install`
 # (josh-filter), `cargo build --release` (layer, example git-http).
 #
 # Upstream: a bare fixture repo on disk with `layer hook pre-receive` and
@@ -378,11 +379,9 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
     {who: $p.who, exit: $r.exit_code, refusal: $why}
   } | sort-by who
   print ($rows | table --width 160)
-  let lock_left = $state | path join lock | path exists
+  let lock_left = lock-left $state
   let subjects = ^git -C $mono log --format=%s -n 3 main | lines
-  let tips_ok = ([[m, id]; [$pub platform] [$pub core] [$vlt platform]] | all {|t|
-    (git-out -C $t.m rev-parse $"layer/($t.id)/main") == (git-out -C ($state | path join builder.git) rev-parse $"refs/filtered/($t.id)/main")
-  })
+  let tips_ok = tips-ok $state [$pub $vlt]
   # Each push lands, or is refused as "behind" (the other push changed its
   # filtered history first). Never both refused, never a stale mirror.
   let ok_rows = $rows | all {|r| $r.exit == 0 or ($r.refusal =~ "behind") }
@@ -392,6 +391,11 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   $results = $results | append {id: "C1 concurrent", result: (verdict ($ok_rows and ($landed | is-not-empty) and $in_up and not $lock_left and $tips_ok))}
   ^git fetch -q
   ^git reset -q --hard origin/layer/platform/main
+
+  $results = $results | append (kill-cases $work $mono $state $pub $vlt $clone)
+  $results = $results | append (lock-cases $work $state)
+  $results = $results | append (branch-cases $work $mono $state $pub $vlt $clone $rd)
+  $results = $results | append (gc-case $work $base $mono $state $pub $vlt)
 
   title "G1' again: whole stores after all pushes"
   let h = hidden $mono
@@ -423,4 +427,214 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   print ($s | table --width 160)
   $results = $results | append {id: "A1 revocation", result: (verdict ((clean $s) and not ("layer/vault/main" in $refs)))}
   $results
+}
+
+def lock-left [state: path] { ($state | path join lock | path type) != null }
+
+# Each layer ref of each mirror equals its filtered tip in the builder,
+# and each mirror has at least one ref.
+def tips-ok [state: path, mirrors: list] {
+  let b = $state | path join builder.git
+  let want = ^git -C $b for-each-ref '--format=%(objectname) %(refname:lstrip=2)' refs/filtered | lines | parse "{oid} {name}" | update name { str replace "/heads/" "/" }
+  $mirrors | all {|m|
+    let have = ^git -C $m for-each-ref '--format=%(objectname) %(refname:lstrip=3)' refs/heads/layer | lines | parse "{oid} {name}"
+    ($have | is-not-empty) and ($have | all {|r| ($want | where name == $r.name and oid == $r.oid | is-not-empty) })
+  }
+}
+
+# Wait for a file to appear (up to 2 min).
+def wait-file [f: path] {
+  for i in 1..1200 {
+    if ($f | path exists) { return }
+    sleep 100ms
+  }
+  error make {msg: $"($f) did not appear"}
+}
+
+# Start a push of HEAD in `dir` that stops after the upstream push (test
+# hook `test-pause`), kill its push-back with SIGKILL, and return what is
+# left: client exit code, killed PID, lock target.
+def killed-push [work: path, state: path, dir: path, ref: string, tag: string] {
+  let log = $work | path join $"($tag)-push.nuon"
+  let paused = $state | path join test-paused.pid
+  rm -f $paused
+  "after-upstream-push" | save --force ($state | path join test-pause)
+  job spawn { ^git -C $dir push -q origin $"HEAD:($ref)" | complete | to nuon | save --force $log } | ignore
+  wait-file $paused
+  sleep 200ms
+  let pid = open --raw $paused | str trim | into int
+  kill --force $pid
+  wait-file $log
+  sleep 200ms
+  let r = open $log
+  let lock = ^readlink ($state | path join lock) | complete | get stdout | str trim
+  {exit: $r.exit_code, pid: $pid, lock: $lock}
+}
+
+def count-subject [mono: path, branch: string, subject: string] {
+  ^git -C $mono log --format=%s $branch | lines | where $it == $subject | length
+}
+
+def kill-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone: path] {
+  mut results = []
+  cd $clone
+  ^git pull -q --ff-only
+
+  title "K1 a push-back is killed after the upstream push, before the refresh; the same push again"
+  write platform/server.txt 'k1'
+  ^git commit -qam "platform: k1"
+  let mine = git-out rev-parse HEAD
+  let mref_before = git-out -C $pub rev-parse layer/platform/main
+  let k = killed-push $work $state $clone layer/platform/main k1
+  let up_moved = (count-subject $mono main "platform: k1") == 1
+  let mirror_same = (git-out -C $pub rev-parse layer/platform/main) == $mref_before
+  let stale = $k.lock =~ $"pid=($k.pid);"
+  print $"  killed pid ($k.pid): client exit ($k.exit); upstream has the commit: ($up_moved); mirror ref unchanged: ($mirror_same); lock left by the dead pid: ($stale)"
+  let r = ^git push origin HEAD:layer/platform/main | complete
+  print-lines "  retry: " ($r.stderr | lines | where ($it =~ 'mirror:|->') | str join "\n")
+  let took = $r.stderr =~ "taking over a stale lock"
+  let once = (count-subject $mono main "platform: k1") == 1
+  let tip = (git-out -C $pub rev-parse layer/platform/main) == $mine
+  let tips = tips-ok $state [$pub $vlt]
+  print $"  retry exit ($r.exit_code); stale lock taken over: ($took); commit once on upstream: ($once); mirror tip = pushed: ($tip); all mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
+  let ok = $k.exit != 0 and $up_moved and $mirror_same and $stale and $r.exit_code == 0 and $took and $once and $tip and $tips and not (lock-left $state)
+  $results = $results | append {id: "K1 kill + same push", result: (verdict $ok)}
+
+  title "K2 killed again; a new commit on top repairs and lands"
+  write platform/server.txt 'k2a'
+  ^git commit -qam "platform: k2a"
+  let k = killed-push $work $state $clone layer/platform/main k2
+  write platform/server.txt 'k2b'
+  ^git commit -qam "platform: k2b"
+  let mine = git-out rev-parse HEAD
+  let r = ^git push origin HEAD:layer/platform/main | complete
+  print-lines "  push: " ($r.stderr | lines | where ($it =~ 'mirror:|->') | str join "\n")
+  let once = (count-subject $mono main "platform: k2a") == 1 and (count-subject $mono main "platform: k2b") == 1
+  let tip = (git-out -C $pub rev-parse layer/platform/main) == $mine
+  let tips = tips-ok $state [$pub $vlt]
+  print $"  killed exit ($k.exit), new push exit ($r.exit_code); both commits once on upstream: ($once); mirror tip = pushed: ($tip); all refs = filtered tips: ($tips)"
+  let ok = $k.exit != 0 and $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock") and $once and $tip and $tips and not (lock-left $state)
+  $results = $results | append {id: "K2 kill + new push", result: (verdict $ok)}
+  $results
+}
+
+def lock-cases [work: path, state: path] {
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let lock = $state | path join lock
+  mut results = []
+
+  title "K3 a lock from another host, older than the timeout"
+  let old = (date now | format date "%s" | into int) - 3600
+  ^ln -s $"pid=1;start=x;host=elsewhere.invalid;since=($old)" $lock
+  let r = ^nu $script refresh --state $state | complete
+  print-lines "  " ($r.stderr | str trim)
+  let ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(held for") and not (lock-left $state)
+  $results = $results | append {id: "K3 old foreign lock", result: (verdict $ok)}
+
+  title "K4 a live holder on this host, past a 2 s timeout"
+  let start = ^ps -o lstart= -p $nu.pid | str trim
+  ^ln -s $"pid=($nu.pid);start=($start);host=(sys host | get hostname);since=(date now | format date '%s')" $lock
+  let t0 = date now
+  let r = with-env {AUDIENCE_MIRROR_LOCK_TIMEOUT: "2"} { ^nu $script refresh --state $state | complete }
+  let waited = ((date now) - $t0) / 1sec
+  print-lines "  " ($r.stderr | str trim)
+  print $"  waited ($waited | math round --precision 1) s"
+  let ok = $r.exit_code == 0 and $waited >= 2 and ($r.stderr =~ "held for") and not (lock-left $state)
+  $results = $results | append {id: "K4 live holder timeout", result: (verdict $ok)}
+  $results
+}
+
+def mirror-refs [m: path] { ^git -C $m for-each-ref '--format=%(refname:lstrip=2)' refs/heads/layer | lines }
+
+# Layer IDs of a mirror on one branch.
+def layers-on [m: path, branch: string] {
+  mirror-refs $m | where ($it | str ends-with $"/($branch)") | each { str substring 0..(-2 - ($branch | str length)) } | sort
+}
+
+def branch-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone: path, rd: path] {
+  mut results = []
+  let reader = {LAYER_READERS: "@vault-team", LAYER_OWNERS: ""}
+
+  title "B1 the upstream gets release/1.0 and feature/x"
+  cd $rd
+  ^git fetch -q origin
+  ^git switch -q -C rel origin/main
+  write vault/keys.txt 'release keys'
+  ^git commit -qam "release: keys"
+  let r1 = with-env $reader { ^git push -q origin HEAD:release/1.0 | complete }
+  let r2 = with-env $reader { ^git push -q origin HEAD:feature/x | complete }
+  let pm = layers-on $pub main
+  let pr = layers-on $pub release/1.0
+  let vr = layers-on $vlt release/1.0
+  let feat = (mirror-refs $pub) ++ (mirror-refs $vlt) | where ($it =~ feature) | length
+  let h = hidden $mono
+  let s = store $pub $h
+  print $"  pushes: exit ($r1.exit_code), ($r2.exit_code); public release/1.0: ($pr | str join ', '); vault release/1.0: ($vr | str join ', '); feature/x refs: ($feat)"
+  print ($s | table --width 160)
+  let ok = $r1.exit_code == 0 and $r2.exit_code == 0 and $pr == $pm and ("layer/vault" in $vr) and not ("layer/vault" in $pr) and $feat == 0 and (clean $s) and (tips-ok $state [$pub $vlt])
+  $results = $results | append {id: "B1 branch mirrored", result: (verdict $ok)}
+
+  title "B2 alice pushes to layer/platform/release/1.0"
+  cd $clone
+  ^git fetch -q origin
+  ^git switch -q -c rel origin/layer/platform/release/1.0
+  write platform/server.txt 'platform on release'
+  let main_before = git-out -C $mono rev-parse main
+  let r = push layer/platform/release/1.0 "platform: release fix"
+  let mine = git-out rev-parse HEAD
+  let on_rel = (git-out -C $mono log -1 --format=%s release/1.0) == "platform: release fix"
+  let main_same = (git-out -C $mono rev-parse main) == $main_before
+  let rel_keys = (git-out -C $mono show release/1.0:vault/keys.txt) == "release keys"
+  let tip = (git-out -C $pub rev-parse layer/platform/release/1.0) == $mine
+  print $"  lands on upstream release/1.0: ($on_rel); main unchanged: ($main_same); vault keys of the branch kept: ($rel_keys); mirror tip = pushed: ($tip)"
+  let ok = $r.exit_code == 0 and $on_rel and $main_same and $rel_keys and $tip and (tips-ok $state [$pub $vlt])
+  $results = $results | append {id: "B2 push-back to branch", result: (verdict $ok)}
+
+  title "B3 alice creates a ref with no upstream branch, and deletes a branch ref"
+  let r1 = ^git push origin HEAD:layer/platform/release/9.9 | complete
+  let r2 = ^git push origin :layer/platform/release/1.0 | complete
+  print-lines "  " ($r1.stderr ++ $r2.stderr | lines | where ($it =~ 'mirror:') | str join "\n")
+  let kept = (mirror-refs $pub | where ($it =~ 'release/9.9') | is-empty) and ("layer/platform/release/1.0" in (mirror-refs $pub))
+  let no_branch = ^git -C $mono for-each-ref refs/heads/release/9.9 | is-empty
+  let ok = $r1.exit_code != 0 and ($r1.stderr =~ "not a layer ref") and $r2.exit_code != 0 and ($r2.stderr =~ "delete refused") and $kept and $no_branch
+  print $"  both refused: ($r1.exit_code != 0 and $r2.exit_code != 0); mirror refs unchanged: ($kept)"
+  $results = $results | append {id: "B3 new ref, delete", result: (verdict $ok)}
+  ^git switch -q layer/platform/main
+  ^git branch -qD rel
+
+  title "B4 the upstream deletes release/1.0 and feature/x"
+  cd $rd
+  let r = with-env $reader { ^git push -q origin :release/1.0 :feature/x | complete }
+  let left = (mirror-refs $pub) ++ (mirror-refs $vlt) | where ($it =~ 'release/') | length
+  let h = hidden $mono
+  # No gc for a deleted branch (its objects were readable): the store
+  # keeps them as unreachable objects until the next `gc` (GC1).
+  let s = store $pub $h
+  let ok = $r.exit_code == 0 and $left == 0 and (clean --client $s) and (tips-ok $state [$pub $vlt])
+  print $"  delete exit ($r.exit_code); release refs left in the mirrors: ($left); public.git unreachable objects: ($s.unreachable)"
+  ^git switch -q main
+  ^git branch -qD rel
+  $results = $results | append {id: "B4 branch deleted", result: (verdict $ok)}
+  $results
+}
+
+def gc-case [work: path, base: string, mono: path, state: path, pub: path, vlt: path] {
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  title "GC1 gc packs the mirrors; G1' stays true"
+  let refs = [$pub $vlt] | each {|m| ^git -C $m for-each-ref | complete | get stdout }
+  let before = store $pub (hidden $mono)
+  print $"  public.git before: ($before.objects) objects, ($before.unreachable) unreachable"
+  let r = ^nu $script gc --state $state | complete
+  print $r.stdout
+  let after = [$pub $vlt] | each {|m| ^git -C $m count-objects -v | lines | parse "{k}: {v}" | transpose -rd }
+  let packed = $after | all {|c| $c.count == "0" and $c.packs == "1" }
+  let same = ([$pub $vlt] | each {|m| ^git -C $m for-each-ref | complete | get stdout }) == $refs
+  let h = hidden $mono
+  let s = store $pub $h
+  print ($s | table --width 160)
+  let fresh = $work | path join gc-clone
+  let c = ^git clone -q -b layer/platform/main $"http://alice:x@($base)/public.git" $fresh | complete
+  let ok = $r.exit_code == 0 and $packed and $same and (clean $s) and $c.exit_code == 0 and (clean --client (store $fresh $h))
+  print $"  0 loose, 1 pack per mirror: ($packed); refs unchanged: ($same); clone after gc: exit ($c.exit_code)"
+  {id: "GC1 gc keeps G1'", result: (verdict $ok)}
 }
