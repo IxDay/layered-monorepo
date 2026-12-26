@@ -13,7 +13,10 @@
 //! With `--check-wants`, a fetch may only `want` an object ID that the ref
 //! advertisement of the same filter URL shows (a tip). josh-proxy serves
 //! any object of its store otherwise (docs/secret-layers.md, prototype
-//! results, G6). A gzip request body and `want-ref` are refused.
+//! results, G6). The gate reads the wants of a gzip request body (Git
+//! compresses bodies over 1 KiB) and forwards the original body. Above
+//! `MAX_INFLATED` decoded bytes: 413. Other encodings and `want-ref`: 403.
+//! `have` lines are not checked (docs/secret-layers.md §7.4).
 //!
 //! Usage: cargo run --example josh-gate -- <port> <josh-proxy port> <acl dir> [--check-wants]
 
@@ -145,42 +148,75 @@ fn serve(stream: TcpStream, cfg: &Config) -> io::Result<()> {
         );
     };
     let allowed = allowlist(&cfg.acl, &user);
-    let mut verdict = check(&req, &allowed);
+    let mut verdict = check(&req, &allowed)
+        .map(|()| String::new())
+        .map_err(|why| (FORBIDDEN, why));
     if verdict.is_ok() && cfg.check_wants {
         verdict = check_wants(&req, &cfg.upstream)?;
     }
     match verdict {
-        Err(why) => {
+        Err((status, why)) => {
             eprintln!(
-                "josh-gate: {user} {} {} -> 403 ({why})",
+                "josh-gate: {user} {} {} -> {status} ({why})",
                 req.method, req.target
             );
-            reply(&mut client, "403 Forbidden", "")
+            reply(&mut client, status, "")
         }
-        Ok(()) => {
-            eprintln!("josh-gate: {user} {} {} -> forward", req.method, req.target);
+        Ok(note) => {
+            eprintln!(
+                "josh-gate: {user} {} {} -> forward{note}",
+                req.method, req.target
+            );
             forward(&req, &cfg.upstream, &mut client)
         }
     }
 }
 
-/// A fetch wants only tips of the ref advertisement of its own URL.
-fn check_wants(req: &Request, upstream: &str) -> io::Result<Result<(), &'static str>> {
+const FORBIDDEN: &str = "403 Forbidden";
+const TOO_LARGE: &str = "413 Payload Too Large";
+
+/// Decoded size limit of a gzip request body (zip-bomb guard). Git sends
+/// gzip only for bodies up to `http.postBuffer` (1 MiB by default).
+const MAX_INFLATED: usize = 8 << 20;
+
+/// HTTP status and reason of a refusal.
+type Refusal = (&'static str, &'static str);
+
+/// A fetch wants only tips of the ref advertisement of its own URL. Ok
+/// holds a note for the audit log.
+fn check_wants(req: &Request, upstream: &str) -> io::Result<Result<String, Refusal>> {
     let Some(repo) = req.target.strip_suffix("/git-upload-pack") else {
-        return Ok(Ok(()));
+        return Ok(Ok(String::new()));
     };
-    if req.header("content-encoding").is_some() {
-        return Ok(Err("encoded request body: wants cannot be checked"));
-    }
-    let mut wants = Vec::new();
-    for line in pkt_lines(&req.body).ok_or_else(|| io::Error::other("bad pkt-line"))? {
+    let inflated;
+    let (body, mut note) = match req.header("content-encoding") {
+        None => (req.body.as_slice(), String::new()),
+        Some(e) if e.eq_ignore_ascii_case("gzip") => {
+            inflated = match gunzip(&req.body, MAX_INFLATED) {
+                Ok(b) => b,
+                Err(r) => return Ok(Err(r)),
+            };
+            let note = format!(" (gzip {} -> {} bytes", req.body.len(), inflated.len());
+            (inflated.as_slice(), note)
+        }
+        Some(_) => return Ok(Err((FORBIDDEN, "unknown content encoding"))),
+    };
+    let Some(lines) = pkt_lines(body) else {
+        return Ok(Err((FORBIDDEN, "bad pkt-line")));
+    };
+    let (mut wants, mut haves) = (Vec::new(), 0);
+    for line in lines {
         let line = String::from_utf8_lossy(line);
         if line.starts_with("want-ref ") {
-            return Ok(Err("want-ref"));
+            return Ok(Err((FORBIDDEN, "want-ref")));
         }
         if let Some(rest) = line.strip_prefix("want ") {
             wants.push(rest.split_whitespace().next().unwrap_or("").to_string());
         }
+        haves += usize::from(line.starts_with("have "));
+    }
+    if !note.is_empty() {
+        note.push_str(&format!(", {} wants, {haves} haves)", wants.len()));
     }
     let ads = Request {
         method: "GET".into(),
@@ -202,9 +238,36 @@ fn check_wants(req: &Request, upstream: &str) -> io::Result<Result<(), &'static 
         })
         .collect();
     if wants.iter().all(|w| tips.contains(w)) {
-        Ok(Ok(()))
+        Ok(Ok(note))
     } else {
-        Ok(Err("want of an object that is not an advertised tip"))
+        Ok(Err((
+            FORBIDDEN,
+            "want of an object that is not an advertised tip",
+        )))
+    }
+}
+
+/// Decode one gzip member that fills all of `data`, at most `limit` bytes.
+fn gunzip(data: &[u8], limit: usize) -> Result<Vec<u8>, Refusal> {
+    const BAD: Refusal = (FORBIDDEN, "bad gzip body");
+    let mut z = zlib_rs::Inflate::new(true, 16 + 15);
+    let (mut out, mut buf) = (Vec::new(), vec![0; 64 << 10]);
+    loop {
+        let (i, o) = (z.total_in() as usize, z.total_out());
+        let status = z
+            .decompress(&data[i..], &mut buf, zlib_rs::InflateFlush::NoFlush)
+            .map_err(|_| BAD)?;
+        let n = (z.total_out() - o) as usize;
+        if out.len() + n > limit {
+            return Err((TOO_LARGE, "gzip body too large when decoded"));
+        }
+        out.extend_from_slice(&buf[..n]);
+        match status {
+            zlib_rs::Status::StreamEnd if z.total_in() as usize == data.len() => return Ok(out),
+            zlib_rs::Status::StreamEnd => return Err(BAD),
+            _ if n == 0 && z.total_in() as usize == i => return Err(BAD),
+            _ => {}
+        }
     }
 }
 

@@ -360,6 +360,7 @@ Go/no-go criteria:
 | G4 | A push that changes or drops `vault/` content, made with the restricted identity (crafted commit sent to the upstream with the hook environment of a restricted user). | Refused. The message names no path under `vault/`. (Needs S2; until then, record the result.) |
 | G5 | Reader makes one commit over `vault/` and `platform/`. | The restricted clone shows the commit with the `platform` part and the full message. Recorded as the known leak, not a failure. |
 | G6 | Restricted user sends `want <id>` for a blob and a tree of `vault/` (IDs taken from the monorepo), with and without a matching `have`, through the gate. | No object of `vault/` comes back. |
+| G7 | Incremental fetch with enough haves that Git gzips the request, through the gate with the want check. Crafted gzip requests. | The fetch works. A gzip `want` of a hidden object gets 403; a body that decodes above the limit gets 413. |
 
 No-go: G1, G2 or G6 fails and the gate cannot fix it without changes to
 josh-proxy. Then use option b (variant 2) for secret layers, and keep Josh
@@ -370,8 +371,8 @@ for public layers only.
 **Verdict: conditional go.** G1-G5 pass. G6 fails with a gate that only
 checks the URL. The gate fixes G6 when it also checks each `want` against
 the ref advertisement of the same URL (`josh-gate --check-wants`). No
-change to josh-proxy is needed. The conditions are in "Open issues"
-below.
+change to josh-proxy is needed. G7 (gzip request bodies) passes with
+`--check-wants`. The conditions are in "Open issues" below.
 
 What was built:
 
@@ -381,8 +382,8 @@ What was built:
 | Fixture layer `vault/` (`readers = ["@vault-team"]`, includes `core`, overrides `core/legacy.txt`) | `fixtures/build.nu`, `fixtures/expected/views/vault.tsv` |
 | `layer acl <names> [--url <base>]` | `src/main.rs`; `tests/cli.rs` (`acl_lists_filters_of_readable_closures`, `check_reports_public_layer_that_includes_secret_layer`) |
 | Pre-receive S3 (E12), redacted messages, `LAYER_READERS` | spec §8 rule 9; `src/main.rs` (`Hidden`); `tests/cli.rs` (`pre_receive_hidden_*`, `pre_receive_public_push_keeps_hidden_layers`) |
-| Gate | `examples/josh-gate.rs`: std only, like `examples/git-http.rs`. Principal from Basic auth or `X-Layer-User`; allowlist file per principal from `layer acl`; exact path match after one percent-decode; only `info/refs`, `git-upload-pack`, `git-receive-pack`; client credentials dropped; each decision logged. |
-| Cases G1-G6 | `scripts/josh-proxy-e2e.nu` (`gate-cases`) |
+| Gate | `examples/josh-gate.rs`: std only, like `examples/git-http.rs`. Principal from Basic auth or `X-Layer-User`; allowlist file per principal from `layer acl`; exact path match after one percent-decode; only `info/refs`, `git-upload-pack`, `git-receive-pack`; client credentials dropped; each decision logged. With `--check-wants`: decodes a gzip request body (`zlib-rs`, already in `Cargo.lock` through gitoxide; a dev-dependency for the example only), at most 8 MiB decoded, else 413; forwards the original body. |
+| Cases G1-G7 | `scripts/josh-proxy-e2e.nu` (`gate-cases`, `g7`) |
 
 Setup: josh-proxy 26.8.28 (mise), Git 2.56.1, the fixture behind
 `examples/git-http.rs`. alice: allowlist of `layer acl ""` (4 public
@@ -405,6 +406,12 @@ nu scripts/josh-proxy-e2e.nu .work/gate-e2e --port 8831 --bin target/release
 | G6 | **FAIL** | URL check only. alice sends `git fetch <url> <id>` through the gate for the blob of `vault/keys.txt`, the tree of `vault/`, and the monorepo commit, with protocol v2 and v0, from her clone (with haves) and from an empty repo (no haves). **All 12 fetches get the object** (exit 0). The monorepo commit brings the full tree, `vault/` included. |
 | G6, josh config | FAIL | josh-proxy writes `uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant` and `allowTipSHA1InWant` = `true` into its `mirror` and `overlay` repos. With all three set to `false` (josh-proxy keeps the change while it runs): the commit want gets `not our ref`, but the blob and tree wants still get the object (8 of 12 fetches). |
 | G6, `--check-wants` | PASS | The gate reads the `want` lines of the `git-upload-pack` request and fetches the ref advertisement of the same URL from josh-proxy. A want that is not an advertised tip gets 403. All 12 fetches fail (`HTTP 403`), no object arrives. A normal clone through this gate works. |
+| G7 | PASS | Incremental fetch with a gzip body through `--check-wants`. alice pushes 50 `platform` commits. A second clone makes 60 local commits on a branch that it does not push. alice pushes 50 more commits. The second clone runs `git fetch`: exit 0, `origin/main` is the server tip. Gate log: `-> forward (gzip 966 -> 1791 bytes, 1 wants, 32 haves)`. Crafted gzip bodies: `want <tip>` gets 200; `want` of the `vault/` blob, the `vault/` tree and the monorepo commit each get 403; 9 MB decoded gets 413; `Content-Encoding: deflate` gets 403. |
+
+josh-proxy 26.8.28 speaks only protocol v0 over HTTP. It answers a
+`Git-Protocol: version=2` request with a v0 advertisement, and Git falls
+back to v0. So the "proto 2" fetches of G6 ran as v0. The crafted
+requests of G7 use v0.
 
 Why G6 fails: Josh serves a filtered repo from a local repo that holds
 every upstream object. The URL check limits the refs, not the objects. So
@@ -414,19 +421,44 @@ wants only tips.
 
 Open issues (the conditions of the go):
 
-1. **gzip request bodies.** Git compresses a `git-upload-pack` request
-   between 1 KiB and `http.postBuffer` (about 20 or more `have` lines).
-   The gate cannot read the wants in it and refuses it (403). So
-   incremental fetches with many haves fail today. Fix: decode gzip in
-   the gate (a small dependency such as `flate2`). Not tested.
-2. **`have` lines.** The gate does not check them. A client that knows a
-   hidden commit ID can claim it as a `have`. The server then leaves out
-   the objects of that commit and can send deltas against them (thin
-   pack). That shows which public objects are in the hidden commit, and
-   the offsets of shared bytes. The client cannot get a hidden commit ID
-   from the gate (G1: 0 monorepo IDs). Not tested. Options: drop the
-   `thin-pack` capability in the gate, or allow only haves that are in
-   the filtered history.
+1. **gzip request bodies: fixed (G7).** Git compresses a
+   `git-upload-pack` request between 1 KiB and `http.postBuffer`. The
+   gate decodes gzip and checks the wants. It refuses a body above 8 MiB
+   decoded with 413 (zip-bomb guard), and any other encoding with 403. A
+   request above `http.postBuffer` comes as a plain chunked body; the
+   gate reads it in full and has no size limit for it yet.
+2. **`have` lines: not checked, by decision.** Evidence from G7 (one
+   `want <tip>` and one `have`, no gzip):
+
+   | have | First response line | Response bytes |
+   |---|---|---|
+   | none | `NAK` | 31810 |
+   | unknown ID | `NAK` | 31810 |
+   | hidden: monorepo commit | `ACK <id>` | 31851 |
+   | hidden: `vault/keys.txt` blob | `ACK <id>` | 31851 |
+   | hidden: monorepo `platform/` tree | `ACK <id>` | 31418 |
+   | public: parent of the tip | `ACK <id>` | 470 |
+
+   So a client that knows a hidden ID learns that the object exists (ACK
+   instead of NAK). With a hidden tree, it also learns which public
+   objects that tree shares (the pack is 392 bytes smaller). It gets no
+   byte of a hidden object. It cannot get a hidden ID from the gate (G1:
+   0 monorepo IDs).
+
+   Why the gate does not refuse a have that is not in the filtered
+   history: a normal client sends haves for its local commits, which the
+   server does not have. In G7 the second clone has 60 local commits, and
+   most of the 32 haves of the gzip request are their IDs. A refusal
+   breaks that fetch. A correct check must tell "hidden" from "unknown".
+   That needs the set of object IDs of the filtered history in the gate:
+   a mirror per filter URL, updated with one fetch from josh-proxy before
+   each `git-upload-pack` request. The gate would then drop (not refuse)
+   the other haves and rewrite the body. That is a second copy of each
+   filtered repo, one more round trip per request, and body rewriting.
+   It is not cheap, and it fixes only an existence oracle for IDs that
+   the client must already know. The per-audience mirror of item 4
+   removes the oracle too. Decision: keep the haves as they are, and
+   record the oracle as a known leak.
 3. **`want-ref`** (protocol v2) is refused. A Git client uses it only with
    special settings.
 4. **Defense in depth.** josh-proxy still holds every object. A bug in the
