@@ -96,6 +96,10 @@ enum Cmd {
         /// exact path a gate compares.
         #[arg(long)]
         url: Option<String>,
+        /// Prefix each line with the layer ID and a tab (for audience
+        /// mirrors, docs/secret-layers.md §8).
+        #[arg(long)]
+        ids: bool,
     },
     /// Git hook entry points.
     Hook {
@@ -314,14 +318,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(exit(diags.iter().any(|d| d.is_error())))
         }
-        Cmd::Acl { names, url } => {
+        Cmd::Acl { names, url, ids } => {
             let (repo, _) = load(&git, &cli.rev, false)?;
             let names = name_set(&names);
             for id in repo.readable_layers(&names) {
                 let filter = repo.josh_filter(id, false, false, &mut Vec::new())?;
+                let id = if ids {
+                    format!("{id}\t")
+                } else {
+                    String::new()
+                };
                 match &url {
-                    Some(u) => println!("{u}{filter}.git"),
-                    None => println!("{filter}"),
+                    Some(u) => println!("{id}{u}{filter}.git"),
+                    None => println!("{id}{filter}"),
                 }
             }
             Ok(ExitCode::SUCCESS)
