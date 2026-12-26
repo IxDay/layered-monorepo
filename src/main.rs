@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 
 use layer::explicit::{self, Op};
 use layer::git::Git;
-use layer::model::{Blobs, Repo, is_reserved, layer_file_id};
+use layer::model::{Blobs, Diag, Repo, is_reserved, layer_file_id};
 use layer::rebase;
 
 /// Layered monorepo tool. Spec: spec/layers.md.
@@ -92,6 +92,37 @@ enum HookCmd {
     /// Server side: refuse pushes that add `layer check` errors, or change
     /// a protected path without its owner (E10). Spec §8.
     PreReceive,
+    /// CI: refuse a pull request with the pre-receive rules (spec §8) on
+    /// its commits. Layers and owners come from --base, never from --head.
+    /// Output: one line per error. Exit 1 on any error.
+    Ci(CiArgs),
+}
+
+#[derive(clap::Args)]
+struct CiArgs {
+    /// The target branch tip.
+    #[arg(long)]
+    base: String,
+    /// The pull request tip.
+    #[arg(long)]
+    head: String,
+    /// Owner names (`owners` entries) of the author, separated by commas or
+    /// spaces. Without this or --owners-from-env, the author owns nothing.
+    #[arg(long, conflicts_with = "owners_from_env")]
+    author_owners: Option<String>,
+    /// Read the owner names of the author from this env var.
+    #[arg(long, value_name = "VAR")]
+    owners_from_env: Option<String>,
+    /// plain: `code<TAB>layer<TAB>path<TAB>commit<TAB>message`; github:
+    /// workflow `::error` annotations.
+    #[arg(long, value_enum, default_value_t = CiFormat::Plain)]
+    format: CiFormat,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CiFormat {
+    Plain,
+    Github,
 }
 
 fn main() -> ExitCode {
@@ -208,6 +239,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Hook {
             hook: HookCmd::PreReceive,
         } => pre_receive(&git),
+        Cmd::Hook {
+            hook: HookCmd::Ci(args),
+        } => ci(&git, args),
     }
 }
 
@@ -370,13 +404,38 @@ fn is_zero(oid: &str) -> bool {
     oid.bytes().all(|b| b == b'0')
 }
 
+fn owner_names(list: &str) -> BTreeSet<String> {
+    list.split([',', ' '])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// "pusher owns a,b", or `unset` if no owner names were given.
+fn describe(owners: Option<&BTreeSet<String>>, role: &str, unset: &str) -> String {
+    match owners {
+        Some(o) => format!(
+            "{role} owns {}",
+            o.iter().cloned().collect::<Vec<_>>().join(",")
+        ),
+        None => unset.to_string(),
+    }
+}
+
+fn max_checks() -> Result<usize> {
+    match std::env::var(MAX_CHECKS_ENV) {
+        Ok(v) => v.parse().with_context(|| format!("{MAX_CHECKS_ENV}={v}")),
+        Err(_) => Ok(MAX_CHECKS),
+    }
+}
+
 /// An error, compared by code, layer and path (not by message).
 type ErrKey = (String, String, String);
 
 /// `layer check` errors and contribution targets at one commit.
 #[derive(Default)]
 struct State {
-    errors: BTreeMap<ErrKey, String>,
+    errors: BTreeMap<ErrKey, Diag>,
     /// Paths whose change can change the errors. Every `.layer/tree/` file
     /// gives a contribution or a diagnostic with its target as path.
     targets: BTreeSet<String>,
@@ -391,14 +450,9 @@ impl State {
             targets.extend(l.contribs.iter().map(|c| c.target.clone()));
         }
         let errors = diags
-            .iter()
+            .into_iter()
             .filter(|d| d.is_error())
-            .map(|d| {
-                (
-                    (d.code.to_string(), d.layer.clone(), d.path.clone()),
-                    d.to_string(),
-                )
-            })
+            .map(|d| ((d.code.to_string(), d.layer.clone(), d.path.clone()), d))
             .collect();
         Ok(Self { errors, targets })
     }
@@ -417,7 +471,16 @@ struct States<'a> {
     max: usize,
 }
 
-impl States<'_> {
+impl<'a> States<'a> {
+    fn new(git: &'a Git, max: usize) -> Self {
+        Self {
+            git,
+            map: BTreeMap::new(),
+            loads: 0,
+            max,
+        }
+    }
+
     fn get(&mut self, rev: &str) -> Result<Rc<State>> {
         if let Some(s) = self.map.get(rev) {
             return Ok(s.clone());
@@ -435,26 +498,84 @@ impl States<'_> {
     }
 }
 
+/// A server rule finding (spec §8): an E1-E8 that a commit adds (S1, with
+/// `commit`), or an E10 on the net change (S2, no commit).
+struct Finding {
+    diag: Diag,
+    commit: Option<String>,
+}
+
+/// One change to check with the server rules: a ref update or a PR.
+struct Change<'a> {
+    /// Layers at this rev decide what is protected and who owns it. `None`:
+    /// the empty tree (no layers).
+    base: Option<&'a str>,
+    /// The new tip.
+    new: &'a str,
+    /// Paths of the net change (S2).
+    paths: Vec<String>,
+    /// New commits, parents first (S1).
+    commits: Vec<String>,
+}
+
+/// The server rules (spec §8) on one change: E10 on the net change, then
+/// the errors that each new commit adds. `owners` are the owner names of
+/// the pusher or author (`None`: not given, so it owns nothing); `who`
+/// says how they were given.
+fn server_check(
+    states: &mut States,
+    change: &Change,
+    owners: Option<&BTreeSet<String>>,
+    who: &str,
+) -> Result<Vec<Finding>> {
+    let git = states.git;
+    let mut out = Vec::new();
+    if !change.paths.is_empty() {
+        let base = change.base.map(|b| load(git, b, false)).transpose()?;
+        let (new, _) = load(git, change.new, false)?;
+        let diags = protected(&change.paths, base.map(|b| b.0).as_ref(), &new, owners, who);
+        out.extend(diags.into_iter().map(|diag| Finding { diag, commit: None }));
+    }
+    for c in &change.commits {
+        if states.map.contains_key(c) {
+            continue;
+        }
+        let parents = git.parents(c)?;
+        let mut before = Vec::new();
+        for p in &parents {
+            before.push(states.get(p)?);
+        }
+        let simple = parents.len() == 1;
+        let after = if simple
+            && !git
+                .diff_paths(&parents[0], c)?
+                .iter()
+                .any(|p| before[0].relevant(p))
+        {
+            before[0].clone()
+        } else {
+            states.get(c)?
+        };
+        for (key, d) in &after.errors {
+            if !before.iter().any(|b| b.errors.contains_key(key)) {
+                out.push(Finding {
+                    diag: d.clone(),
+                    commit: Some(c.clone()),
+                });
+            }
+        }
+        states.map.insert(c.clone(), after);
+    }
+    Ok(out)
+}
+
 fn pre_receive(git: &Git) -> Result<ExitCode> {
-    let pusher: Option<BTreeSet<String>> = std::env::var(OWNERS_ENV).ok().map(|v| {
-        v.split([',', ' '])
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    });
-    let max = match std::env::var(MAX_CHECKS_ENV) {
-        Ok(v) => v.parse().with_context(|| format!("{MAX_CHECKS_ENV}={v}"))?,
-        Err(_) => MAX_CHECKS,
-    };
+    let pusher = std::env::var(OWNERS_ENV).ok().map(|v| owner_names(&v));
+    let who = describe(pusher.as_ref(), "pusher", &format!("{OWNERS_ENV} not set"));
     let default = git.head_ref();
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
-    let mut states = States {
-        git,
-        map: BTreeMap::new(),
-        loads: 0,
-        max,
-    };
+    let mut states = States::new(git, max_checks()?);
     let mut refused = 0;
     for line in input.lines() {
         let [old, new, name] = line.split(' ').collect::<Vec<_>>()[..] else {
@@ -467,48 +588,106 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             }
             continue;
         }
-        // E10 on the net change of the ref.
         let base = if is_zero(old) {
             git.resolve("HEAD")
         } else {
             Some(old.to_string())
         };
-        refused += protected(git, base.as_deref(), new, name, pusher.as_ref())?;
-
-        // S1: each new commit adds no error that none of its parents has.
-        for c in git.new_commits(new)? {
-            if states.map.contains_key(&c) {
-                continue;
+        let paths = match &base {
+            Some(b) => git.diff_paths(b, new)?,
+            None => git.ls_tree(new)?.into_keys().collect(),
+        };
+        let change = Change {
+            base: base.as_deref(),
+            new,
+            paths,
+            commits: git.new_commits(new)?,
+        };
+        for f in server_check(&mut states, &change, pusher.as_ref(), &who)? {
+            match &f.commit {
+                Some(c) => eprintln!("{}\t({} in {name})", f.diag, &c[..12]),
+                None => eprintln!("{}; in {name}", f.diag),
             }
-            let parents = git.parents(&c)?;
-            let mut before = Vec::new();
-            for p in &parents {
-                before.push(states.get(p)?);
-            }
-            let simple = parents.len() == 1;
-            let after = if simple
-                && !git
-                    .diff_paths(&parents[0], &c)?
-                    .iter()
-                    .any(|p| before[0].relevant(p))
-            {
-                before[0].clone()
-            } else {
-                states.get(&c)?
-            };
-            for (key, d) in &after.errors {
-                if !before.iter().any(|b| b.errors.contains_key(key)) {
-                    eprintln!("{d}\t({} in {name})", &c[..12]);
-                    refused += 1;
-                }
-            }
-            states.map.insert(c, after);
+            refused += 1;
         }
     }
     if refused > 0 {
         eprintln!("layer: push refused: {refused} errors (spec §8)");
     }
     Ok(exit(refused > 0))
+}
+
+/// `layer hook ci`: the server rules on the commits of a pull request.
+/// Layers and owners come from `base` only, never from `head`.
+fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
+    let rev = |r: &str| {
+        git.resolve(r)
+            .with_context(|| format!("unknown revision {r}"))
+    };
+    let (base, head) = (rev(&args.base)?, rev(&args.head)?);
+    let (list, unset) = match (args.author_owners, args.owners_from_env) {
+        (Some(l), _) => (Some(l), String::new()),
+        (None, Some(var)) => (std::env::var(&var).ok(), format!("{var} not set")),
+        (None, None) => (None, "no author owners given".to_string()),
+    };
+    let owners = list.map(|l| owner_names(&l));
+    let who = describe(owners.as_ref(), "author", &unset);
+    // The net change is what the PR adds since it left the base: the diff
+    // from each merge base (all paths if the histories are unrelated).
+    let mut paths = BTreeSet::new();
+    let bases = git.merge_bases(&base, &head)?;
+    if bases.is_empty() {
+        paths.extend(git.ls_tree(&head)?.into_keys());
+    }
+    for mb in &bases {
+        paths.extend(git.diff_paths(mb, &head)?);
+    }
+    let change = Change {
+        base: Some(&base),
+        new: &head,
+        paths: paths.into_iter().collect(),
+        commits: git.commits_between(&base, &head)?,
+    };
+    let mut states = States::new(git, max_checks()?);
+    let findings = server_check(&mut states, &change, owners.as_ref(), &who)?;
+    for f in &findings {
+        let d = &f.diag;
+        let commit = f.commit.as_deref().unwrap_or("");
+        match args.format {
+            CiFormat::Plain => {
+                println!("{}\t{}\t{}\t{commit}\t{}", d.code, d.layer, d.path, d.msg)
+            }
+            CiFormat::Github => {
+                let at = if commit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (commit {})", &commit[..12])
+                };
+                println!(
+                    "::error file={},title={}::{}",
+                    gh_prop(&d.path),
+                    gh_prop(&format!("{} {}", d.code, d.layer)),
+                    gh_msg(&format!("{}{at}", d.msg))
+                );
+            }
+        }
+    }
+    if !findings.is_empty() {
+        eprintln!("layer: {} errors (spec §8)", findings.len());
+    }
+    Ok(exit(!findings.is_empty()))
+}
+
+/// Escape the message of a GitHub workflow command.
+fn gh_msg(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+/// Escape a property of a GitHub workflow command.
+fn gh_prop(s: &str) -> String {
+    gh_msg(s).replace(':', "%3A").replace(',', "%2C")
 }
 
 /// The layer that protects `path` in `repo`, and why (spec §8).
@@ -526,33 +705,21 @@ fn protection(repo: &Repo, path: &str) -> Option<(String, &'static str)> {
     }
 }
 
-/// E10 for each path that differs between `base` (none: the empty tree) and
-/// `new`, is protected at `base` (or at `new` by a layer that `base` does not
-/// have), and that the pusher does not own.
+/// E10 for each path in `paths` that is protected at `base` (`None`: the
+/// empty tree), or at `new` by a layer that `base` does not have, and that
+/// `owners` does not own. Owners of a layer at `base` come from `base`.
 fn protected(
-    git: &Git,
-    base: Option<&str>,
-    new: &str,
-    name: &str,
-    pusher: Option<&BTreeSet<String>>,
-) -> Result<usize> {
-    let paths = match base {
-        Some(b) => git.diff_paths(b, new)?,
-        None => git.ls_tree(new)?.into_keys().collect(),
-    };
-    if paths.is_empty() {
-        return Ok(0);
-    }
-    // repos[0] is the base; repos[1] the new tip (all new layers if no base).
-    let mut repos = Vec::new();
-    if let Some(b) = base {
-        repos.push(load(git, b, false)?.0);
-    }
-    repos.push(load(git, new, false)?.0);
+    paths: &[String],
+    base: Option<&Repo>,
+    new: &Repo,
+    owners: Option<&BTreeSet<String>>,
+    who: &str,
+) -> Vec<Diag> {
+    let repos: Vec<&Repo> = base.into_iter().chain([new]).collect();
     let tip = repos.len() - 1;
     let mut seen = BTreeSet::new();
-    let mut refused = 0;
-    for path in &paths {
+    let mut out = Vec::new();
+    for path in paths {
         for (i, repo) in repos.iter().enumerate() {
             let Some((layer, what)) = protection(repo, path) else {
                 continue;
@@ -560,31 +727,26 @@ fn protected(
             if i == tip && tip > 0 && repos[0].layers.contains_key(&layer) {
                 continue;
             }
-            let owners = repo.resolved_owners(&layer);
-            if pusher.is_some_and(|p| owners.iter().any(|o| p.contains(o)))
+            let need = repo.resolved_owners(&layer);
+            if owners.is_some_and(|p| need.iter().any(|o| p.contains(o)))
                 || !seen.insert((layer.clone(), path.clone()))
             {
                 continue;
             }
-            let who = pusher.map_or_else(
-                || format!("{OWNERS_ENV} not set"),
-                |p| {
-                    format!(
-                        "pusher owns {}",
-                        p.iter().cloned().collect::<Vec<_>>().join(",")
-                    )
-                },
-            );
-            let need = if owners.is_empty() {
+            let need = if need.is_empty() {
                 "no owners: refused".to_string()
             } else {
-                owners.into_iter().collect::<Vec<_>>().join(",")
+                need.into_iter().collect::<Vec<_>>().join(",")
             };
-            eprintln!("E10\t{layer}\t{path}\t{what} needs an owner ({need}); {who}; in {name}");
-            refused += 1;
+            out.push(Diag::new(
+                "E10",
+                &layer,
+                path,
+                format!("{what} needs an owner ({need}); {who}"),
+            ));
         }
     }
-    Ok(refused)
+    out
 }
 
 /// `layer override` and `layer whiteout`: apply the shared plan to the
