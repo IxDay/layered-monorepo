@@ -306,7 +306,8 @@ migrations (jj-server README).
 2. **Stage 2, next: measure cheap check-out paths (2.b).** Clone from a
    template first (agent workspaces of one layer are the main case), then
    parallel writes upstream. Progressive fill only if a build can live
-   with it.
+   with it. Status: the clone is built (`jj layer-add --from`, §3.2); a
+   parallel write is worth an upstream proposal (§3.3).
 3. **Stage 3, only if PLAN.md §5 question 4 gives a scale above about
    1M files or many workspaces per developer: a VFS.** Do not start our
    own NFS server first. Evaluate jj-vfs and jj-server, and offer the
@@ -430,6 +431,147 @@ and check that the clone keeps the mtime and size that jj's file states
 record. Go if the clone is at least 3x faster than the jj first
 check-out of the same view on an idle machine, and jj sees no changes
 after the clone plus a copied tree state.
+
+#### Result, 2026-12-26: go
+
+Method (`clone-spike.nu`, a throwaway script that edits the state files,
+not in the repo): workspace `ws1` gets the jj first check-out (`new
+main`). A second workspace gets `layer-add`, `new main
+--ignore-working-copy`, a clone of the files of `ws1` (all entries but
+`.jj`), a copy of `ws1`'s `tree_state`, and a `layer_state` with the
+trees of `ws1` and its own new operation. Two clone methods:
+
+- `cp -c -R`: one `clonefile` per file.
+- `clonefile(2)` on each top-level directory (a 30-line Rust tool): the
+  kernel clones the whole directory tree in one call.
+
+Checks, all passed at both sizes: `jj status` in the clone says "The
+working copy has no changes"; `@` of both workspaces and `main` have the
+same Git tree ID (100k: `b6f671c`, 1M: `4f0dd2e`); an edit in the clone
+shows as one change.
+
+The jj check-out and the clones ran under load (load average 37-103), so
+compare within a row. Wall s / CPU s:
+
+| Step | 100k, view 42,085 | 1M, view 385,312 |
+|---|---|---|
+| jj first check-out (`new main`) | 14.8 / 9.0 | 703 / 112 |
+| first `status` after it | 0.11 / 0.33 | 8.0 / 5.0 |
+| `cp -c -R` | 11.5 / 7.4 | 510 / 76 |
+| directory `clonefile` | 1.01 / 0.65 | 14.7 / 4.8 |
+| first `status` after the directory clone (stats each file) | 0.60 / 0.38 | 9.1 / 7.1 |
+| `layer-add` + `new --ignore-working-copy` | 0.10 | 0.7 |
+| Gain, directory clone vs jj check-out | 14.7x | 48x |
+| Gain, clone + setup + first `status` vs check-out + first `status` | 8.7x | 29x |
+
+- `cp -c -R` is only 1.3-1.4x faster than jj: it pays one system call
+  and one path walk per file, as jj does. The directory `clonefile` is
+  the gain. Apple's man page discourages `clonefile` for directory
+  trees in favour of `copyfile(3)`, but it is supported, and the clone
+  keeps mtime and size, which is all that jj's file states compare.
+- Disk: the clone shares all data blocks with the source (`ws1` uses
+  1.5 GB at 1M).
+- The first `status` in the clone stats each file once, as the first
+  `status` after a jj check-out does. With watchman, the copied clock
+  belongs to another watch, so jj gets a fresh instance and stats each
+  file once too.
+
+Verdict: go. The directory clone is 15-48x faster than the jj first
+check-out, and jj sees a clean workspace with the same tree.
+
+#### Built: `jj layer-add <dest> --from <workspace>`
+
+`crates/jj-layer/src/clone.rs`:
+
+1. Load the source workspace and snapshot it, as any command there would.
+   It must be a layer workspace; the layer comes from it (a given layer
+   must match).
+2. Create the workspace and a new `@` on the parents of the source `@`,
+   as `jj workspace add` does.
+3. Clone if all hold: the source `@` has the tree of the new `@` (no
+   changes), the disk of the source equals its view (no refused edits),
+   both are on the same volume, and the platform is macOS. Under the
+   source's working-copy lock, the code re-reads the source state, checks
+   that it did not change, clones each top-level entry but `.jj` with
+   `clonefile(2)`, and copies the tree state, repo tree and view of the
+   source into the new workspace. A failed clone removes the entries it
+   made.
+4. Check out the new `@`. After a clone, the state equals the commit and
+   the view equals the disk, so the check-out writes nothing; the command
+   fails if it touches a file. Otherwise this is the normal check-out
+   (the fallback), and the output gives the reason.
+
+With `JJ_LAYER_VERIFY_VIEW=1`, the clone path also builds the view of the
+new `@` in full and fails if it differs from the source's view. Tests:
+the clone is clean, on `main`, equal to `layer view`, and tracks edits; a
+source with changes and a source with refused edits fall back. A clone
+without the tree state copy fails the first test.
+
+Limits: an edit in the source during the clone (by an editor, not by jj)
+can reach the clone as a change of the new workspace. Linux has no
+directory clone, so it always falls back there (Btrfs and XFS reflinks
+are per file, as `cp -c -R`).
+
+Measured with `mise run jj-scale --clone-from --switch 5000` (the
+release build of the command, without watchman; load average 40-70).
+The step runs right after the first check-out and two `status` runs in
+`ws`. Wall s / CPU s:
+
+| Step | 100k, view 42,085 | 1M, view 385,312 |
+|---|---|---|
+| `new main` in `ws` (jj first check-out) | 10.9 / 8.7 | 91.2 / 79.2 |
+| `layer-add ws2 --from ws` | 1.48 / 0.76 | 11.8 / 9.9 |
+| first `status` in `ws2` (clean) | 4.71 / 0.29 | 2.97 / 5.11 |
+| Gain, `layer-add --from` vs check-out | 7.4x wall, 11x CPU | 7.7x wall, 8.0x CPU |
+
+All scripted commits keep the Git tree IDs of `docs/jj.md` §7.6 at both
+sizes. At 1M, most of the 11.8 s is the snapshot of the source (a stat
+of its 385k files, about 5 s CPU, as a `status`) and the stat in the
+first `status` of the clone. The clone itself took 14.7 s wall in the
+spike under heavier load. With watchman on, the snapshot of the source
+costs about 0.1 s CPU (§3.1), so the command gets closer to the time of
+the clone.
+
+Also for agents: create one template workspace per layer, keep it clean
+on `main`, and run `jj layer-add <agent ws> --from <template>`. A
+template that is behind `main` gives a clone on its own parent; the
+agent then runs `jj new main`, an incremental check-out of the diff.
+
+### 3.3 Parallel writes (§2.b, variant 1), 2026-12-26
+
+Question: does jj 0.48 already write the files of a check-out in
+parallel?
+
+Answer: no. In jj-local-working-copy 0.48.0, `TreeState::update` reads
+and materializes the blobs of the tree diff concurrently
+(`buffered(store.concurrency())`). Then `process_diff_entry` creates
+the parent directories and writes each file one after the other, on one
+thread (`write_file`: `create_new` open, then copy). `snapshot` uses a
+rayon pool; `update` (check-out, `reset` excluded) does not.
+
+Micro-benchmark (`par-write.nu`, not in the repo): nushell writes 40,000
+files with `save`, serially and with `par-each --threads N`. Load average
+45-53. Wall s:
+
+| Files | 1 thread | 2 | 4 | 8 | 12 | Best gain |
+|---|---|---|---|---|---|---|
+| 60 B, 400 directories | 23.1 | 13.0 | 6.4 | 3.1 | 3.0 | 7.8x |
+| 60 B, 40 directories (1,000 per directory) | 14.1 | 4.1 | 3.5 | 2.9 | 2.6 | 5.4x |
+| 4 KB, 4,000 directories | 5.6 | 5.3 | 3.7 | 2.0 | 2.5 | 2.8x |
+
+- The serial time includes the per-call cost of nushell, and that cost
+  runs in parallel too. So these gains are an upper bound for the file
+  writes alone. The serial times vary 4x between runs with the load.
+- APFS file creation scales to about 8 threads, also with many files in
+  one directory.
+
+Verdict: an upstream change is worth a proposal. A parallel `update`
+(for example, a rayon pool over chunks of the sorted diff, with the same
+`create_new` and symlink-safe parent creation) can cut the wall time of
+every first check-out by an estimated 2-5x, for stock jj too. CPU time
+stays. It does not compete with the clone (§3.2): the clone is faster
+for our main case, and the parallel write helps the fallback path and
+every switch with many changed files. We do not patch jj.
 
 ## 4. Open questions for the owner
 

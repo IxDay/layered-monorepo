@@ -108,6 +108,7 @@ def main [
   --bin: path # Directory with jj-layer and layer. Default: <cargo target>/release
   --switch: string = "5000,20000" # Changed view files of the switch steps, comma-separated
   --fsmonitor # Use watchman (fsmonitor.backend) through a private daemon
+  --clone-from # Also time `layer-add ws2 --from ws` (APFS clone) after the first check-out
 ] {
   let switch = $switch | split row "," | each { into int }
   let root = $env.FILE_PWD | path dirname
@@ -161,6 +162,16 @@ def main [
     let on_disk = glob $"($ws)/**/*" --no-dir --exclude [".jj/**"] | length
     $rows ++= [({step: "status, no edits"} | merge (jj $ws status))]
     $rows ++= [({step: "status, no edits (again)"} | merge (jj $ws status))]
+    if $clone_from {
+      # A second workspace of the layer, cloned from the clean `ws`.
+      let ws2 = $work | path join ws2
+      $rows ++= [({step: "layer-add ws2 --from ws (clone)"} | merge (jj $ws layer-add ../ws2 --from .))]
+      let st = do { cd $ws2; ^$env.JJ_LAYER_BIN status } | complete
+      if not ($st.stdout | str contains "The working copy has no changes") { error make {msg: $"ws2 shows changes:\n($st.stdout)($st.stderr)"} }
+      $rows ++= [({step: "status in ws2, no edits"} | merge (jj $ws2 status))]
+      let same = {|w| do { cd $w; ^$env.JJ_LAYER_BIN log --no-graph -r "@-" -T commit_id } }
+      if (do $same $ws) != (do $same $ws2) { error make {msg: "ws2 is not on the parent of ws"} }
+    }
 
     edit $ws ($own | first 1) "edit 1"
     $rows ++= [({step: "status, 1 file edited (snapshot)"} | merge (jj $ws status))]
