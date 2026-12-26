@@ -1518,3 +1518,196 @@ fn rebase_refuses_uncommitted_records_and_overrides() {
     assert_eq!(fs::read_to_string(&mine).unwrap(), "log: text\n");
     assert_eq!(fs::read_to_string(&contrib).unwrap(), before);
 }
+
+/// Commit all changes in `repo`; returns the commit ID.
+fn commit_all(repo: &Path, msg: &str) -> String {
+    assert!(git(repo, &["add", "-A"]).status.success());
+    assert!(git(repo, &["commit", "-qm", msg]).status.success());
+    rev(repo, "HEAD")
+}
+
+/// `layer hook ci --base main --head HEAD` with extra args.
+fn ci(repo: &Path, args: &[&str]) -> Output {
+    let mut all = vec!["hook", "ci", "--base", "main", "--head", "HEAD"];
+    all.extend(args);
+    layer(repo, &all)
+}
+
+/// The fixture on a new branch `pr` from `main`.
+fn pr_fixture() -> (tempfile::TempDir, PathBuf) {
+    let (tmp, repo) = fixture();
+    assert!(git(&repo, &["checkout", "-qb", "pr"]).status.success());
+    (tmp, repo)
+}
+
+#[test]
+fn ci_passes_a_clean_range() {
+    let (_tmp, repo) = pr_fixture();
+    fs::write(repo.join("platform/server.txt"), "v2\n").unwrap();
+    fs::write(repo.join("platform/web/app.txt"), "v2\n").unwrap();
+    commit_all(&repo, "platform+web");
+    // Own files need no owner, so no owner names are needed.
+    let out = ci(&repo, &[]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn ci_refuses_a_commit_that_adds_a_check_error() {
+    let (_tmp, repo) = pr_fixture();
+    fs::write(repo.join("platform/.layer/tree/core/new.txt"), "x\n").unwrap();
+    let bad = commit_all(&repo, "bad");
+    // A later fix does not hide the bad commit.
+    assert!(
+        git(&repo, &["rm", "-q", "platform/.layer/tree/core/new.txt"])
+            .status
+            .success()
+    );
+    commit_all(&repo, "fix");
+    let out = ci(&repo, &["--author-owners", "@platform-team"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "E4\tplatform\tcore/new.txt\t{bad}\tnew file in core outside a drop-in directory\n"
+        )
+    );
+}
+
+#[test]
+fn ci_refuses_a_non_owner_change_to_a_layer_file() {
+    let (_tmp, repo) = pr_fixture();
+    fs::write(
+        repo.join("platform/LAYER.toml"),
+        "include = [\"core\"]\nowners = [\"@platform-team\"]\n",
+    )
+    .unwrap();
+    commit_all(&repo, "drop readonly");
+    let out = ci(&repo, &["--author-owners", "@web-team,@alice"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        "E10\tplatform\tplatform/LAYER.toml\t\tlayer file needs an owner (@platform-team); author owns @alice,@web-team\n"
+    );
+
+    let out = ci(&repo, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("no author owners given"),
+        "{}",
+        stdout(&out)
+    );
+
+    // --owners-from-env: unset fails closed; set to an owner passes.
+    let run = |val: Option<&str>| {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--repo").arg(&repo);
+        cmd.args(["hook", "ci", "--base", "main", "--head", "pr"]);
+        cmd.args(["--owners-from-env", "PR_OWNERS"]);
+        match val {
+            Some(v) => cmd.env("PR_OWNERS", v),
+            None => cmd.env_remove("PR_OWNERS"),
+        };
+        cmd.output().unwrap()
+    };
+    let out = run(None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("PR_OWNERS not set"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(Some("@alice @platform-team"));
+    assert!(out.status.success(), "{}", stdout(&out));
+}
+
+#[test]
+fn ci_reads_owners_from_base_not_head() {
+    let (_tmp, repo) = pr_fixture();
+    // The PR makes its author an owner, then uses that ownership.
+    fs::write(
+        repo.join("platform/LAYER.toml"),
+        "include  = [\"core\"]\nreadonly = [\"core\"]\nowners   = [\"@platform-team\", \"@mallory\"]\n",
+    )
+    .unwrap();
+    commit_all(&repo, "add owner");
+    fs::write(
+        repo.join("platform/.layer/tree/core/config.yaml"),
+        "log: json\nworkers: 8\nport: 8080\n",
+    )
+    .unwrap();
+    commit_all(&repo, "edit override");
+    let out = ci(&repo, &["--author-owners", "@mallory"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "E10\tplatform\tplatform/LAYER.toml\t\tlayer file needs an owner (@platform-team);"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("E10\tplatform\tplatform/.layer/tree/core/config.yaml\t\t.layer/ path needs an owner (@platform-team);"),
+        "{text}"
+    );
+
+    // Once an owner merges the first commit, the base grants it.
+    assert!(
+        git(&repo, &["branch", "-f", "main", "HEAD~1"])
+            .status
+            .success()
+    );
+    let out = ci(&repo, &["--author-owners", "@mallory"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+}
+
+#[test]
+fn ci_compares_with_the_merge_base() {
+    let (_tmp, repo) = pr_fixture();
+    fs::write(repo.join("platform/server.txt"), "v2\n").unwrap();
+    commit_all(&repo, "platform");
+    // main moves on with an owner change to a sealed path. The PR does not
+    // have it, but does not change that path.
+    assert!(git(&repo, &["checkout", "-q", "main"]).status.success());
+    fs::write(repo.join("core/LICENSE"), "v2\n").unwrap();
+    commit_all(&repo, "license");
+    let args = ["hook", "ci", "--base", "main", "--head", "pr"];
+    let out = layer(&repo, &args);
+    assert!(out.status.success(), "{}", stdout(&out));
+}
+
+#[test]
+fn ci_github_format() {
+    let (_tmp, repo) = pr_fixture();
+    fs::write(repo.join("core/LICENSE"), "v2\n").unwrap();
+    commit_all(&repo, "license");
+    fs::write(repo.join("product/.layer/tree/core/new.txt"), "x\n").unwrap();
+    let bad = commit_all(&repo, "e4");
+    let out = ci(
+        &repo,
+        &["--author-owners", "@product-team", "--format", "github"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "::error file=core/LICENSE,title=E10 core::sealed path needs an owner (@core-team); author owns @product-team\n\
+             ::error file=core/new.txt,title=E4 product::new file in core outside a drop-in directory (commit {})\n",
+            &bad[..12]
+        )
+    );
+}
+
+#[test]
+fn ci_github_format_escapes() {
+    let (_tmp, repo) = pr_fixture();
+    fs::create_dir_all(repo.join("core/a,b:c")).unwrap();
+    fs::write(repo.join("core/a,b:c/LAYER.toml"), "owners = []\n").unwrap();
+    commit_all(&repo, "new layer");
+    let out = ci(&repo, &["--author-owners", "50%", "--format", "github"]);
+    assert_eq!(
+        stdout(&out),
+        "::error file=core/a%2Cb%3Ac/LAYER.toml,title=E10 core::new layer inside needs an owner (@core-team); author owns 50%25\n\
+         ::error file=core/a%2Cb%3Ac/LAYER.toml,title=E10 core/a%2Cb%3Ac::layer file needs an owner (@core-team); author owns 50%25\n"
+    );
+}

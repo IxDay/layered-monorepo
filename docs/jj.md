@@ -401,6 +401,11 @@ jj API surface used:
 7. **Commits from other clients are not checked.** The working copy
    refuses E9 only for edits made through it. A push from a full checkout
    needs `layer check` and the pre-commit rules on the server or in CI.
+   Partly done (2026-12-26): `layer hook pre-receive` (server) and
+   `layer hook ci` (each pull request, any CI) refuse new E1-E8 in each
+   commit and E10 changes by non-owners (`docs/josh.md` §8.2, §8.5).
+   E9 stays a client rule: read-only is a property of a view, and the
+   server does not know the view of the author.
 8. **Per-layer history: DONE (2026-12-26).** `jj log` shows the whole
    repo. `jj layer-log [jj log args...]` shows only the commits that touch
    the closure of the workspace's layer. The revset is

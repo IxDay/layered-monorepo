@@ -159,6 +159,13 @@ filters ("old filtered oid not found"); the check now starts one proxy
 per layer and mode. Reproduce and report upstream
 (`docs/clients.md` §5).
 
+Status 2026-12-26: `layer hook ci --base <rev> --head <rev>` runs the same
+rules on each pull request, for hosts without a pre-receive hook (GitHub).
+It reads layers and owners from the base only, so a pull request cannot
+make its author an owner. The owner names of the author come from the CI
+workflow. Example workflow: `docs/examples/layer-check.yml`. See
+`docs/josh.md` §8.5 and spec §8 rule 8.
+
 - ~~Run `josh-proxy` in front of the fixture repo.~~ Done (Phase 2b).
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
   `LAYER.toml` files.

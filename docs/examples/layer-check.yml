@@ -1,0 +1,66 @@
+# Example workflow: run the server rules of spec §8 on each pull request
+# with `layer hook ci`. It is not active in this repo. Copy it to
+# .github/workflows/ of a monorepo that uses layers, and make the
+# `layer-check` job a required status check of the default branch.
+# Trust model and owner names: docs/josh.md §8.5.
+#
+# The `layer` binary comes from mise, built from source. Add this to the
+# mise.toml of the monorepo, then run `mise lock` and commit mise.toml and
+# mise.lock together:
+#
+#   [tools]
+#   rust = { version = "1.100.1", profile = "minimal" }
+#   # The commit SHA pins the source; --locked pins the checksum of each
+#   # crate through Cargo.lock. Bump the SHA only to a reviewed commit.
+#   "cargo:https://github.com/IxDay/layered-monorepo" = { version = "rev:<full 40-hex commit SHA>", crate = "layer", locked = true }
+#
+#   [settings]
+#   cargo.binstall = false
+#
+# No other download: actions are pinned by SHA, mise.lock pins the
+# checksum of the Rust toolchain.
+
+name: layer-check
+
+on:
+  # pull_request_target runs this file, mise.toml and the layer binary of
+  # the BASE branch. A PR cannot change the check that it must pass. The
+  # PR content is only read as Git objects: no PR code runs here.
+  pull_request_target:
+
+permissions:
+  contents: read
+
+jobs:
+  layer-check:
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout v7.0.1; bump the tag and the SHA together.
+      # This checks out the base branch tip (the default for
+      # pull_request_target). Never check out the PR head here: mise.toml
+      # can run code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      # jdx/mise-action v5.6.0; bump the tag and the SHA together.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          install_args: rust cargo:https://github.com/IxDay/layered-monorepo
+      - name: Fetch the PR commits (objects only, no checkout)
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+      - name: layer hook ci
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The owner names of the PR author. GitHub sets the login; the
+          # PR cannot change it. A `@login` entry in `owners` matches it.
+          # To match team entries (`@org/team`), add a step that reads the
+          # teams of the author with a token that can read the org, and
+          # append them here. GITHUB_TOKEN cannot read team membership.
+          LAYER_AUTHOR_OWNERS: "@${{ github.event.pull_request.user.login }}"
+        # --base HEAD: the base branch tip that this job checked out.
+        # Layers and owners come from it, never from the PR head.
+        run: >-
+          layer hook ci --base HEAD --head "$HEAD_SHA"
+          --owners-from-env LAYER_AUTHOR_OWNERS --format github

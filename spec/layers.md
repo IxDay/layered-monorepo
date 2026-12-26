@@ -275,7 +275,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | E7 | Unresolved conflict after `layer rebase` |
 | E8 | Include cycle, unknown layer ID, or bad `LAYER.toml` |
 | E9 | Commit changes a file that is not writable in this checkout (§3.3) |
-| E10 | Proposed (§8): push changes a protected path, and the pusher is not an owner |
+| E10 | Proposed (§8): push or pull request changes a protected path, and the pusher or author is not an owner |
 | W1 | Stale override or whiteout |
 
 ## 6. Commands (Phase 1 CLI)
@@ -291,6 +291,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer hook pre-commit` | Refuse a commit with E9. |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
 | `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8 or with E10. |
+| `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request. Exit 1 on any error. |
 
 ## 7. Known limits of v0
 
@@ -307,7 +308,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 ## 8. Server enforcement (PROPOSED ADDITION, Phase 2b)
 
 Status: proposal, not yet part of v0. Reason and test results:
-`docs/josh.md` §8.
+`docs/josh.md` §8 (§8.5 for the pull request check).
 
 The server sees the pushed commits and, through the Git host, the pusher.
 It does not see the pusher's view. So E9 (§3.3) is a client rule only: a
@@ -341,3 +342,21 @@ A server that receives a push of ref R from old tip O to new tip N:
    allowed.
 7. Other own files need no owner on push: there are no per-layer push
    rights. Review by owners is a code-review rule, not a push rule.
+8. **Pull request check (CI).** A host without a pre-receive hook runs
+   the same rules on each pull request from base B (the target branch
+   tip) to head H, as a required check:
+   - Rule 1 applies to each commit of `B..H`.
+   - Rule 2 uses the net change of the pull request: the paths that
+     differ between each merge base of B and H and H (all paths of H if
+     there is no merge base). A pull request that is behind B does not
+     show the later changes of B as its own.
+   - Rule 3 reads the layers, and rule 4 the owners, **at B only**. A
+     commit in the pull request cannot make its author an owner: the
+     owner change must land on B first, by an owner. A layer that is not
+     at B is checked at H with its owners at H (rule 3, last line). Its
+     new `LAYER.toml` still needs an owner at B of the layer that
+     contains it (rule 3, second item).
+   - The CI workflow gives the owner names of the pull request author
+     (rule 5). If it gives none, the author owns nothing.
+   - The check and its tool come from B, not from the pull request, and
+     the check reads the pull request only as Git objects.
