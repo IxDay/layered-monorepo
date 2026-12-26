@@ -132,6 +132,34 @@ always conflict.
 
 A slot fill is never stale: the lower file is only a default.
 
+### 4.5 Explicit override and whiteout
+
+An edit never creates an override, and a delete never creates a whiteout
+(§3.3, explicit copy-on-write). A user makes them on purpose with
+`layer override <path>` and `layer whiteout <path>` (§6), or with the same
+commands of a live view. Each command acts for the current layer U and
+changes only the `.layer/` directory of U:
+
+1. Let O be the owner of `<p>`. E1 if O is not in the closure of U or
+   O = U. E2 if `<p>` is sealed in O.
+2. O must have a file at `<p>` (the lower file). Else: override is E4,
+   whiteout is E5. So a drop-in of another layer cannot be overridden or
+   whited out.
+3. **Override:** copy the lower file of O to `.layer/tree/<p>`. If `<p>` is
+   a slot of O, the result is a slot fill with no record. Else add an
+   `[[override]]` record with `base` = the blob ID of the lower file.
+4. **Whiteout:** add a `[[whiteout]]` record with `base` = the blob ID of
+   the lower file. A whiteout of a slot is allowed (§4.2: the whiteout row
+   comes first).
+5. The new contribution replaces an existing one of U at `<p>`: a whiteout
+   deletes `.layer/tree/<p>` and its override record; an override deletes
+   the whiteout record. A second override of the same path, or a second
+   whiteout, is refused: edit the existing contribution instead.
+6. A `contrib.toml` with no record left is deleted.
+
+The lower file is the file of O, also when a layer between U and O
+contributes to `<p>`.
+
 ## 5. Errors and warnings
 
 | Code | Meaning |
@@ -155,7 +183,8 @@ A slot fill is never stale: the lower file is only a default.
 | `layer check [<layer>]` | Validate all layer files and contributions. Exit code 1 on any E code. |
 | `layer view <layer> --out <dir>` | Write the resolved view to a directory (read-only export, for builds). |
 | `layer checkout <layer>` | Set Git sparse-checkout to the closure of the layer and record the layer in `.git/layer`. |
-| `layer override <path>` | Copy a lower file into `.layer/tree/` of the current layer and add its record. |
+| `layer override <path>` | Copy a lower file into `.layer/tree/` of the current layer and add its record (§4.5). |
+| `layer whiteout <path>` | Add a whiteout record for a lower file to the current layer (§4.5). |
 | `layer rebase` | 3-way merge each stale override (§4.4). |
 | `layer hook pre-commit` | Refuse a commit with E9. |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |

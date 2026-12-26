@@ -198,6 +198,125 @@ fn override_creates_record_and_wins() {
     assert!(String::from_utf8_lossy(&sealed.stderr).contains("E2"));
 }
 
+fn blob(repo: &Path, rev_path: &str) -> String {
+    stdout(&git(repo, &["rev-parse", rev_path]))
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn whiteout_creates_record_and_hides_file() {
+    let (_tmp, repo) = fixture();
+    assert!(layer(&repo, &["checkout", "product"]).status.success());
+    let out = layer(&repo, &["whiteout", "core/conf.d/10-core.conf"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = repo.join("product/.layer/contrib.toml");
+    assert_eq!(
+        stdout(&out),
+        format!("whiteout\tcore/conf.d/10-core.conf\t{}\n", file.display())
+    );
+    let contrib = fs::read_to_string(&file).unwrap();
+    let base = blob(&repo, "HEAD:core/conf.d/10-core.conf");
+    assert!(
+        contrib.ends_with(&format!(
+            "[[whiteout]]\npath = \"core/conf.d/10-core.conf\"\nbase = \"{base}\"\n"
+        )),
+        "{contrib}"
+    );
+    assert!(contrib.contains("path = \"core/legacy.txt\""), "{contrib}");
+    assert!(git(&repo, &["commit", "-qam", "whiteout"]).status.success());
+    let view = stdout(&layer(&repo, &["view", "product"]));
+    assert!(!view.contains("core/conf.d/10-core.conf"), "{view}");
+    let check = layer(&repo, &["check"]);
+    assert_eq!(
+        stdout(&check),
+        fs::read_to_string(root().join("fixtures/expected/check.tsv")).unwrap()
+    );
+}
+
+#[test]
+fn whiteout_replaces_own_contribution() {
+    let (_tmp, repo) = fixture();
+    // platform overrides core/config.yaml: the whiteout replaces it.
+    let out = layer(
+        &repo,
+        &["whiteout", "--layer", "platform", "core/config.yaml"],
+    );
+    assert!(out.status.success());
+    assert!(!repo.join("platform/.layer/tree/core/config.yaml").exists());
+    let contrib = fs::read_to_string(repo.join("platform/.layer/contrib.toml")).unwrap();
+    let base = blob(&repo, "HEAD:core/config.yaml");
+    assert_eq!(
+        contrib,
+        format!("[[whiteout]]\npath = \"core/config.yaml\"\nbase = \"{base}\"\n")
+    );
+    // product: a whiteout of its slot fill, then an override of its
+    // whiteout. The last record left goes, so contrib.toml goes too.
+    assert!(layer(&repo, &["checkout", "product"]).status.success());
+    let out = layer(&repo, &["whiteout", "core/branding/logo.txt"]);
+    assert!(out.status.success());
+    assert!(
+        !repo
+            .join("product/.layer/tree/core/branding/logo.txt")
+            .exists()
+    );
+    // The commands read contributions from HEAD: commit first.
+    assert!(
+        git(&repo, &["commit", "-qam", "whiteouts"])
+            .status
+            .success()
+    );
+    let out = layer(&repo, &["override", "core/legacy.txt"]);
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(repo.join("product/.layer/tree/core/legacy.txt")).unwrap(),
+        "old feature\n"
+    );
+    let out = layer(&repo, &["override", "core/branding/logo.txt"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).starts_with("slot\tcore/branding/logo.txt\t"));
+    let contrib = fs::read_to_string(repo.join("product/.layer/contrib.toml")).unwrap();
+    assert!(!contrib.contains("whiteout"), "{contrib}");
+    assert!(git(&repo, &["add", "-A"]).status.success());
+    assert!(git(&repo, &["commit", "-qm", "swap"]).status.success());
+    // The new whiteout has the current lower blob as base: no W1 left.
+    let check = layer(&repo, &["check"]);
+    assert!(check.status.success());
+    assert_eq!(stdout(&check), "");
+}
+
+#[test]
+fn whiteout_refusals() {
+    let (_tmp, repo) = fixture();
+    assert!(layer(&repo, &["checkout", "product"]).status.success());
+    let cases = [
+        ("core/LICENSE", "E2\tproduct\tcore/LICENSE\t"),
+        ("core/LAYER.toml", "E2\tproduct\tcore/LAYER.toml\t"),
+        ("product/main.txt", "E1\tproduct\tproduct/main.txt\t"),
+        ("core/nope.txt", "E5\tproduct\tcore/nope.txt\t"),
+        // A drop-in of product itself has no lower file.
+        (
+            "core/conf.d/20-product.conf",
+            "E5\tproduct\tcore/conf.d/20-product.conf\t",
+        ),
+        (
+            "core/legacy.txt",
+            "product already whites out core/legacy.txt",
+        ),
+    ];
+    for (path, want) in cases {
+        let out = layer(&repo, &["whiteout", path]);
+        assert!(!out.status.success(), "{path}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.starts_with(&format!("layer: {want}")), "{path}: {err}");
+    }
+    assert!(stdout(&git(&repo, &["status", "--porcelain"])).is_empty());
+}
+
 #[test]
 fn checkout_fills_a_no_checkout_clone() {
     let (tmp, repo) = fixture();

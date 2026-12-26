@@ -65,7 +65,7 @@ pub fn write_back(
             continue;
         }
         let file = contrib_file(&id);
-        let change = if c.overrides.is_empty() && c.whiteouts.is_empty() {
+        let change = if c.is_empty() {
             RepoChange::Delete
         } else {
             RepoChange::Bytes(toml::to_string(&c)?.into_bytes())
@@ -75,7 +75,8 @@ pub fn write_back(
     Ok(wb.plan)
 }
 
-fn contrib_file(id: &str) -> String {
+/// Where layer `id` keeps its records (spec §4.1).
+pub fn contrib_file(id: &str) -> String {
     format!("{}.layer/contrib.toml", prefix(id))
 }
 

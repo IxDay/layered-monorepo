@@ -378,3 +378,140 @@ fn layer_add_refuses_an_unknown_layer() {
     assert!(err.contains("unknown layer nope"), "{err}");
     assert!(!ws.tmp.path().join("nope").exists());
 }
+
+#[test]
+fn layer_whiteout_hides_a_read_only_file() {
+    let ws = Ws::new("product");
+    // A pending edit is snapshotted first and stays in `@`.
+    ws.write("product/main.txt", "v2");
+    ws.ok(&ws.dir(), &["layer-whiteout", "core/conf.d/10-core.conf"]);
+    assert_eq!(
+        ws.summary(),
+        ["M product/.layer/contrib.toml", "M product/main.txt"]
+    );
+    let contrib = ws.show("product/.layer/contrib.toml");
+    assert!(
+        contrib.contains("[[whiteout]]\npath = \"core/conf.d/10-core.conf\""),
+        "{contrib}"
+    );
+    assert_eq!(ws.read("core/conf.d/10-core.conf"), None);
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_override_forks_a_read_only_file() {
+    let ws = Ws::new("product");
+    // The path is a view path, relative to the current directory.
+    let cwd = ws.dir().join("core/conf.d");
+    let out = ws.jj(&cwd, &["layer-override", "10-core.conf"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        status.contains(
+            "override\tcore/conf.d/10-core.conf\tproduct/.layer/tree/core/conf.d/10-core.conf"
+        ),
+        "{status}"
+    );
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/conf.d/10-core.conf",
+        ]
+    );
+    // The edit that B4 refuses now goes to the override.
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    ws.summary();
+    assert_eq!(
+        ws.show("product/.layer/tree/core/conf.d/10-core.conf"),
+        "core=2"
+    );
+    assert_eq!(ws.show("core/conf.d/10-core.conf"), "core=1");
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_whiteout_replaces_a_slot_fill_and_override_brings_it_back() {
+    let ws = Ws::new("product");
+    ws.ok(&ws.dir(), &["layer-whiteout", "core/branding/logo.txt"]);
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "D product/.layer/tree/core/branding/logo.txt",
+        ]
+    );
+    assert_eq!(ws.read("core/branding/logo.txt"), None);
+    ws.assert_disk_is_view("product");
+    // An override of a slot is a slot fill with the default content.
+    ws.ok(&ws.dir(), &["layer-override", "core/branding/logo.txt"]);
+    assert_eq!(
+        ws.summary(),
+        ["M product/.layer/tree/core/branding/logo.txt"]
+    );
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "default logo");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_override_and_whiteout_refusals() {
+    let ws = Ws::new("product");
+    let cases = [
+        (
+            "layer-whiteout",
+            "core/LICENSE",
+            "E2\tproduct\tcore/LICENSE",
+        ),
+        (
+            "layer-override",
+            "core/LICENSE",
+            "E2\tproduct\tcore/LICENSE",
+        ),
+        (
+            "layer-whiteout",
+            "product/main.txt",
+            "E1\tproduct\tproduct/main.txt",
+        ),
+        (
+            "layer-override",
+            "core/nope.txt",
+            "E4\tproduct\tcore/nope.txt",
+        ),
+        (
+            "layer-whiteout",
+            "core/conf.d/20-product.conf",
+            "E5\tproduct\tcore/conf.d/20-product.conf",
+        ),
+        (
+            "layer-whiteout",
+            "core/legacy.txt",
+            "product already whites out core/legacy.txt",
+        ),
+        (
+            "layer-override",
+            "core/conf.d/20-product.conf",
+            "E4\tproduct\tcore/conf.d/20-product.conf",
+        ),
+    ];
+    for (cmd, path, want) in cases {
+        let out = ws.jj(&ws.dir(), &[cmd, path]);
+        assert_eq!(out.status.code(), Some(1), "{cmd} {path}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(want), "{cmd} {path}: {err}");
+    }
+    assert!(ws.summary().is_empty());
+    // A workspace without the layer working copy has no layer.
+    let out = ws.jj(
+        &ws.tmp.path().join("mono"),
+        &["layer-whiteout", "core/legacy.txt"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a layer workspace"), "{err}");
+}

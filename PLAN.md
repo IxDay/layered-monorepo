@@ -43,7 +43,7 @@ tested prior art as a versioned feature, so it gets its own design:
   files give a conflict. Store conflicts as first-class objects (jj model),
   so a stale override never blocks a checkout.
 - **Deletes are whiteouts** with the same base record (OCI `.wh.` idea).
-  A whiteout is made only on purpose (a future `layer whiteout <path>`); a
+  A whiteout is made only on purpose (`layer whiteout <path>`, `jj layer-whiteout <path>`); a
   delete of a read-only file in a layer view is refused (E9, 2026-12-09).
 - **Order:** the higher layer in the include chain wins. Two overrides of
   one path at the same level is an error.
@@ -148,8 +148,13 @@ Status 2026-12-09: spike 1 done. `jj-layer` (jj 0.48.0 with a custom
 `layer` working copy) shows the live model B view of a layer and maps each
 edit back with `layer::writeback`. All Josh failure cases work (B5-B8, and
 B6 no longer loses data); edits of read-only layers are refused. Limits:
-refusal shows as an internal error, no conflicted commits, no explicit
-override command yet, layer not in the op log. See `docs/jj.md`.
+refusal shows as an internal error, no conflicted commits, layer not in
+the op log. See `docs/jj.md`.
+
+Status 2026-12-26: explicit override and whiteout everywhere (spec §4.5):
+`layer whiteout <path>` for plain Git, `jj layer-override <path>` and
+`jj layer-whiteout <path>` in a layer workspace. One shared plan
+(`src/explicit.rs`) for all four commands. See `docs/jj.md` §5, item 3.
 
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
+use layer::explicit::{self, Op};
 use layer::model::{Blobs, Repo};
 
 struct Mem;
@@ -216,4 +217,145 @@ fn josh_filter_e6_path_is_neither_cut_nor_mapped() {
     let filter = r.josh_filter("top", true, &mut diags).unwrap();
     assert_eq!(diags.iter().map(|d| d.code).collect::<Vec<_>>(), ["E6"]);
     assert!(!filter.contains("core/slot"), "{filter}");
+}
+
+/// Apply an explicit plan (spec §4.5) to an in-memory tree, then reload.
+fn contribute(files: &[(&str, &str)], layer: &str, path: &str, op: Op) -> Result<Repo> {
+    let r = repo(files);
+    let plan = explicit::plan(&r, layer, path, op)?;
+    let mut files = r.files.clone();
+    match &plan.content {
+        Some(oid) => files.insert(plan.tree.clone(), oid.clone()),
+        None => files.remove(&plan.tree),
+    };
+    let file = plan.contrib_file();
+    let old = files.get(&file).map(|c| c.as_bytes().to_vec());
+    match plan.rewrite_contrib(old.as_deref())? {
+        Some(bytes) => files.insert(file, String::from_utf8(bytes)?),
+        None => files.remove(&file),
+    };
+    let mut out = Repo::load(files, &mut Mem)?;
+    out.load_contribs(&mut Mem)?;
+    Ok(out)
+}
+
+fn refusal(files: &[(&str, &str)], layer: &str, path: &str, op: Op) -> String {
+    contribute(files, layer, path, op)
+        .err()
+        .unwrap()
+        .to_string()
+}
+
+fn kind_of(r: &Repo, layer: &str, path: &str) -> Option<String> {
+    r.view(layer, &mut Vec::new())
+        .get(path)
+        .map(|e| format!("{} {}", e.source, e.kind))
+}
+
+fn files_of(r: &Repo) -> Vec<(&str, &str)> {
+    r.files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect()
+}
+
+const FILES: &[(&str, &str)] = &[
+    CORE,
+    TOP,
+    ("core/a", "a"),
+    ("core/slot", "default"),
+    ("core/sealed", "s"),
+    ("core/d/10", "ten"),
+    ("top/b", "b"),
+    ("top/.layer/tree/core/d/20", "twenty"),
+];
+const WHITEOUT_A: &str = "[[whiteout]]\npath = \"core/a\"\nbase = \"a\"\n";
+const OVERRIDE_A: &str = "[[override]]\npath = \"core/a\"\nbase = \"a\"\n";
+
+#[test]
+fn explicit_whiteout_hides_lower_file_with_base() {
+    let r = contribute(FILES, "top", "core/a", Op::Whiteout).unwrap();
+    assert!(codes(&r).is_empty(), "{:?}", codes(&r));
+    assert_eq!(kind_of(&r, "top", "core/a"), None);
+    assert_eq!(r.files["top/.layer/contrib.toml"], WHITEOUT_A);
+    // A file in a drop-in directory of the owner can be whited out too.
+    let r = contribute(FILES, "top", "core/d/10", Op::Whiteout).unwrap();
+    assert!(codes(&r).is_empty());
+    assert_eq!(kind_of(&r, "top", "core/d/10"), None);
+}
+
+#[test]
+fn explicit_override_copies_lower_file_with_base() {
+    let r = contribute(FILES, "top", "core/a", Op::Override).unwrap();
+    assert!(codes(&r).is_empty());
+    assert_eq!(kind_of(&r, "top", "core/a").unwrap(), "top override");
+    assert_eq!(r.files["top/.layer/tree/core/a"], "a");
+    assert_eq!(r.files["top/.layer/contrib.toml"], OVERRIDE_A);
+}
+
+#[test]
+fn explicit_override_of_slot_is_a_slot_fill_without_record() {
+    let r = contribute(FILES, "top", "core/slot", Op::Override).unwrap();
+    assert!(codes(&r).is_empty());
+    assert_eq!(kind_of(&r, "top", "core/slot").unwrap(), "top slot");
+    assert!(!r.files.contains_key("top/.layer/contrib.toml"));
+}
+
+#[test]
+fn explicit_whiteout_of_slot_follows_spec_order() {
+    // Spec §4.2: the whiteout row comes before the slot row.
+    let r = contribute(FILES, "top", "core/slot", Op::Whiteout).unwrap();
+    assert!(codes(&r).is_empty());
+    assert_eq!(kind_of(&r, "top", "core/slot"), None);
+}
+
+#[test]
+fn explicit_whiteout_replaces_own_override_and_back() {
+    let mut files = FILES.to_vec();
+    files.push(("top/.layer/tree/core/a", "mine"));
+    files.push(("top/.layer/contrib.toml", OVERRIDE_A));
+    let r = contribute(&files, "top", "core/a", Op::Whiteout).unwrap();
+    assert!(codes(&r).is_empty(), "{:?}", codes(&r));
+    assert!(!r.files.contains_key("top/.layer/tree/core/a"));
+    assert_eq!(r.files["top/.layer/contrib.toml"], WHITEOUT_A);
+
+    let r = contribute(&files_of(&r), "top", "core/a", Op::Override).unwrap();
+    assert!(codes(&r).is_empty());
+    assert_eq!(kind_of(&r, "top", "core/a").unwrap(), "top override");
+    assert_eq!(r.files["top/.layer/contrib.toml"], OVERRIDE_A);
+}
+
+#[test]
+fn explicit_refusals() {
+    let o = Op::Override;
+    let w = Op::Whiteout;
+    let cases = [
+        ("top", "top/b", w, "E1\ttop\ttop/b\t"),
+        ("core", "top/b", o, "E1\tcore\ttop/b\t"),
+        ("top", "core/sealed", w, "E2\ttop\tcore/sealed\t"),
+        ("top", "core/sealed", o, "E2\ttop\tcore/sealed\t"),
+        ("top", "core/LAYER.toml", w, "E2\ttop\tcore/LAYER.toml\t"),
+        ("top", "core/new", o, "E4\ttop\tcore/new\t"),
+        ("top", "core/new", w, "E5\ttop\tcore/new\t"),
+        // A drop-in has no lower file: delete it instead.
+        ("top", "core/d/20", w, "E5\ttop\tcore/d/20\t"),
+        ("top", "core/d/20", o, "E4\ttop\tcore/d/20\t"),
+    ];
+    for (layer, path, op, want) in cases {
+        let got = refusal(FILES, layer, path, op);
+        assert!(got.starts_with(want), "{layer} {path} {op:?}: {got}");
+    }
+    let mut files = FILES.to_vec();
+    files.push(("top/.layer/contrib.toml", WHITEOUT_A));
+    assert_eq!(
+        refusal(&files, "top", "core/a", w),
+        "top already whites out core/a"
+    );
+    let mut files = FILES.to_vec();
+    files.push(("top/.layer/tree/core/slot", "fill"));
+    let got = refusal(&files, "top", "core/slot", o);
+    assert!(
+        got.starts_with("top already contributes core/slot"),
+        "{got}"
+    );
 }
