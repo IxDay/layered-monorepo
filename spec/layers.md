@@ -283,7 +283,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer checkout <layer>` | Set Git sparse-checkout to the closure of the layer and record the layer in `.git/layer`. |
 | `layer override <path>` | Copy the lower content (what the view shows) into `.layer/tree/` of the current layer and add its record (§4.5). |
 | `layer whiteout <path>` | Add a whiteout record for the lower content to the current layer (§4.5). |
-| `layer rebase [<path>...] [--accept]` | 3-way merge each stale override (§4.4). With `--accept`, also refresh the record of each stale whiteout. The paths are targets or directories above them (default: all). Exit 1 if a stale contribution is left. `jj layer-rebase` does the same in a live view. |
+| `layer rebase [<path>...] [--accept]` | 3-way merge each stale override (§4.4). With `--accept`, also refresh the record of each stale whiteout. The paths are targets or directories above them (default: all). Exit 1 if a stale contribution is left. If `contrib.toml` or an override file that the rebase changes differs from `--rev` (an uncommitted change), it stops before any write (exit 2). In a remapped clone (§4.6), the paths are clone paths. `jj layer-rebase` does the same in a live view. |
 | `layer hook pre-commit` | Refuse a commit with E9. |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
 | `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8 or with E10. |

@@ -245,12 +245,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             accept,
             layer,
         } => {
-            refuse_remapped(&git, "rebase", "run it in a checkout with repo paths")?;
             let layer = current(&git, layer)?;
-            let (repo, mut blobs) = load(&git, &cli.rev, true)?;
+            let remap = own_remap(&git, &layer)?;
+            let (repo, mut blobs, map) = load_mapped(&git, &cli.rev, true, remap.as_deref())?;
             known(&repo, &layer)?;
+            let paths = paths
+                .iter()
+                .map(|p| map.dir_to_repo(p))
+                .collect::<Result<Vec<_>>>()?;
             let plan = rebase::plan(&repo, &layer, &paths, accept)?;
-            rebase(&git, &plan, &mut blobs)
+            rebase(&git, &cli.rev, &plan, &mut blobs, &map)
         }
         Cmd::JoshFilter {
             layer,
@@ -702,19 +706,27 @@ fn protected(
     Ok(refused)
 }
 
-/// `layer override` and `layer whiteout`: apply the shared plan to the
-/// working tree. The base comes from `rev`; `contrib.toml` from the disk.
-/// In a remapped clone, `path` and the written files are clone paths.
-fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -> Result<ExitCode> {
-    let layer = current(git, layer)?;
+/// The remapped layer of the clone, if any. A remapped clone can change
+/// only the contributions of its own layer: the filter drops the `.layer/`
+/// of the other layers.
+fn own_remap(git: &Git, layer: &str) -> Result<Option<String>> {
     let remap = remapped(git)?;
     if let Some(r) = &remap
-        && *r != layer
+        && r != layer
     {
         bail!(
             "this clone shows the remapped view of {r}: it cannot change the contributions of {layer}"
         );
     }
+    Ok(remap)
+}
+
+/// `layer override` and `layer whiteout`: apply the shared plan to the
+/// working tree. The base comes from `rev`; `contrib.toml` from the disk.
+/// In a remapped clone, `path` and the written files are clone paths.
+fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -> Result<ExitCode> {
+    let layer = current(git, layer)?;
+    let remap = own_remap(git, &layer)?;
     let (repo, mut blobs, map) = load_mapped(git, rev, true, remap.as_deref())?;
     known(&repo, &layer)?;
     let plan = explicit::plan(&repo, &layer, &map.to_repo(path)?, op)?;
@@ -748,19 +760,44 @@ fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -
 
 /// `layer rebase`: apply the shared plan (spec §4.4) to the working tree.
 /// The merge uses `git merge-file`; a conflict keeps markers in the file.
-fn rebase(git: &Git, plan: &rebase::Plan, blobs: &mut impl Blobs) -> Result<ExitCode> {
+/// The plan comes from `rev`, so the files it changes must match `rev`:
+/// else stop before any write. `map` gives the clone path of each file.
+fn rebase(
+    git: &Git,
+    rev: &str,
+    plan: &rebase::Plan,
+    blobs: &mut impl Blobs,
+    map: &Remap,
+) -> Result<ExitCode> {
     for d in &plan.skipped {
         println!("{d}");
     }
     if plan.steps.is_empty() {
         return Ok(exit(!plan.skipped.is_empty()));
     }
+    let differs = |file: &std::path::Path| {
+        format!(
+            "{} does not match {rev}: commit or restore it, then run `layer rebase` again",
+            file.display()
+        )
+    };
+    let file = git.dir().join(map.to_view(&plan.contrib_file())?);
+    let old = fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    let new = plan.rewrite_contrib(&old).with_context(|| differs(&file))?;
+    for step in &plan.steps {
+        if let rebase::Action::Merge { ours, .. } = &step.action {
+            let path = git.dir().join(map.to_view(&step.tree)?);
+            if fs::read(&path).ok() != Some(blobs.read(ours)?) {
+                bail!("{}", differs(&path));
+            }
+        }
+    }
     let tmp = tempdir()?;
     let mut conflicts = false;
     for step in &plan.steps {
         let conflict = match &step.action {
             rebase::Action::Merge { base, lower, .. } => {
-                let ours = git.dir().join(&step.tree);
+                let ours = git.dir().join(map.to_view(&step.tree)?);
                 let (b, l) = (tmp.join("base"), tmp.join("lower"));
                 fs::write(&b, blobs.read(base)?)?;
                 fs::write(&l, blobs.read(lower)?)?;
@@ -784,16 +821,14 @@ fn rebase(git: &Git, plan: &rebase::Plan, blobs: &mut impl Blobs) -> Result<Exit
         };
         let line = step.report(&plan.layer, conflict);
         if conflict {
-            let file = git.dir().join(&step.tree);
+            let file = git.dir().join(map.to_view(&step.tree)?);
             println!("{line}: resolve the markers in {}", file.display());
         } else {
             println!("{line}");
         }
         conflicts |= conflict;
     }
-    let file = git.dir().join(plan.contrib_file());
-    let old = fs::read(&file).with_context(|| format!("read {}", file.display()))?;
-    fs::write(&file, plan.rewrite_contrib(&old)?)?;
+    fs::write(&file, new)?;
     fs::remove_dir_all(&tmp)?;
     Ok(exit(conflicts || !plan.skipped.is_empty()))
 }

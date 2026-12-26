@@ -141,6 +141,16 @@ impl Remap {
             Err(e) => bail!("{path} has no repo path: {e}"),
         }
     }
+
+    /// `to_repo` for a path that can be a directory. An included layer, or
+    /// a directory above one, keeps its path: no file of the remapped
+    /// layer can show there.
+    pub fn dir_to_repo(&self, dir: &str) -> Result<String> {
+        if self.included.iter().any(|i| i == dir || under(i, dir)) {
+            return Ok(dir.to_string());
+        }
+        self.to_repo(dir)
+    }
 }
 
 /// Whether a file at view path `view` and the directory of layer `dir`
