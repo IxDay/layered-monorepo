@@ -728,7 +728,8 @@ source's tree state, repo tree and view, and checks out a new `@` on
 the parents of the source `@`. The file states keep mtime and size, and
 the clone keeps both, so jj writes no file and the next `status` is
 clean. A source with changes or refused edits, another volume, or
-another platform gives the normal check-out. Design, checks and the
+another platform gives the normal check-out. Both ways copy the sparse
+patterns of the source, as `jj workspace add` does. Design, checks and the
 spike: `docs/phase4.md` §3.2.
 
 `scripts/jj-scale.nu --clone-from` times the step after the first

@@ -195,6 +195,17 @@ pub async fn layer_add_from(
     // After a clone, the state equals the new commit and the view equals
     // the disk, so the check-out writes nothing.
     let mut locked = ws.start_working_copy_mutation().await?;
+    if cloned.is_err() {
+        // A clone copies the sparse patterns with the tree state. Copy
+        // them here too, as `jj workspace add` does by default.
+        use jj_lib::working_copy::WorkingCopy as _;
+        let patterns = src_wc.sparse_patterns().map_err(user)?.to_vec();
+        locked
+            .locked_wc()
+            .set_sparse_patterns(patterns)
+            .await
+            .map_err(user)?;
+    }
     let stats = locked.locked_wc().check_out(&commit).await.map_err(user)?;
     locked.finish(repo.op_id().clone()).await?;
     if cloned.is_ok() && stats != CheckoutStats::default() {

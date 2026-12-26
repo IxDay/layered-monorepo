@@ -1102,3 +1102,21 @@ fn chmod_of_an_override_with_the_lower_content_keeps_the_override() {
     assert_eq!(mode & 0o111, 0o111);
     ws.assert_disk_is_view("product");
 }
+
+#[test]
+fn layer_add_from_keeps_the_sparse_patterns() {
+    // Clean source: a clone. Source with changes: a check-out. Both copy
+    // the sparse patterns of the source, as `jj workspace add` does.
+    for changes in [false, true] {
+        let ws = Ws::new("product");
+        ws.ok(&ws.dir(), &["sparse", "set", "--clear", "--add", "product"]);
+        if changes {
+            ws.write("product/main.txt", "v2");
+        }
+        let err = add_from(&ws);
+        assert_eq!(err.contains("(cloned "), !changes, "{err}");
+        assert_eq!(ws.ok(&ws.dir(), &["sparse", "list"]), "product\n");
+        let files: Vec<String> = ws.files().into_keys().collect();
+        assert_eq!(files, ["product/LAYER.toml", "product/main.txt"]);
+    }
+}
