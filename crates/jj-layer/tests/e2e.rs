@@ -521,7 +521,6 @@ fn layer_override_and_whiteout_refusals() {
     assert!(err.contains("not a layer workspace"), "{err}");
 }
 
-
 const CONF: &str = "core/conf.d/20-product.conf";
 const CONF_TREE: &str = "product/.layer/tree/core/conf.d/20-product.conf";
 
@@ -924,7 +923,6 @@ fn state_file_without_remap_loads_as_no_remap() {
     assert_eq!(ws.summary(), ["M product/main.txt"]);
     ws.assert_disk_is_view("product");
 }
-
 
 const INCREMENTAL: &str = "view incremental";
 const SMALL_WRITE_BACK: &str = "write-back incremental";
