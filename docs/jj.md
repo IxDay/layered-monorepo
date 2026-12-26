@@ -290,7 +290,8 @@ jj API surface used:
 4. **The layer is not in the operation log.** It is in `layer_state`, so a
    layer switch is not undoable. Sparse patterns v2 (patterns in the View)
    is not in jj 0.48.0. The `WorkingCopy` trait has no hook to store data
-   in the View. This is the only item that needs a change in jj.
+   in the View. This is the only item that needs a change in jj. Draft
+   request: `docs/jj-upstream.md` §1.
 5. **Cost: DONE (2026-12-26) for daily work.** A snapshot with edits and
    a switch between commits now cost O(edits) in the layer code: they
    patch the view tree at the changed paths (§7.5). At 1M files they
