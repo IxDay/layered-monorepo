@@ -62,3 +62,8 @@ run = "nu scripts/jj-scale.nu"
 description = "Phase 1, Josh and jj clients agree on the fixture (docs/clients.md): [work] [--port N] [--only L,...]"
 depends = ["release"]
 run = "nu scripts/cross-client.nu"
+
+[tasks.josh-proxy-repro]
+description = "josh-proxy pack-limit repro (docs/josh.md §9): [steps] [--reduce] [--keep-going] [--port N]"
+depends = ["release"]
+run = "nu scripts/josh-proxy-repro.nu"
