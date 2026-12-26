@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use futures::{AsyncReadExt as _, StreamExt as _};
 use jj_lib::backend::TreeValue;
@@ -117,50 +118,109 @@ fn millis(t: std::time::SystemTime) -> Option<i64> {
     i64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
+/// `JJ_LAYER_CHECKOUT_PROFILE=1`: print the time of the write steps and,
+/// per writer thread, the time spent in blob reads and in file writes.
+fn profile() -> bool {
+    std::env::var_os("JJ_LAYER_CHECKOUT_PROFILE").is_some_and(|v| v == "1")
+}
+
+/// CPU time of this thread.
+#[cfg(unix)]
+fn thread_cpu() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+#[cfg(not(unix))]
+fn thread_cpu() -> Duration {
+    Duration::ZERO
+}
+
+/// Wall and CPU time of a part of the work.
+#[derive(Default, Clone, Copy)]
+struct Span {
+    wall: Duration,
+    cpu: Duration,
+}
+
+impl Span {
+    fn time<R>(&mut self, on: bool, f: impl FnOnce() -> R) -> R {
+        if !on {
+            return f();
+        }
+        let (w, c) = (Instant::now(), thread_cpu());
+        let r = f();
+        self.wall += w.elapsed();
+        self.cpu += thread_cpu() - c;
+        r
+    }
+}
+
+/// The state of one writer thread.
+struct Worker {
+    on: bool,
+    started: Instant,
+    files: usize,
+    read: Span,
+    write: Span,
+}
+
 /// Write one file or symlink with `create_new` (never over a file, never
 /// through a symlink) and return its mtime and size as jj records them.
 #[cfg(unix)]
-fn write_one(store: &Store, wc: &Path, e: &Entry) -> Result<(i64, u64), BoxError> {
+fn write_one(store: &Store, w: &mut Worker, wc: &Path, e: &Entry) -> Result<(i64, u64), BoxError> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let disk = e.path.to_fs_path(wc)?;
+    let on = w.on;
+    w.files += 1;
 
     let meta = match &e.value {
         TreeValue::File { id, .. } => {
-            let mut data = Vec::new();
-            futures::executor::block_on(async {
-                store
-                    .read_file(&e.path, id)
-                    .await?
-                    .read_to_end(&mut data)
-                    .await?;
-                Ok::<_, BoxError>(())
+            let data = w.read.time(on, || {
+                futures::executor::block_on(async {
+                    let mut data = Vec::new();
+                    let mut r = store.read_file(&e.path, id).await?;
+                    r.read_to_end(&mut data).await?;
+                    Ok::<_, BoxError>(data)
+                })
             })?;
             let mode = if e.executable { 0o755 } else { 0o644 };
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(&disk)?;
-            let mut fill = || -> Result<fs::Metadata, BoxError> {
-                f.write_all(&data)?;
-                // As jj: the mode does not depend on the umask.
-                f.set_permissions(fs::Permissions::from_mode(mode))?;
-                let m = f.metadata()?;
-                if m.len() != data.len() as u64 {
-                    return Err(format!("{}: short write", disk.display()).into());
-                }
-                Ok(m)
-            };
-            // This call made the file: remove it on an error.
-            fill().inspect_err(|_| {
-                let _ = fs::remove_file(&disk);
+            w.write.time(on, || -> Result<fs::Metadata, BoxError> {
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(&disk)?;
+                let mut fill = || -> Result<fs::Metadata, BoxError> {
+                    f.write_all(&data)?;
+                    // As jj: the mode does not depend on the umask.
+                    f.set_permissions(fs::Permissions::from_mode(mode))?;
+                    let m = f.metadata()?;
+                    if m.len() != data.len() as u64 {
+                        return Err(format!("{}: short write", disk.display()).into());
+                    }
+                    Ok(m)
+                };
+                // This call made the file: remove it on an error.
+                fill().inspect_err(|_| {
+                    let _ = fs::remove_file(&disk);
+                })
             })?
         }
         TreeValue::Symlink(id) => {
-            let target = futures::executor::block_on(store.read_symlink(&e.path, id))?;
-            std::os::unix::fs::symlink(target, &disk)?;
-            disk.symlink_metadata().inspect_err(|_| {
-                let _ = fs::remove_file(&disk);
+            let target = w.read.time(on, || {
+                futures::executor::block_on(store.read_symlink(&e.path, id))
+            })?;
+            w.write.time(on, || -> Result<fs::Metadata, BoxError> {
+                std::os::unix::fs::symlink(target, &disk)?;
+                Ok(disk.symlink_metadata().inspect_err(|_| {
+                    let _ = fs::remove_file(&disk);
+                })?)
             })?
         }
         _ => unreachable!("checked in collect"),
@@ -170,28 +230,33 @@ fn write_one(store: &Store, wc: &Path, e: &Entry) -> Result<(i64, u64), BoxError
 }
 
 #[cfg(not(unix))]
-fn write_one(_: &Store, _: &Path, _: &Entry) -> Result<(i64, u64), BoxError> {
+fn write_one(_: &Store, _: &mut Worker, _: &Path, _: &Entry) -> Result<(i64, u64), BoxError> {
     Err("not a Unix platform".into())
 }
 
-/// Run `f` on each item with `threads` threads. Stop at the first error.
-fn par_each<T: Sync, R: Send>(
+/// Run `f` on each item with `threads` threads, each with its own state
+/// from `init`. Stop at the first error. Return the results in item order
+/// and the state of each thread.
+fn par_each<T: Sync, S: Send, R: Send>(
     items: &[T],
     threads: usize,
-    f: impl Fn(&T) -> Result<R, BoxError> + Sync,
-) -> Result<Vec<R>, BoxError> {
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, &T) -> Result<R, BoxError> + Sync,
+) -> Result<(Vec<R>, Vec<S>), BoxError> {
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let first_err: Mutex<Option<BoxError>> = Mutex::new(None);
     let out: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
+    let states: Mutex<Vec<S>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..threads.min(items.len()) {
             s.spawn(|| {
+                let mut state = init();
                 let mut mine = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(i) else { break };
-                    match f(item) {
+                    match f(&mut state, item) {
                         Ok(r) => mine.push((i, r)),
                         Err(e) => {
                             stop.store(true, Ordering::Relaxed);
@@ -201,6 +266,7 @@ fn par_each<T: Sync, R: Send>(
                     }
                 }
                 out.lock().unwrap().extend(mine);
+                states.lock().unwrap().push(state);
             });
         }
     });
@@ -209,7 +275,54 @@ fn par_each<T: Sync, R: Send>(
     }
     let mut out = out.into_inner().unwrap();
     out.sort_unstable_by_key(|(i, _)| *i);
-    Ok(out.into_iter().map(|(_, r)| r).collect())
+    Ok((
+        out.into_iter().map(|(_, r)| r).collect(),
+        states.into_inner().unwrap(),
+    ))
+}
+
+fn secs(d: Duration) -> f64 {
+    (d.as_secs_f64() * 100.0).round() / 100.0
+}
+
+/// One line per writer thread, then the sums. `wait` is read wall time
+/// minus read CPU time: the time a read waits for a lock or for I/O.
+fn report(workers: &[Worker]) {
+    let mut sum = (0, Span::default(), Span::default(), Duration::ZERO);
+    for (i, w) in workers.iter().enumerate() {
+        let total = w.started.elapsed();
+        let other = total.saturating_sub(w.read.wall + w.write.wall);
+        eprintln!(
+            "profile: thread {i}: {} files, read {} s (cpu {}, wait {}), write {} s (cpu {}), \
+             other {} s, total {} s",
+            w.files,
+            secs(w.read.wall),
+            secs(w.read.cpu),
+            secs(w.read.wall.saturating_sub(w.read.cpu)),
+            secs(w.write.wall),
+            secs(w.write.cpu),
+            secs(other),
+            secs(total)
+        );
+        sum.0 += w.files;
+        sum.1.wall += w.read.wall;
+        sum.1.cpu += w.read.cpu;
+        sum.2.wall += w.write.wall;
+        sum.2.cpu += w.write.cpu;
+        sum.3 += total;
+    }
+    eprintln!(
+        "profile: all {} threads: {} files, read {} s (cpu {}, wait {}), write {} s (cpu {}), \
+         thread time {} s",
+        workers.len(),
+        sum.0,
+        secs(sum.1.wall),
+        secs(sum.1.cpu),
+        secs(sum.1.wall.saturating_sub(sum.1.cpu)),
+        secs(sum.2.wall),
+        secs(sum.2.cpu),
+        secs(sum.3)
+    );
 }
 
 /// Create the parent directories of `entries`, then the files, with
@@ -242,20 +355,47 @@ fn write_all(
         let p = p.as_internal_file_string().to_string();
         move |e: BoxError| -> BoxError { format!("{p}: {e}").into() }
     };
+    let on = profile();
+    let t = Instant::now();
     for dirs in levels.values() {
         let dirs: Vec<&RepoPath> = dirs.iter().copied().collect();
-        par_each(&dirs, threads, |d| {
-            let disk = d.to_fs_path(wc)?;
-            fs::create_dir(&disk).map_err(|e| at(d)(e.into()))?;
-            top(d, disk);
-            Ok(())
-        })?;
+        par_each(
+            &dirs,
+            threads,
+            || (),
+            |(), d| {
+                let disk = d.to_fs_path(wc)?;
+                fs::create_dir(&disk).map_err(|e| at(d)(e.into()))?;
+                top(d, disk);
+                Ok(())
+            },
+        )?;
     }
-    par_each(entries, threads, |e| {
-        let r = write_one(store, wc, e).map_err(at(&e.path))?;
-        top(&e.path, e.path.to_fs_path_unchecked(wc));
-        Ok(r)
-    })
+    if on {
+        eprintln!("profile: directories {} s", secs(t.elapsed()));
+    }
+    let t = Instant::now();
+    let (written, workers) = par_each(
+        entries,
+        threads,
+        || Worker {
+            on,
+            started: Instant::now(),
+            files: 0,
+            read: Span::default(),
+            write: Span::default(),
+        },
+        |w, e| {
+            let r = write_one(store, w, wc, e).map_err(at(&e.path))?;
+            top(&e.path, e.path.to_fs_path_unchecked(wc));
+            Ok(r)
+        },
+    )?;
+    if on {
+        eprintln!("profile: files {} s, {threads} threads", secs(t.elapsed()));
+        report(&workers);
+    }
+    Ok(written)
 }
 
 /// Remove the top-level entries that `write_all` made.
