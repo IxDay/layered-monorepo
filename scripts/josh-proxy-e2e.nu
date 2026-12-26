@@ -175,6 +175,8 @@ def cases [work: path, proxy: string, upstream: string, mono: path, large_layer,
   let errors = ^layer --repo $mono check | complete | get stdout | lines | where ($it | str starts-with E)
   print $"check on mono: ($errors | length) errors"
 
+  remapped $work $proxy $mono
+
   title "Size: layer clone vs full clone"
   mut rows = [(size-row $work $"($upstream)/mono.git" fixture full "")]
   for l in [core platform product] {
@@ -189,6 +191,50 @@ def cases [work: path, proxy: string, upstream: string, mono: path, large_layer,
     $rows = $rows | append (size-row $work $"($proxy)/large.git($f).git" large $"($large_layer) again" $f)
   }
   print ($rows | table --expand)
+}
+
+# Stop the script if the last monorepo commit does not change exactly `paths`.
+def expect-landed [mono: path, paths: list<string>] {
+  let got = ^git -C $mono show --name-only --format= main | lines | compact --empty | sort
+  if $got != ($paths | sort) {
+    error make {msg: $"expected ($paths | str join ', ') in the last monorepo commit, got ($got | str join ', ')"}
+  }
+}
+
+# Remapped clone (spec §4.6): product's own files at the root.
+def remapped [work: path, proxy: string, mono: path] {
+  title "R1 plain git clone of product with the --remap filter, layer setup --remap"
+  let filter = ^layer --repo $mono josh-filter --remap product | str trim
+  print $"filter: ($filter)"
+  let clone = $work | path join product-remap
+  ^git clone -q $"($proxy)/mono.git($filter).git" $clone
+  cd $clone
+  ^git ls-files
+  ^layer setup --remap product
+
+  title "R2 edit own main.txt and included platform/server.txt, push"
+  write main.txt 'product main v2'
+  write platform/server.txt 'server v4'
+  push "product: main+platform"
+  landed $mono
+  expect-landed $mono [platform/server.txt product/main.txt]
+
+  title "R3 edit read-only core/LICENSE: the pre-commit hook refuses (clone path)"
+  write core/LICENSE 'license r3'
+  push "product: edit core"
+  if (^git -C $mono show --format=%s -s main) != "product: main+platform" {
+    error make {msg: "R3: the refused commit reached the monorepo"}
+  }
+  ^git reset -q --hard HEAD
+
+  # The pusher (LAYER_OWNERS of the server) does not own product, so E10
+  # refuses the push; its lines show the repo paths the clone paths map to.
+  title "R4 layer override with a clone path; pre-receive E10 names the repo paths"
+  ^layer override core/conf.d/10-core.conf
+  write .layer/tree/core/conf.d/10-core.conf 'core=product'
+  push "product: override 10-core.conf"
+  expect-landed $mono [platform/server.txt product/main.txt]
+  ^git reset -q --hard origin/main
 }
 
 def size-row [work: path, url: string, repo: string, what: string, filter: string] {
