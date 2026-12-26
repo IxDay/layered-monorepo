@@ -16,7 +16,7 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap]`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap] [--from <workspace>]`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. Remap: `layer::remap::Remap` (`src/remap.rs`), also pure. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
 | Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 35 tests). All run in `mise run ci`. |
@@ -717,3 +717,33 @@ Left: the first check-out (file writes) and the full builds of §7.6.
 Watchman picks the closest directory with a `.watchmanconfig` or a
 `.git` as its root, so a workspace inside another checkout makes it
 watch that whole checkout (`docs/phase4.md` §4, question 6).
+
+### 7.8 First check-out from a clone, 2026-12-26
+
+The first check-out writes each view file (§7.3 item 1). `jj layer-add
+<dest> --from <workspace>` skips the writes when a clean layer workspace
+of the same layer exists: it clones the files of the source with one
+`clonefile(2)` call per top-level directory (APFS, macOS), copies the
+source's tree state, repo tree and view, and checks out a new `@` on
+the parents of the source `@`. The file states keep mtime and size, and
+the clone keeps both, so jj writes no file and the next `status` is
+clean. A source with changes or refused edits, another volume, or
+another platform gives the normal check-out. Design, checks and the
+spike: `docs/phase4.md` §3.2.
+
+`scripts/jj-scale.nu --clone-from` times the step after the first
+check-out. All scripted commits keep the Git tree IDs of §7.6. Wall s /
+CPU s, load average 40-70:
+
+| Step | 100k, view 42k | 1M, view 385k |
+|---|---|---|
+| `new main` (first check-out) | 10.9 / 8.7 | 91.2 / 79.2 |
+| `layer-add ws2 --from ws` | 1.48 / 0.76 | 11.8 / 9.9 |
+| first `status` in `ws2` | 4.71 / 0.29 | 2.97 / 5.11 |
+
+Result: 7-8x less wall time and 8-11x less CPU than the first check-out,
+and no new data blocks on disk. At 1M, the snapshot of the source (a
+stat of 385k files) is most of what is left; watchman (§7.7) removes
+it. jj 0.48 writes the files of a check-out on one thread, so a
+parallel writer upstream would help the fallback path
+(`docs/phase4.md` §3.3).

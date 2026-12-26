@@ -471,7 +471,7 @@ fn patch_limit() -> usize {
 
 /// `JJ_LAYER_VERIFY_VIEW=1`: also run the full build after each
 /// incremental one and fail if the results differ. The tests set it.
-fn verify() -> bool {
+pub(crate) fn verify() -> bool {
     std::env::var_os("JJ_LAYER_VERIFY_VIEW").is_some_and(|v| v == "1")
 }
 
@@ -853,6 +853,37 @@ impl LayerWorkingCopy {
         Ok(())
     }
 
+    /// The view is exact and the disk at the last snapshot equals it (no
+    /// refused edits).
+    pub(crate) fn disk_is_view(&self) -> bool {
+        self.exact_view().is_some_and(|v| same(v, self.disk()))
+    }
+
+    /// Same operation, repo tree, view and disk.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        self.state.op == other.state.op
+            && same(&self.repo_tree, &other.repo_tree)
+            && same(&self.view, &other.view)
+            && same(self.disk(), other.disk())
+    }
+
+    /// Run `f` with the working-copy lock held, on the state read after
+    /// taking the lock.
+    pub(crate) fn with_lock<T>(
+        &self,
+        f: impl FnOnce(&Self) -> T,
+    ) -> Result<T, WorkingCopyStateError> {
+        let _lock = FileLock::lock(self.state_path.join("working_copy.lock"))
+            .map_err(|e| err("lock working copy", e))?;
+        let wc = Self::open(
+            self.store.clone(),
+            self.wc_path.clone(),
+            self.state_path.clone(),
+            self.settings.clone(),
+        )?;
+        Ok(f(&wc))
+    }
+
     fn settings(s: &UserSettings) -> Result<TreeStateSettings, WorkingCopyStateError> {
         TreeStateSettings::try_from_user_settings(s).map_err(|e| err("tree state settings", e))
     }
@@ -930,6 +961,22 @@ impl WorkingCopy for LayerWorkingCopy {
             _lock: lock,
         }))
     }
+}
+
+/// Give the new working copy in `state_path` the tree state, repo tree and
+/// view of `src`, after a clone of its files. Its operation and workspace
+/// stay. The file states hold mtime and size, which a clone keeps.
+pub(crate) fn adopt_state(
+    src: &LayerWorkingCopy,
+    state_path: &std::path::Path,
+) -> Result<(), WorkingCopyStateError> {
+    let tmp = state_path.join("tree_state.tmp");
+    fs::copy(src.state_path.join("tree_state"), &tmp).map_err(|e| err("copy tree_state", e))?;
+    fs::rename(&tmp, state_path.join("tree_state")).map_err(|e| err("copy tree_state", e))?;
+    let mut state = LayerState::load(state_path)?;
+    state.tree = src.state.tree.clone();
+    state.view = src.state.view.clone();
+    state.save(state_path)
 }
 
 /// Builds layer working copies. `layer` is set only to init a new one.

@@ -1,6 +1,7 @@
 //! `jj` with a `layer` working copy: a workspace shows the model B view of
 //! one layer (spec §4.3). Built like jj's `cli/examples/custom-working-copy`.
 
+mod clone;
 mod cmd;
 mod wc;
 
@@ -21,12 +22,20 @@ enum LayerCommand {
     LayerAdd {
         /// Where to create the workspace
         destination: String,
-        /// Layer ID, for example `product`
-        layer: String,
+        /// Layer ID, for example `product`. Default with `--from`: the
+        /// layer of the source
+        #[arg(required_unless_present = "from")]
+        layer: Option<String>,
         /// Show the layer's own directory at the workspace root, and each
         /// included layer at its layer ID (spec §4.6)
         #[arg(long)]
         remap: bool,
+        /// Clone the files of this layer workspace (APFS `clonefile`) and
+        /// check out a new commit on the parents of its `@`. Falls back to
+        /// a normal check-out if the source has changes or refused edits,
+        /// or is on another volume
+        #[arg(long, value_name = "WORKSPACE")]
+        from: Option<String>,
     },
     /// Copy a lower file into the current layer as an override (or slot
     /// fill), in the working-copy commit
@@ -73,7 +82,8 @@ async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<
             destination,
             layer,
             remap,
-        } => layer_add(ui, command, destination, layer, remap).await,
+            from,
+        } => layer_add(ui, command, destination, layer, remap, from).await,
         LayerCommand::LayerOverride { path } => {
             cmd::explicit(ui, command, &path, Op::Override).await
         }
@@ -90,16 +100,21 @@ async fn layer_add(
     ui: &mut Ui,
     command: &CommandHelper,
     destination: String,
-    layer: String,
+    layer: Option<String>,
     remap: bool,
+    from: Option<String>,
 ) -> Result<(), CommandError> {
-    let old = command.workspace_helper(ui).await?;
     let dest = command.cwd().join(&destination);
     let name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| user_error("bad destination"))?
         .to_string();
+    if let Some(from) = from {
+        return clone::layer_add_from(ui, command, &dest, &name, layer, remap, &from).await;
+    }
+    let layer = layer.expect("clap requires a layer without --from");
+    let old = command.workspace_helper(ui).await?;
     // Refuse an unknown layer before anything is created.
     let commit = old
         .get_wc_commit()
