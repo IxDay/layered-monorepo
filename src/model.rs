@@ -732,7 +732,9 @@ impl Repo {
         diags
     }
 
-    /// Josh filter for the closure of a layer (spec §3.1). With `overlay`,
+    /// Josh filter for the closure of a layer (spec §3.1). Without `overlay`,
+    /// each part keeps the `.layer/` of its layer, as a sparse checkout does.
+    /// With `overlay`, every `.layer/` is hidden, and
     /// contributed paths are cut from their owner and mapped from
     /// `.layer/tree/`, so each output path has one source. E6 goes to `diags`.
     /// With `remap`, the own directory of `id` goes to the root (spec §4.6);
@@ -767,9 +769,10 @@ impl Repo {
         let mut parts = Vec::new();
         for lid in self.closure(id) {
             let pre = prefix(josh_path(lid)?);
-            // Spec §3.3: a model A clone of L can edit L's own `.layer/`.
+            // Spec §3.3: a model A clone of L can edit the `.layer/` of each
+            // writable layer; read-only ones show for the view and E9.
             let mut excl = Vec::new();
-            if overlay || lid != id {
+            if overlay {
                 excl.push(format!("::{pre}.layer/"));
             }
             for n in self.layers.keys() {
