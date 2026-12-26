@@ -74,3 +74,29 @@ Draft:
 > does not need to run the binary again.
 
 Workaround today: run the same binary again. All arguments pass through.
+
+## 4. Parallel file writes in `TreeState::check_out`
+
+Not a limit of the layer working copy, but its largest remaining cost:
+a first check-out writes one file per view file. At 1M files (a view of
+385k files) it takes 90-230 s wall (`docs/jj.md` §7). jj-lib 0.48 reads
+the file contents concurrently, then creates every file in turn on one
+thread.
+
+Draft:
+
+> On a large sparse or custom working copy, the first check-out is bound
+> by file creation, which jj-lib 0.48 does on one thread. A micro-benchmark
+> on APFS (40k files, sizes from a real tree) wrote 2.8-7.8x faster with
+> 4-12 threads; the gain flattens at about 8 threads. That benchmark ran
+> in a shell, so the numbers are an upper bound.
+>
+> Request: create files on a bounded thread pool in `check_out` (and
+> `reset`), after the directories exist. The file states are already
+> collected per path, so the order of writes does not change the result.
+> We can measure a patch on our 1M-file test repo
+> (`scripts/jj-scale.nu`).
+
+Workaround today: `jj layer-add --from <workspace>` clones a clean
+workspace with `clonefile(2)` on macOS (7-8x faster, `docs/jj.md` §7.8).
+Linux has no directory clone, so it still pays the full cost.
