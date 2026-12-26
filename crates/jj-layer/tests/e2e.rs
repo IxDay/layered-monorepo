@@ -2269,3 +2269,104 @@ fn layer_commands_follow_layer_switch() {
     );
     ws.assert_disk_is_remapped_view("product");
 }
+
+#[test]
+fn remap_layer_rebase_refuses_an_own_dir_that_holds_an_included_layer() {
+    // `app` includes `app/lib/vendor`, a layer inside its own directory
+    // `app/lib`. The remap shows `app/lib` at `lib`, but the vendor files
+    // at `app/lib/vendor`: `layer-rebase lib` must not select them.
+    let ws = Ws::new("product");
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", "main", "-m", "nested layer"]);
+    for (path, content) in [
+        ("app/LAYER.toml", "include = [\"app/lib/vendor\"]"),
+        ("app/lib/main.txt", "app main"),
+        ("app/lib/vendor/LAYER.toml", "include = []"),
+        ("app/lib/vendor/v.txt", "v1"),
+    ] {
+        fs::create_dir_all(mono.join(path).parent().unwrap()).unwrap();
+        fs::write(mono.join(path), format!("{content}\n")).unwrap();
+    }
+    let nested = ws.id(&mono, "@");
+    ws.ok(&mono, &["layer-add", "../ws2", "app", "--remap"]);
+    let ws2 = ws.tmp.path().join("ws2");
+    ws.ok(&ws2, &["new", &nested]);
+    assert_eq!(
+        fs::read_to_string(ws2.join("lib/main.txt")).unwrap(),
+        "app main\n"
+    );
+    // A whiteout by app of a vendor file, made stale by a vendor change.
+    ws.ok(&ws2, &["layer-whiteout", "app/lib/vendor/v.txt"]);
+    ws.ok(&ws2, &["commit", "-m", "app whiteout"]);
+    let whiteout = ws.id(&ws2, "@-");
+    ws.ok(&mono, &["new", &whiteout, "-m", "vendor change"]);
+    fs::write(mono.join("app/lib/vendor/v.txt"), "v2\n").unwrap();
+    let change = ws.id(&mono, "@");
+    ws.ok(&mono, &["new"]);
+    ws.ok(&ws2, &["new", &change]);
+    let contrib = || {
+        ws.ok(
+            &ws2,
+            &[
+                "file",
+                "show",
+                "-r",
+                "@",
+                "root-file:app/.layer/contrib.toml",
+            ],
+        )
+    };
+    let before = contrib();
+
+    let out = ws.jj(&ws2, &["layer-rebase", "--accept", "lib"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("lib is the directory app/lib of layer app, but layer app/lib/vendor in it"),
+        "{err}"
+    );
+    assert_eq!(contrib(), before);
+    // The vendor directory itself selects the whiteout.
+    let out = ws.jj(&ws2, &["layer-rebase", "--accept", "app/lib/vendor"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(
+        status.contains("accepted\tapp/lib/vendor/v.txt"),
+        "{status}"
+    );
+    assert_ne!(contrib(), before);
+    // `layer-log` maps its paths the same way.
+    let out = ws.jj(&ws2, &["layer-log", "--", "lib"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("but layer app/lib/vendor in it"), "{err}");
+}
+
+#[test]
+fn remap_layer_log_maps_view_paths_from_a_subdirectory() {
+    let ws = Ws::remapped("product");
+    let mono = ws.mono();
+    for (path, msg) in [
+        ("product/main.txt", "touch product"),
+        ("core/LICENSE", "touch core"),
+    ] {
+        fs::write(mono.join(path), "changed\n").unwrap();
+        ws.ok(&mono, &["commit", "-m", msg]);
+    }
+    let template = &["--no-graph", "-T", "description.first_line() ++ \"\\n\""];
+    let log = |cwd: &Path, paths: &[&str]| {
+        ws.ok(
+            cwd,
+            &[&["layer-log"][..], template, &["--"], paths].concat(),
+        )
+    };
+    // `main.txt` is `product/main.txt`; an included path keeps its path.
+    assert_eq!(
+        log(&ws.dir(), &["main.txt"]),
+        "touch product\nfixture: initial layers\n"
+    );
+    assert_eq!(
+        log(&ws.dir().join("core"), &["LICENSE"]),
+        "touch core\nfixture: initial layers\n"
+    );
+}
