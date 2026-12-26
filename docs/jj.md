@@ -19,7 +19,7 @@ are in §5.
 | Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
-| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 26 tests). Both run in `mise run ci`. |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 28 tests). Both run in `mise run ci`. |
 
 To repeat:
 
@@ -249,11 +249,18 @@ jj API surface used:
    plus the labels. Limit: when the view tree has fewer terms than the
    repo tree (two or more unrelated conflicts in the repo, and the view
    shows only part of them), an edit that keeps markers fails. A
-   resolution works. `jj layer-override` and `jj layer-whiteout` read the
-   tree the same way, but do not check for metadata conflicts yet.
+   resolution works. `jj layer-override`, `jj layer-whiteout` and
+   `jj layer-restore` read the tree the same way. Each one refuses a
+   metadata conflict in the closure (`check_metadata`) before it writes,
+   so a rewrite of a conflicted `contrib.toml` cannot start from an empty
+   file. `jj layer-override` of a conflicted file is a user error:
+   resolve the conflict first. `jj layer-restore` does not restore a
+   conflicted view path.
    Tests: `conflict_in_a_contribution_shows_with_markers_and_resolves`,
    `conflicted_contrib_toml_refuses_the_view`,
-   `conflict_outside_the_closure_does_not_change_the_view`.
+   `conflict_outside_the_closure_does_not_change_the_view`,
+   `layer_override_of_a_conflicted_file_is_refused`,
+   `layer_commands_refuse_a_conflicted_contrib_toml`.
 3. **Explicit override and whiteout from the view: DONE (2026-12-26).**
    The view hides `.layer/`, so a user cannot fork or hide a read-only
    file with an edit. `jj layer-override <path>` and

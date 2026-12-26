@@ -861,3 +861,51 @@ fn layer_log_shows_only_commits_of_the_closure() {
     let out = ws.jj(&mono, &["layer-log"]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn layer_override_of_a_conflicted_file_is_refused() {
+    let ws = Ws::new("product");
+    let path = "core/conf.d/10-core.conf";
+    let b = ws.conflict(&[(path, "core=A", "core=B")]);
+    ws.ok(&ws.dir(), &["new", &b]);
+    let out = ws.jj(&ws.dir(), &["layer-override", path]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("resolve the conflict first"), "{err}");
+    assert!(ws.summary().is_empty());
+    assert_eq!(ws.conflicts(), [path]);
+}
+
+#[test]
+fn layer_commands_refuse_a_conflicted_contrib_toml() {
+    let ws = Ws::new("product");
+    let contrib = "product/.layer/contrib.toml";
+    let old = ws.show(contrib);
+    let with = |path: &str| format!("{old}\n[[whiteout]]\npath = \"{path}\"\nbase = \"x\"");
+    let b = ws.conflict(&[(
+        contrib,
+        &with("core/conf.d/10-core.conf"),
+        &with("core/config.yaml"),
+    )]);
+    // The view cannot show `@`; the commands run without a snapshot.
+    let skip = "--ignore-working-copy";
+    ws.ok(&ws.dir(), &[skip, "new", &b]);
+    for args in [
+        &[skip, "layer-whiteout", "core/config.yaml"][..],
+        &[skip, "layer-override", "core/conf.d/10-core.conf"],
+        &[skip, "layer-restore"],
+    ] {
+        let out = ws.jj(&ws.dir(), args);
+        assert_eq!(out.status.code(), Some(1), "jj {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("product/.layer/contrib.toml has a conflict"),
+            "jj {args:?}: {err}"
+        );
+    }
+    // `@` is not rewritten: the conflict is still there.
+    let diff = ws.ok(&ws.dir(), &[skip, "diff", "--summary"]);
+    assert_eq!(diff, "");
+    let list = ws.ok(&ws.dir(), &[skip, "resolve", "--list"]);
+    assert!(list.starts_with(contrib), "{list}");
+}
