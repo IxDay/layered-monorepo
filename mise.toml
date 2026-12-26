@@ -69,6 +69,6 @@ description = "jj-layer e2e tests with fsmonitor.backend = watchman (docs/phase4
 run = "nu scripts/e2e-watchman.nu"
 
 [tasks.cross-client]
-description = "Phase 1, Josh and jj clients agree on the fixture (docs/clients.md): [work] [--port N]"
+description = "Phase 1, Josh and jj clients agree on the fixture (docs/clients.md): [work] [--port N] [--only L,...]"
 depends = ["release"]
 run = "nu scripts/cross-client.nu"
