@@ -23,26 +23,28 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{AsyncReadExt as _, StreamExt as _};
-use jj_lib::backend::{CopyId, MergedTreeValue, TreeId, TreeValue};
+use jj_lib::backend::{CopyId, FileId, MergedTreeValue, TreeId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::local_working_copy::{TreeState, TreeStateSettings};
 use jj_lib::lock::FileLock;
-use jj_lib::matchers::{EverythingMatcher, Matcher};
+use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
-use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::working_copy::{
     CheckoutError, CheckoutStats, LockedWorkingCopy, ResetError, SnapshotError, SnapshotOptions,
     SnapshotStats, UntrackedReason, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
 };
-use layer::model::{Blobs, Diag, Kind, ROOT, Repo, is_reserved, layer_file_id};
+use layer::model::{
+    Blobs, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, is_reserved, layer_file_id, prefix,
+};
 use layer::remap::Remap;
 use layer::writeback::{Change, RepoChange, tree_path, write_back};
 
@@ -243,12 +245,65 @@ fn model_reads(path: &str) -> bool {
         || path.contains("/.layer/tree/")
 }
 
-pub(crate) async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
+async fn read_blob(store: &Store, path: &RepoPath, id: &FileId) -> Result<Vec<u8>, BoxError> {
+    let mut buf = Vec::new();
+    store
+        .read_file(path, id)
+        .await?
+        .read_to_end(&mut buf)
+        .await?;
+    Ok(buf)
+}
+
+/// The include closure of `layer` in `tree`, as `Repo::closure` computes
+/// it, from the `LAYER.toml` files of the closure only.
+async fn closure_ids(tree: &MergedTree, layer: &str) -> Result<BTreeSet<String>, BoxError> {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![layer.to_string()];
+    while let Some(id) = todo.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        // Not a layer: a reserved path, or not a valid path.
+        let file = format!("{}{LAYER_FILE}", prefix(&id));
+        if layer_file_id(&file).as_deref() != Some(id.as_str()) {
+            continue;
+        }
+        let Ok(path) = RepoPathBuf::from_internal_string(&file) else {
+            continue;
+        };
+        let cfg = match tree.path_value(&path).await?.into_resolved() {
+            Ok(Some(TreeValue::File { id, .. })) => {
+                LayerToml::parse(&read_blob(tree.store(), &path, &id).await?).unwrap_or_default()
+            }
+            // `Repo::load` fails on a symlink and reports E8 for a conflict.
+            Ok(Some(TreeValue::Symlink(_))) | Err(_) => LayerToml::default(),
+            Ok(_) => continue,
+        };
+        seen.insert(id);
+        todo.extend(cfg.include);
+    }
+    Ok(seen)
+}
+
+/// Read the part of a repo tree that the view of `layer` needs: the
+/// directories of the layers in its include closure. Nested layers and
+/// all files that the closure layers own or contribute to are in them.
+pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree, BoxError> {
     let store = tree.store();
+    let dirs = closure_ids(tree, layer)
+        .await?
+        .iter()
+        .map(|id| match id.as_str() {
+            ROOT => Ok(RepoPathBuf::root()),
+            _ => repo_path(id),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let matcher = PrefixMatcher::new(&dirs);
     let mut values = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
     let mut blobs = HashMap::new();
-    let mut entries = tree.entries();
+    let mut entries = tree.entries_matching(&matcher);
     while let Some((path, value)) = entries.next().await {
         let p = path.as_internal_file_string().to_string();
         let v = match value?.into_resolved() {
@@ -262,13 +317,7 @@ pub(crate) async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
         if let TreeValue::File { id, .. } = &v
             && model_reads(&p)
         {
-            let mut buf = Vec::new();
-            store
-                .read_file(&path, id)
-                .await?
-                .read_to_end(&mut buf)
-                .await?;
-            blobs.insert(id.hex(), buf);
+            blobs.insert(id.hex(), read_blob(store, &path, id).await?);
         }
         values.insert(p, v);
     }
@@ -277,6 +326,38 @@ pub(crate) async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
         conflicts,
         blobs,
     })
+}
+
+impl RepoTree {
+    /// Apply repo changes in place: the tree after a write-back, without a
+    /// second read.
+    async fn apply(
+        &mut self,
+        store: &Store,
+        changes: Vec<(String, MergedTreeValue)>,
+    ) -> Result<(), BoxError> {
+        for (p, value) in changes {
+            self.values.remove(&p);
+            self.conflicts.remove(&p);
+            match value.into_resolved() {
+                Ok(None) => {}
+                Ok(Some(v)) => {
+                    if let TreeValue::File { id, .. } = &v
+                        && model_reads(&p)
+                        && !self.blobs.contains_key(&id.hex())
+                    {
+                        let blob = read_blob(store, &repo_path(&p)?, id).await?;
+                        self.blobs.insert(id.hex(), blob);
+                    }
+                    self.values.insert(p, v);
+                }
+                Err(conflict) => {
+                    self.conflicts.insert(p, conflict);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn load_repo(rt: &mut RepoTree) -> Result<Repo, BoxError> {
@@ -371,9 +452,19 @@ pub(crate) async fn view_tree(
     layer: &str,
     remap: bool,
 ) -> Result<MergedTree, BoxError> {
-    let mut rt = read_tree(tree).await?;
-    let repo = load_repo(&mut rt)?;
-    check_metadata(&repo, &rt, layer)?;
+    let mut rt = read_tree(tree, layer).await?;
+    view_of(&mut rt, tree, layer, remap).await
+}
+
+/// `view_tree` from `rt`, the part of `tree` that `read_tree` reads.
+async fn view_of(
+    rt: &mut RepoTree,
+    tree: &MergedTree,
+    layer: &str,
+    remap: bool,
+) -> Result<MergedTree, BoxError> {
+    let repo = load_repo(rt)?;
+    check_metadata(&repo, rt, layer)?;
     let map = path_map(&repo, layer, remap)?;
     let view = repo.view(layer, &mut Vec::new());
     let store = tree.store();
@@ -403,8 +494,7 @@ pub(crate) async fn view_tree(
 
 /// Whether the repo tree has a layer with this ID.
 pub async fn has_layer(tree: &MergedTree, layer: &str) -> Result<bool, BoxError> {
-    let mut rt = read_tree(tree).await?;
-    Ok(load_repo(&mut rt)?.layers.contains_key(layer))
+    Ok(closure_ids(tree, layer).await?.contains(layer))
 }
 
 pub(crate) fn repo_path(p: &str) -> Result<RepoPathBuf, BoxError> {
@@ -637,6 +727,8 @@ struct Mapped {
     refused: Vec<Diag>,
     /// Disk value of each view path whose edit is not in `tree`.
     kept: Vec<(RepoPathBuf, MergedTreeValue)>,
+    /// The repo changes in `tree`.
+    applied: Vec<(String, MergedTreeValue)>,
 }
 
 impl LockedLayerWorkingCopy {
@@ -646,11 +738,11 @@ impl LockedLayerWorkingCopy {
     /// path with no repo view path is refused (E1).
     async fn write_back(
         &mut self,
+        rt: &mut RepoTree,
         view: &MergedTree,
         disk: &MergedTree,
     ) -> Result<Mapped, BoxError> {
-        let mut rt = read_tree(&self.wc.repo_tree).await?;
-        let repo = load_repo(&mut rt)?;
+        let repo = load_repo(rt)?;
         let layer = self.wc.state.layer.clone();
         let remap = path_map(&repo, &layer, self.wc.state.remap)?;
 
@@ -687,7 +779,7 @@ impl LockedLayerWorkingCopy {
         let map = |changes: &BTreeMap<String, Change>, rt: &mut RepoTree| {
             write_back(&repo, &layer, changes, rt).map_err(|e| other(e.to_string()))
         };
-        let mut plan = map(&changes, &mut rt)?;
+        let mut plan = map(&changes, rt)?;
         let mut refused = std::mem::take(&mut plan.refused);
         let mut kept: BTreeSet<String> = refused.iter().map(|d| d.path.clone()).collect();
         if !refused.is_empty() {
@@ -698,7 +790,7 @@ impl LockedLayerWorkingCopy {
                 .filter(|(p, _)| !kept.contains(*p))
                 .map(|(p, c)| (p.clone(), c.clone()))
                 .collect();
-            plan = map(&allowed, &mut rt)?;
+            plan = map(&allowed, rt)?;
             if !plan.refused.is_empty() || !kept.iter().all(|p| changes.contains_key(p)) {
                 // Not a clean split: keep all edits out of the commit.
                 refused.append(&mut plan.refused);
@@ -707,6 +799,7 @@ impl LockedLayerWorkingCopy {
             }
         }
 
+        let mut applied = Vec::new();
         let mut builder = MergedTreeBuilder::new(self.wc.repo_tree.clone());
         for (path, change) in plan.changes {
             let rp = repo_path(&path)?;
@@ -722,6 +815,7 @@ impl LockedLayerWorkingCopy {
                 }
                 RepoChange::Delete => Merge::absent(),
             };
+            applied.push((path, value.clone()));
             set_value(&mut builder, rp, value)?;
         }
         // Report and keep refused edits at their view paths.
@@ -742,6 +836,7 @@ impl LockedLayerWorkingCopy {
             tree: builder.write_tree().await?,
             refused,
             kept,
+            applied,
         })
     }
 
@@ -815,11 +910,25 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         if same(&view, &disk) {
             return Ok((self.wc.repo_tree.clone(), stats));
         }
-        let mapped = self.write_back(&view, &disk).await.map_err(snap_err)?;
+        let (layer, remap) = (self.wc.state.layer.clone(), self.wc.state.remap);
+        let mut rt = read_tree(&self.wc.repo_tree, &layer)
+            .await
+            .map_err(snap_err)?;
+        let mut mapped = self
+            .write_back(&mut rt, &view, &disk)
+            .await
+            .map_err(snap_err)?;
+        let applied = std::mem::take(&mut mapped.applied);
         let new_view = if same(&mapped.tree, &self.wc.repo_tree) {
             view
+        } else if applied.iter().any(|(p, _)| layer_file_id(p).is_some()) {
+            // A new closure can need other directories: read again.
+            view_tree(&mapped.tree, &layer, remap)
+                .await
+                .map_err(snap_err)?
         } else {
-            view_tree(&mapped.tree, &self.wc.state.layer, self.wc.state.remap)
+            rt.apply(&self.wc.store, applied).await.map_err(snap_err)?;
+            view_of(&mut rt, &mapped.tree, &layer, remap)
                 .await
                 .map_err(snap_err)?
         };

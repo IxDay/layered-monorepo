@@ -123,6 +123,13 @@ def main [
     let f = $ws | path join ($own | first)
     if not (open --raw $f | str ends-with "edit 1\n") or (open --raw $f | str contains "edit 100") { error make {msg: "disk is not the view of `one`"} }
 
+    # Git tree IDs of the scripted commits: equal outputs before and after
+    # a change of jj-layer give equal IDs (same seed, same edits).
+    let tree_of = {|rev|
+      let id = do { cd $ws; ^$env.JJ_LAYER_BIN log --no-graph -r $"description\(exact:\"($rev)\\n\"\)" -T commit_id }
+      ^git -C $gen rev-parse $"($id)^{tree}" | str trim
+    }
+    print $"trees: one (do $tree_of one), hundred (do $tree_of hundred)"
     print $"repo: ($n) files, ($layers) layers; layer ($layer): view ($view_files) files, ($on_disk) on disk; generated in ($secs_gen) s"
     print $"disk: gen (du-mb $gen) MB, mono/.jj (du-mb ($mono | path join .jj)) MB, ws (du-mb $ws) MB"
     print ($rows | select step secs cpu rss_mb)
