@@ -121,10 +121,26 @@ enum LayerCommand {
         /// View paths to show
         paths: Vec<String>,
     },
+    /// Print the content of view paths in the view of a revision
+    ///
+    /// `jj file show` takes repo paths: a commit is the full repo. This
+    /// command shows the view of the layer: an override shows its content,
+    /// a whited-out file is not in the view, and a conflict shows with
+    /// markers.
+    LayerFileShow {
+        /// The revision to show the view of (default: `@`)
+        #[arg(long, short)]
+        revision: Option<String>,
+        /// View paths to print
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
     /// Show `jj log` for the commits that touch the closure of the layer
     ///
     /// The revset is `files(<closure>)`, intersected with `-r` if given.
-    /// Other arguments go to `jj log`.
+    /// View paths after `--` limit the log to the commits that change
+    /// them: the owner's file and each contribution file of the closure
+    /// for that path. Other arguments go to `jj log`.
     LayerLog {
         /// Print the revset and exit, for example for a `revset-aliases`
         /// entry
@@ -177,6 +193,9 @@ async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<
             format,
         } => view::diff(ui, command, revision, from, to, &paths, &format).await,
         LayerCommand::LayerStatus { paths } => view::status(ui, command, &paths).await,
+        LayerCommand::LayerFileShow { revision, paths } => {
+            view::file_show(ui, command, revision, &paths).await
+        }
         // `cmd::log` reads the raw arguments, so `jj log` gets them as typed.
         LayerCommand::LayerLog { .. } => cmd::log(ui, command).await,
     }

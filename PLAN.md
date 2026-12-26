@@ -198,6 +198,14 @@ the conflicts of the view. In a remapped workspace, the directory of an
 included layer (for example `core`) is now a valid path argument. See
 `docs/jj.md` §5, item 6.
 
+Status 2026-12-26: `jj layer-file-show [-r REV] <path>...` prints the
+content of view paths in the view of a commit (overrides, whiteouts,
+conflicts with markers, remap). `jj layer-log -- <path>...` takes view
+paths: each maps to the owner's file and the `.layer/tree/` file of each
+closure layer for that path. `jj layer-diff` and `jj layer-status` show
+renames: the Git copy records of the commits, mapped to view paths. See
+`docs/jj.md` §5, items 6 and 8.
+
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
 - Store the active layer set in the operation log, as the jj "Sparse

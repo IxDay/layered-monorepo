@@ -802,11 +802,33 @@ impl Repo {
         Ok(format!(":[{}]", parts.join(",")))
     }
 
+    /// jj fileset of the repo paths that can give the view of `id` its
+    /// content at the repo view paths `targets` (files or directories):
+    /// each target, and its `.layer/tree/` path in each layer of the
+    /// closure. Intersect it with `closure_fileset`. An empty target is
+    /// the root: all paths.
+    pub fn target_fileset(&self, id: &str, targets: &[String]) -> String {
+        let mut terms = Vec::new();
+        for t in targets {
+            if t.is_empty() {
+                return "all()".to_string();
+            }
+            terms.push(quote(t));
+            for lid in self.closure(id) {
+                terms.push(quote(&format!("{}.layer/tree/{t}", prefix(lid))));
+            }
+        }
+        if terms.is_empty() {
+            "none()".to_string()
+        } else {
+            terms.join(" | ")
+        }
+    }
+
     /// jj fileset of the own files, `.layer/` and `LAYER.toml` of each layer
     /// in the closure of `id` (spec §3.1): each layer directory minus its
     /// nested layers. A nested layer of the closure is its own term.
     pub fn closure_fileset(&self, id: &str) -> String {
-        let quote = |p: &str| format!("root:\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""));
         let mut terms = Vec::new();
         for lid in self.closure(id) {
             let select = if lid == ROOT {
@@ -870,6 +892,11 @@ fn josh_path(path: &str) -> Result<&str> {
         anyhow::bail!("path {path:?} needs quoting in a Josh filter, not supported");
     }
     Ok(path)
+}
+
+/// A jj fileset pattern for one repo path (a file or a directory).
+fn quote(p: &str) -> String {
+    format!("root:\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 pub fn has_conflict_markers(content: &[u8]) -> bool {
