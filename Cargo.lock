@@ -2412,8 +2412,10 @@ dependencies = [
  "futures 0.3.34",
  "jj-cli",
  "jj-lib",
+ "jj-local-working-copy",
  "layer",
  "libc",
+ "prost",
  "tempfile",
  "toml",
 ]
