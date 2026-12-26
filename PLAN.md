@@ -192,8 +192,20 @@ mirrors; no josh-proxy. On the fixture (`scripts/audience-mirror-e2e.nu`):
 | A1 revocation of a layer | PASS: ref and objects leave the mirror |
 
 Go on the fixture. Costs: one store per audience, a serialized push-back
-(median 3.3-4.5 s per push on a loaded machine). Open: scale of the
-refresh, one branch only. See `docs/secret-layers.md` §8.
+(median 3.3-4.5 s per push on a loaded machine). See
+`docs/secret-layers.md` §8.
+
+Status 2026-12-26 (mirror hardening, §8.2, §8.4, §8.7 there):
+
+| Item | Result |
+|---|---|
+| Lock | Symlink lock with holder PID, start time, host and age; a waiter takes over a dead or timed-out holder. Push-back idempotent, keyed by the pushed commit. e2e K1-K4 PASS: a push-back killed after the upstream push is repaired by the next push. |
+| Branches | `main` and `release/*` by default (config), filtered per layer, push-back to the same upstream branch, branch deletion follows the upstream. e2e B1-B4 PASS. |
+| Refresh cost | Grows with the layers a push changes, not with history. Skip of unchanged layers: leaf commit at 100k/50 layers 1 `josh-filter` run instead of 50 (filter 2.3-3.0 s to 0.3-0.4 s); at 1M/200 a leaf commit refreshes in 3-7 s, a commit in a layer that all include in 43-45 s. Same mirror refs with and without the skip. |
+| Maintenance | `audience-mirror.nu gc`; e2e GC1 PASS (0 loose, 0 unreachable, 0 hidden after gc). |
+
+Open: one lock per upstream (throughput), one `josh-filter` process per
+changed layer, `layer acl` cost at 1M (1.4-3.5 s per refresh).
 
 - ~~Run `josh-proxy` in front of the fixture repo.~~ Done (Phase 2b).
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
