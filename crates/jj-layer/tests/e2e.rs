@@ -1118,3 +1118,110 @@ fn layer_add_from_keeps_the_sparse_patterns() {
         assert_eq!(files, ["product/LAYER.toml", "product/main.txt"]);
     }
 }
+
+const CORE_CONF: &str = "core/conf.d/10-core.conf";
+const PLATFORM_RW: &str = "include  = [\"core\"]\nowners   = [\"@platform-team\"]";
+
+/// After a refused edit at `CORE_CONF`, `@` makes `core` writable. The
+/// refused file must not reach a commit, on each later snapshot.
+fn assert_refused_edit_stays_out(ws: &Ws) {
+    for _ in 0..2 {
+        assert_eq!(ws.summary(), ["M platform/LAYER.toml"]);
+        assert_eq!(ws.show(CORE_CONF), "core=1");
+    }
+}
+
+#[test]
+fn refused_edit_stays_refused_after_a_layer_toml_edit_in_the_view() {
+    let ws = Ws::new("product");
+    ws.write(CORE_CONF, "core=2");
+    assert!(stderr_of(&ws, &["status"]).contains(B4_WARNING));
+    // `platform` is writable in this view: its `LAYER.toml` edit lands and
+    // makes `core` writable.
+    ws.write("platform/LAYER.toml", PLATFORM_RW);
+    let err = stderr_of(&ws, &["status"]);
+    assert!(err.contains(B4_WARNING), "{err}");
+    // The refused file did not change: it stays out of the commit, with a
+    // note that the rules allow it now.
+    let err = stderr_of(&ws, &["status"]);
+    assert!(
+        err.contains(&format!("  E9 {CORE_CONF}: {NOW_ALLOWED}\n")),
+        "{err}"
+    );
+    assert_refused_edit_stays_out(&ws);
+    assert_eq!(ws.read(CORE_CONF).unwrap(), "core=2");
+    // An edit after the warning is a new decision: it lands.
+    ws.write(CORE_CONF, "core=3");
+    assert_eq!(stderr_of(&ws, &["status"]), "");
+    assert_eq!(
+        ws.summary(),
+        [format!("M {CORE_CONF}"), "M platform/LAYER.toml".into()]
+    );
+    assert_eq!(ws.show(CORE_CONF), "core=3");
+    ws.assert_disk_is_view("product");
+}
+
+const NOW_ALLOWED: &str = "refused before, and the file did not change since. The rules allow \
+     the edit now: edit the file again to commit it, or run `jj layer-restore`";
+
+#[test]
+fn refused_edit_stays_refused_until_layer_restore() {
+    let ws = Ws::new("product");
+    ws.write(CORE_CONF, "core=2");
+    ws.write("platform/LAYER.toml", PLATFORM_RW);
+    assert!(stderr_of(&ws, &["status"]).contains(B4_WARNING));
+    assert!(stderr_of(&ws, &["status"]).contains(NOW_ALLOWED));
+    let err = stderr_of(&ws, &["layer-restore"]);
+    assert!(err.contains(&format!("Restored {CORE_CONF}")), "{err}");
+    assert_eq!(stderr_of(&ws, &["status"]), "");
+    // The same content again, after the restore: a new edit, so it lands.
+    ws.write(CORE_CONF, "core=2");
+    assert_eq!(stderr_of(&ws, &["status"]), "");
+    assert_eq!(ws.show(CORE_CONF), "core=2");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn refused_edit_does_not_land_after_a_layer_toml_change_from_a_full_workspace() {
+    let ws = Ws::new("product");
+    ws.write(CORE_CONF, "core=2");
+    assert!(stderr_of(&ws, &["status"]).contains(B4_WARNING));
+    // `mono` makes `core` writable in the `@` of the layer workspace.
+    let commit = ws.ok(
+        &ws.dir(),
+        &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+    );
+    let mono = ws.mono();
+    ws.ok(&mono, &["edit", &commit]);
+    fs::write(mono.join("platform/LAYER.toml"), PLATFORM_RW).unwrap();
+    ws.ok(&mono, &["status"]);
+    ws.ok(&mono, &["new", "main"]);
+    // The update snapshots with the old rules, then checks out: the view
+    // replaces the refused file, and a copy stays.
+    let err = stderr_of(&ws, &["workspace", "update-stale"]);
+    assert!(err.contains(B4_WARNING), "{err}");
+    assert!(err.contains("replaced refused edits"), "{err}");
+    assert_eq!(stderr_of(&ws, &["status"]), "");
+    assert_refused_edit_stays_out(&ws);
+    assert_eq!(ws.read(CORE_CONF).unwrap(), "core=1");
+    let copy = ws.dir().join(".jj/working_copy/refused").join(CORE_CONF);
+    assert_eq!(fs::read_to_string(copy).unwrap(), "core=2\n");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn refused_edit_does_not_land_after_jj_edit_to_a_wider_closure() {
+    let ws = Ws::new("product");
+    let rw = ws.commit_on_main("core writable", &[("platform/LAYER.toml", PLATFORM_RW)]);
+    ws.ok(&ws.mono(), &["new", "main"]);
+    ws.write(CORE_CONF, "core=2");
+    assert!(stderr_of(&ws, &["status"]).contains(B4_WARNING));
+    let err = stderr_of(&ws, &["edit", &rw]);
+    assert!(err.contains("replaced refused edits"), "{err}");
+    assert_eq!(stderr_of(&ws, &["status"]), "");
+    assert_refused_edit_stays_out(&ws);
+    assert_eq!(ws.read(CORE_CONF).unwrap(), "core=1");
+    let copy = ws.dir().join(".jj/working_copy/refused").join(CORE_CONF);
+    assert_eq!(fs::read_to_string(copy).unwrap(), "core=2\n");
+    ws.assert_disk_is_view("product");
+}

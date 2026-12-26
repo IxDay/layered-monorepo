@@ -90,6 +90,29 @@ struct LayerState {
     /// View of `tree`. It differs from jj's `tree_state` tree only at
     /// refused edits. `None` in a state file from before this field.
     view: Option<TreeRef>,
+    /// Refused edits at the last snapshot: view path -> (`value_key` of
+    /// the disk value, code). An edit stays refused while its disk value
+    /// stays the same, even when the rules allow it later.
+    refused: BTreeMap<String, (String, &'static str)>,
+}
+
+/// Codes of the refusals that `refused` stores.
+const CODES: [&str; 9] = ["E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9"];
+
+/// A key for a disk value: its file IDs, executable bits and absent terms.
+fn value_key(value: &MergedTreeValue) -> String {
+    let terms: Vec<String> = value
+        .iter()
+        .map(|t| match t {
+            None => "-".into(),
+            Some(TreeValue::File { id, executable, .. }) => {
+                format!("{}{}", id.hex(), if *executable { "x" } else { "" })
+            }
+            Some(TreeValue::Symlink(id)) => format!("l{}", id.hex()),
+            Some(_) => "?".into(),
+        })
+        .collect();
+    terms.join(",")
 }
 
 fn escape(s: &str) -> String {
@@ -136,6 +159,9 @@ impl LayerState {
         if let Some(view) = &self.view {
             put("view", view);
         }
+        for (path, (key, code)) in &self.refused {
+            text.push_str(&format!("refused {key} {code} {}\n", escape(path)));
+        }
         // Write a temp file, then rename: a crash leaves the old state.
         let tmp = dir.join(format!("{}.tmp", Self::FILE));
         fs::write(&tmp, text).map_err(|e| err("write layer_state", e))?;
@@ -180,6 +206,18 @@ impl LayerState {
             Some(&"true") => true,
             Some(_) => return Err(bad("bad value", "remap")),
         };
+        let mut refused = BTreeMap::new();
+        for line in kv.get("refused").into_iter().flatten() {
+            let mut f = line.splitn(3, ' ');
+            let (Some(key), Some(code), Some(path)) = (f.next(), f.next(), f.next()) else {
+                return Err(bad("bad value", "refused"));
+            };
+            let code = CODES
+                .into_iter()
+                .find(|c| *c == code)
+                .ok_or_else(|| bad("bad code", "refused"))?;
+            refused.insert(unescape(path), (key.to_string(), code));
+        }
         Ok(Self {
             layer: get("layer")?.to_string(),
             remap,
@@ -187,6 +225,7 @@ impl LayerState {
             workspace: get("workspace")?.into(),
             tree: tree("tree")?.ok_or_else(|| bad("missing", "tree"))?,
             view: tree("view")?,
+            refused,
         })
     }
 }
@@ -1015,6 +1054,7 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
             workspace: workspace_name,
             tree: tree_ref(&store.empty_merged_tree()),
             view: Some(tree_ref(&store.empty_merged_tree())),
+            refused: BTreeMap::new(),
         }
         .save(&state_path)?;
         Ok(Box::new(LayerWorkingCopy::open(
@@ -1177,6 +1217,18 @@ impl LockedLayerWorkingCopy {
         let mut plan = map(&changes, rt)?;
         let mut refused = std::mem::take(&mut plan.refused);
         let mut kept: BTreeSet<String> = refused.iter().map(|d| d.path.clone()).collect();
+        // A refused edit whose file did not change stays refused, even if
+        // the rules allow it now (a `LAYER.toml` edit made its layer
+        // writable). It lands only after the user edits it again.
+        for rv in changes.keys() {
+            match self.wc.state.refused.get(&shown[rv]) {
+                Some((key, code)) if !kept.contains(rv) && *key == value_key(&after_values[rv]) => {
+                    refused.push(Diag::new(code, &layer, rv, NOW_ALLOWED));
+                    kept.insert(rv.clone());
+                }
+                _ => {}
+            }
+        }
         if !refused.is_empty() {
             // Map the allowed edits again on their own: a plan with
             // refusals must not be applied (`Plan::refused`).
@@ -1242,6 +1294,10 @@ impl LockedLayerWorkingCopy {
     }
 }
 
+/// The reason of a refusal that only an earlier snapshot made.
+const NOW_ALLOWED: &str = "refused before, and the file did not change since. The rules allow \
+     the edit now: edit the file again to commit it, or run `jj layer-restore`";
+
 /// Print refused edits as a jj warning. jj-cli shows no message from a
 /// working copy, so write to stderr in its format.
 fn warn_refused(layer: &str, refused: &[Diag]) {
@@ -1300,6 +1356,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         let disk = self.wc.tree_state.current_tree().clone();
         let view = self.wc.view.clone();
         if same(&view, &disk) {
+            self.wc.state.refused.clear();
             return Ok((self.wc.repo_tree.clone(), stats));
         }
         let (layer, remap) = (self.wc.state.layer.clone(), self.wc.state.remap);
@@ -1315,6 +1372,18 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         // Disk after `finish`: the new view (a removed contribution can
         // uncover a lower file), with the refused edits left as they are.
         let mut target = new_view.clone();
+        // Remember each refused edit with its disk value (see
+        // `LayerState::refused`). Edits kept out with them are not refused.
+        let keys: HashMap<String, String> = mapped
+            .kept
+            .iter()
+            .map(|(p, v)| (p.as_internal_file_string().to_string(), value_key(v)))
+            .collect();
+        self.wc.state.refused = mapped
+            .refused
+            .iter()
+            .filter_map(|d| Some((d.path.clone(), (keys.get(&d.path)?.clone(), d.code))))
+            .collect();
         if !mapped.refused.is_empty() {
             warn_refused(&self.wc.state.layer, &mapped.refused);
             let mut builder = MergedTreeBuilder::new(new_view.clone());
@@ -1359,6 +1428,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             .await
             .map_err(co_err)?;
         self.pending_view = None;
+        self.wc.state.refused.clear();
         let stats = self.wc.tree_state.check_out(&view).await?;
         self.set_trees(tree, view);
         Ok(stats)
