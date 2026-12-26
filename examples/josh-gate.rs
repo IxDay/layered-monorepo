@@ -117,6 +117,7 @@ fn read_request(reader: &mut impl BufRead, to_eof: bool) -> io::Result<Option<Re
             reader.read_line(&mut size)?;
             let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16)
                 .map_err(io::Error::other)?;
+            body_limit(to_eof, req.body.len().saturating_add(size))?;
             let mut chunk = vec![0; size + 2];
             reader.read_exact(&mut chunk)?;
             if size == 0 {
@@ -125,13 +126,29 @@ fn read_request(reader: &mut impl BufRead, to_eof: bool) -> io::Result<Option<Re
             req.body.extend_from_slice(&chunk[..size]);
         }
     } else if let Some(n) = req.header("content-length") {
-        req.body.resize(n.parse().map_err(io::Error::other)?, 0);
+        let n = n.parse().map_err(io::Error::other)?;
+        body_limit(to_eof, n)?;
+        req.body.resize(n, 0);
         reader.read_exact(&mut req.body)?;
     } else if to_eof {
         reader.read_to_end(&mut req.body)?;
     }
     Ok(Some(req))
 }
+
+/// A request body (not a response read to EOF) larger than `MAX_BODY`
+/// stops the connection before the gate allocates it.
+fn body_limit(to_eof: bool, len: usize) -> io::Result<()> {
+    if !to_eof && len > MAX_BODY {
+        return Err(io::Error::other(format!(
+            "request body over {MAX_BODY} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Upper bound of a request body as sent, chunked or not.
+const MAX_BODY: usize = 8 << 20;
 
 fn serve(stream: TcpStream, cfg: &Config) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
