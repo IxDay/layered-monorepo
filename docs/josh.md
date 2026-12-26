@@ -687,3 +687,91 @@ Tests (`tests/cli.rs`): `ci_passes_a_clean_range`,
 `ci_refuses_a_non_owner_change_to_a_layer_file`,
 `ci_reads_owners_from_base_not_head`, `ci_compares_with_the_merge_base`,
 `ci_github_format`, `ci_github_format_escapes`.
+
+## 9. josh-proxy limit: 32 pack files per process
+
+Found with `scripts/cross-client.nu` (`docs/clients.md` §5), reproduced
+with `scripts/josh-proxy-repro.nu` (task `mise run josh-proxy-repro`).
+This is a josh-proxy 26.8.28 bug, not a usage error on our side. Draft
+upstream report: `docs/josh-upstream.md` (not posted).
+
+### 9.1 Symptom
+
+One josh-proxy process serves clones and pushes. After about 16 pushes,
+every push fails:
+
+```
+remote: upstream: response status: 500 Internal Server Error
+remote: CommitData::read: The slotmap turned out to be too small with 32 entries, would need 1 more
+remote: error: hook declined to update refs/heads/main
+ ! [remote rejected] HEAD -> main (hook declined)
+```
+
+- The push **lands** in the upstream all the same. The client sees a
+  refusal for a commit that is on `main`.
+- The josh-proxy log has no error line for it.
+- A push through a filter that the proxy first sees after the limit can
+  fail earlier, with `range walk: old filtered oid not found` in the log
+  and no upstream push. That is the symptom of the first cross-client
+  runs.
+
+### 9.2 Cause
+
+- josh-core opens the overlay and mirror repos once per process
+  (`shared_gix_repo`), with the default gix slot count: 1.1 x the pack
+  indices on disk at the first open, minimum 32.
+- The josh object store writes a new pack to `<local>/overlay` at each
+  flush: one or two packs per push in these runs.
+- When the overlay has more pack indices than slots, gix returns
+  `InsufficientSlots` for each lookup in a new pack. josh-proxy reads the
+  pushed commit after the upstream push, so the push lands and the reply
+  is a 500.
+
+Evidence: the client output above names the gix error; the push fails
+when the overlay goes from 32 to 33 pack indices, for any filter and any
+mix of repos; the pushed commit is on disk in the overlay
+(`git cat-file -t`).
+
+### 9.3 Minimal sequence
+
+17 clone/edit/push cycles through one filter (`:[::core/]`) of one
+upstream repo, on one josh-proxy:
+
+```sh
+mise run josh-proxy-repro -- c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a,c@a
+```
+
+| Cycle | Overlay packs after it | Push |
+|---|---|---|
+| 1-16 | 2, 4, ..., 32 | accepted |
+| 17 | 34 | refused (500), but on upstream `main` |
+
+`--reduce` drops one step at a time: without any one of the 17 cycles,
+the 16 others pass. Same first failed step in each run (3 runs of 17 or
+more cycles: step 16, 0-based). The cross-client order (`c,c,c,c!,cr,...`,
+the default sequence) fails at step 22, when the overlay reaches 33
+packs.
+
+Results that rule out other causes:
+
+- Filters, repo names and refused upstream pushes do not matter: one
+  filter on one repo fails at the same pack count as the mixed order.
+- Background housekeeping does not matter (`--no-background` in the
+  script). `--gc` repacks only once per hour.
+- `git repack -a -d --keep-unreachable` of the overlay under a running
+  proxy is not a workaround: a push still failed after 14 cycles (the
+  slots of deleted packs are not reused, by our reading of gix).
+- The flaky 500 "The file system could not be traversed" at a first
+  clone and the slow startup seen earlier did not occur in these runs.
+  Open.
+
+### 9.4 Rule for our scripts and deployments
+
+- One josh-proxy process can serve about 15 pushes (32 overlay packs)
+  from an empty `--local`. `scripts/josh-proxy-e2e.nu` makes 13 packs:
+  one proxy is fine.
+- `scripts/cross-client.nu` makes about 100 pushes. It keeps a fresh
+  josh-proxy (empty `--local`) per layer and Josh mode, at most 7 pushes
+  each.
+- A shared, long-running josh-proxy of this version fails after a few
+  dozen pushes. Do not deploy it without a fix upstream.

@@ -251,11 +251,14 @@ Follow-on change: `layer override --layer <X>` and `layer whiteout
   housekeeping (`--no-background`). The same groups passed in a
   `--only platform` run, and a minimal sequence of pushes through the
   same filters on fresh repos did not fail. The clone base was the
-  correct filtered commit (`josh-filter` gives the same ID). Cause not
-  found; it is in the proxy cache, not in the filters. The script now
-  starts a fresh josh-proxy (own `--local` cache) for each layer and Josh
-  mode. Open: reproduce and report it upstream; a shared production proxy
-  can hit it.
+  correct filtered commit (`josh-filter` gives the same ID). Cause
+  (found 2026-12-26, `docs/josh.md` §9): a josh-proxy process can see at
+  most 32 pack files in its overlay repo (gix slot limit); each push adds
+  one or two. It is a josh-proxy bug, not a usage error. The script starts
+  a fresh josh-proxy (empty `--local`) for each layer and Josh mode, so
+  each proxy serves at most 7 pushes. Draft upstream report:
+  `docs/josh-upstream.md`. A shared production proxy of this version
+  fails after a few dozen pushes.
 
 ## 6. Limits
 
