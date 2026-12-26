@@ -351,6 +351,77 @@ No-go: the stat is not the main cost after all (for example, the tree
 state load or the watchman query is above 1 s). Then profile
 `TreeState::load`/`save` before stage 2.
 
+#### Result, 2026-12-26: go
+
+Built on branch `phase4/watchman`:
+
+- `jj-cli` features `["git", "watchman"]` (jj-lib gets `watchman`
+  through it). `wc.rs` needs no change: `LayerWorkingCopy::settings`
+  calls `TreeStateSettings::try_from_user_settings`, which reads
+  `fsmonitor.backend`. `TreeState::load` and `init` get these settings.
+  `snapshot` returns `is_dirty` when the watchman clock changes, and
+  `finish` then saves the tree state with the new clock.
+- Watchman 2026.12.14.00 from mise (`github:meta/watchman`). The release
+  has no checksum file. mise.lock has the SHA-256 digest that GitHub
+  publishes for each asset. It is equal to the digest from the GitHub
+  API, and a changed digit makes `mise install` fail.
+- `scripts/watchman.nu` runs a private daemon for one script (socket,
+  state and log in a new temp directory). The default state directory
+  of the macOS build (`/usr/local/var/run/watchman`) needs root. jj
+  finds the daemon through `WATCHMAN_SOCK`. At the end the script
+  removes all watches and stops the daemon.
+- `scripts/jj-scale.nu --fsmonitor` and `mise run e2e-watchman`
+  (`JJ_LAYER_TEST_WATCHMAN=1`).
+
+Found during the spike: watchman watches the closest directory above
+the workspace that has a `.watchmanconfig` or a `.git`. A work
+directory inside a Git checkout made watchman watch the whole checkout.
+The first `jj git init` then waited 1,118 s and failed (EINTR).
+`jj-scale.nu` now writes `{}` to `.watchmanconfig` in its work
+directory. A layer workspace inside another checkout has the same
+problem (open question 6).
+
+Tests: all 41 e2e tests pass with watchman on and
+`JJ_LAYER_VERIFY_VIEW=1`. Each test also checks with `--debug` that jj
+queried watchman, because jj falls back to a full scan when the query
+fails. With a wrong `WATCHMAN_SOCK` the check fails.
+
+Measured with `mise run jj-scale --files 1000000 --layers 200`, without
+and with `--fsmonitor`. The machine was not idle: load average 170-280
+during the run without watchman, 45-280 with it. So wall times without
+watchman are high. CPU is the better comparison. Wall s / CPU s:
+
+| Check (1M files, view 385k) | Target | without | with | Pass |
+|---|---|---|---|---|
+| `status`, no edits (2nd) | wall ≤ 0.6, CPU ≤ 0.6 | 6.52 / 3.94 | 0.26 / 0.09 | yes |
+| `status` after 1 edit | wall ≤ 1.0 | 5.65 / 4.05 | 0.84 / 0.16 | yes |
+| `status` after 100 edits | wall ≤ 1.0 | 6.55 / 4.39 | 0.57 / 0.23 | yes |
+| `new main-` | wall ≤ 1.5 | 8.28 / 4.65 | 1.00 / 0.32 | yes |
+| `edit one`, `edit hundred`, `edit one` | wall ≤ 1.5 | 5.9-6.6 / 4.2-4.5 | 1.54, 0.77, 0.36 / 0.22-0.38 | yes (1.54 once, CPU 0.38) |
+| Same output | same tree IDs | all 7 equal (`one` 48d58bf, `hundred` 47db421, ...) | | yes |
+| Tests | e2e pass | 41/41 | | yes |
+| First check-out | ≤ 1.1x | 780 / 110 | 92 / 84 | yes (CPU 0.77x) |
+
+The first `status` after the check-out with watchman takes 2.75 s wall
+and 6.17 s CPU: watchman reports all 385k new files, so jj stats them
+once. The daemon used 63 s CPU and 12 MB RSS for the whole run. Max RSS
+of jj is about the same (`status` 113 MB with, 109 MB without).
+
+At 100k (view 42k) the `status` without edits goes from 0.28 s to
+0.02 s CPU, and the edit steps from 0.29-0.40 to 0.02-0.10 s CPU. Its
+first check-out took 11.5 s CPU with watchman and 9.6 s without (1.2x).
+The wall times (57 s and 12 s) were taken at load 58-156 and 42-51, so
+the 100k run does not settle that check.
+
+Other gains: a switch of 20,000 view files costs 6 s CPU with watchman
+and 11.7 s without, because the snapshot before the switch no longer
+stats the view. The steps that build the full view (`sealed`,
+`include`) cost 1.0-1.2 s CPU with watchman (5.4-5.5 s without).
+
+Verdict: go. Each target holds at 1M. Repeat the first check-out
+comparison on an idle machine before a rollout, because load
+confounded both sizes.
+
 ### 3.2 Second spike, after the first: template clone
 
 A nushell measurement script (no Rust) first: write a 385k-file view
@@ -371,3 +442,6 @@ after the clone plus a copied tree state.
    as a client of them? Talk to the jj maintainers before stage 3.
 5. Are secret layers needed? If yes, stage 3 needs a server (2.e) with
    read ACLs anyway.
+6. Watch root (§3.1 result): should `layer-add` write a
+   `.watchmanconfig` next to the workspace, or document where layer
+   workspaces may live? Inside the workspace, jj would track the file.
