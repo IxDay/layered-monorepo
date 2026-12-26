@@ -142,14 +142,24 @@ impl Remap {
         }
     }
 
-    /// `to_repo` for a path that can be a directory. An included layer, or
-    /// a directory above one, keeps its path: no file of the remapped
-    /// layer can show there.
+    /// `to_repo` for a path that can be a directory: the repo directory
+    /// that holds the paths of other layers whose views are under `dir`.
+    /// An included layer, or a directory above one, keeps its path. A
+    /// directory of the remapped layer that holds an included layer is
+    /// refused: that layer shows at its own ID, not under `dir`.
     pub fn dir_to_repo(&self, dir: &str) -> Result<String> {
         if self.included.iter().any(|i| i == dir || under(i, dir)) {
             return Ok(dir.to_string());
         }
-        self.to_repo(dir)
+        let repo = self.to_repo(dir)?;
+        if let Some(i) = self.included.iter().find(|i| under(i, &repo)) {
+            bail!(
+                "{dir} is the directory {repo} of layer {}, but layer {i} in it shows at \
+                 {i}, not under {dir}: name a path of {i} instead",
+                self.layer.as_deref().unwrap_or_default()
+            );
+        }
+        Ok(repo)
     }
 }
 

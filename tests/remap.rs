@@ -158,3 +158,24 @@ fn remap_from_a_clone_tree_equals_the_repo_remap() {
         .to_string();
     assert!(e.contains("not a remapped clone of product"), "{e}");
 }
+
+#[test]
+fn dir_to_repo_refuses_an_own_dir_that_holds_an_included_layer() {
+    // Found by tests/properties.rs (remap bijection). `s0` shows the own
+    // files of l0 under it, but l0/s0/n3 shows at l0/s0/n3. The repo
+    // directory l0/s0 holds both, so `layer rebase s0` selected the
+    // contributions to l0/s0/n3.
+    let r = repo(&[
+        ("l0/LAYER.toml", "include = [\"l0/s0/n3\"]"),
+        ("l0/s0/f1", "f"),
+        ("l0/s0/n3/LAYER.toml", ""),
+        ("l0/s0/n3/f0", "n"),
+    ]);
+    let map = Remap::new(&r, "l0").unwrap();
+    both_ways(&map, "l0/s0/f1", "s0/f1");
+    both_ways(&map, "l0/s0/n3/f0", "l0/s0/n3/f0");
+    let e = map.dir_to_repo("s0").unwrap_err().to_string();
+    assert!(e.contains("layer l0/s0/n3 in it shows at l0/s0/n3"), "{e}");
+    assert_eq!(map.dir_to_repo("l0").unwrap(), "l0");
+    assert_eq!(map.dir_to_repo("l0/s0/n3").unwrap(), "l0/s0/n3");
+}
