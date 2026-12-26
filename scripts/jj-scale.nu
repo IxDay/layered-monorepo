@@ -5,6 +5,8 @@
 # The script makes its work directory (with a marker file), generates the
 # repo there, and deletes the directory at the end (unless --keep).
 
+use watchman.nu
+
 const MARKER = ".jj-scale-work"
 
 # Run jj-layer in a directory. Return wall time (s), CPU time (user + sys, s)
@@ -105,6 +107,7 @@ def main [
   --keep # Keep the work directory
   --bin: path # Directory with jj-layer and layer. Default: <cargo target>/release
   --switch: string = "5000,20000" # Changed view files of the switch steps, comma-separated
+  --fsmonitor # Use watchman (fsmonitor.backend) through a private daemon
 ] {
   let switch = $switch | split row "," | each { into int }
   let root = $env.FILE_PWD | path dirname
@@ -121,6 +124,17 @@ def main [
   $env.JJ_CONFIG = $work | path join jj.toml
   $env.JJ_LAYER_VIEW_LOG = $work | path join view.log
   "[user]\nname = \"t\"\nemail = \"t@example.invalid\"\n" | save $env.JJ_CONFIG
+  let wm = if $fsmonitor {
+    "[fsmonitor]\nbackend = \"watchman\"\n" | save --append $env.JJ_CONFIG
+    # Watch root: the closest directory with a .watchmanconfig or a .git.
+    # Without this file, it is the checkout of this repo.
+    "{}" | save ($work | path join .watchmanconfig)
+    watchman start
+  }
+  let cleanup = {||
+    if $wm != null { watchman stop $wm }
+    if not $keep and ($work | path join $MARKER | path exists) { rm -r $work }
+  }
 
   try {
     let gen = $work | path join gen
@@ -225,10 +239,14 @@ def main [
     }
     print $"repo: ($n) files, ($layers) layers; layer ($layer): view ($view_files) files, ($on_disk) on disk; generated in ($secs_gen) s"
     print $"disk: gen (du-mb $gen) MB, mono/.jj (du-mb ($mono | path join .jj)) MB, ws (du-mb $ws) MB"
-    print ($rows | select step secs cpu rss_mb view)
+    if $wm != null {
+      let u = watchman usage $wm
+      print $"watchman daemon: CPU ($u.cpu) s, RSS ($u.rss_mb) MB"
+    }
+    print ($rows | insert fsmonitor $fsmonitor | select step secs cpu rss_mb fsmonitor view)
   } catch {|e|
-    if not $keep and ($work | path join $MARKER | path exists) { rm -r $work }
+    do $cleanup
     error make {msg: $e.msg}
   }
-  if not $keep and ($work | path join $MARKER | path exists) { rm -r $work }
+  do $cleanup
 }

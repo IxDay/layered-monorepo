@@ -8,7 +8,7 @@ publish = false
 layer = { path = "../.." }
 # Exact pins: the working-copy traits change between jj releases.
 jj-lib = "=0.48.0"
-jj-cli = { version = "=0.48.0", default-features = false, features = ["git"] }
+jj-cli = { version = "=0.48.0", default-features = false, features = ["git", "watchman"] }
 anyhow = "1.0.105"
 async-trait = "0.1.89"
 clap = { version = "4.6.10", features = ["derive"] }

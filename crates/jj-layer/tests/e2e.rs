@@ -14,6 +14,12 @@ use layer::remap::Remap;
 
 const BIN: &str = env!("CARGO_BIN_EXE_jj-layer");
 
+/// `JJ_LAYER_TEST_WATCHMAN=1` (scripts/e2e-watchman.nu): snapshot with
+/// watchman.
+fn watchman() -> bool {
+    std::env::var_os("JJ_LAYER_TEST_WATCHMAN").is_some_and(|v| v == "1")
+}
+
 struct Ws {
     tmp: tempfile::TempDir,
 }
@@ -41,11 +47,11 @@ impl Ws {
             .status
             .success();
         assert!(ok, "fixtures/build.nu failed");
-        fs::write(
-            tmp.path().join("jj.toml"),
-            "[user]\nname = \"t\"\nemail = \"t@example.invalid\"\n",
-        )
-        .unwrap();
+        let mut config = "[user]\nname = \"t\"\nemail = \"t@example.invalid\"\n".to_string();
+        if watchman() {
+            config.push_str("[fsmonitor]\nbackend = \"watchman\"\n");
+        }
+        fs::write(tmp.path().join("jj.toml"), config).unwrap();
         let ws = Self { tmp };
         let fx = fixture.to_str().unwrap();
         ws.ok(
@@ -56,6 +62,17 @@ impl Ws {
         add.extend(add_args);
         ws.ok(&ws.tmp.path().join("mono"), &add);
         ws.ok(&ws.dir(), &["new", "main"]);
+        if watchman() {
+            // jj falls back to a full scan if the query fails.
+            let out = ws.jj(&ws.dir(), &["--debug", "status"]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success()
+                    && err.contains("Querying Watchman for changed files")
+                    && !err.contains("Failed to query filesystem monitor"),
+                "watchman not used: {err}"
+            );
+        }
         ws
     }
 
