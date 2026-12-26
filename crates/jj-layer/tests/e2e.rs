@@ -22,6 +22,8 @@ fn watchman() -> bool {
 
 struct Ws {
     tmp: tempfile::TempDir,
+    /// The workspace that the helpers use: `ws`, or another one in `tmp`.
+    name: std::cell::Cell<&'static str>,
 }
 
 impl Ws {
@@ -52,7 +54,10 @@ impl Ws {
             config.push_str("[fsmonitor]\nbackend = \"watchman\"\n");
         }
         fs::write(tmp.path().join("jj.toml"), config).unwrap();
-        let ws = Self { tmp };
+        let ws = Self {
+            tmp,
+            name: std::cell::Cell::new("ws"),
+        };
         let fx = fixture.to_str().unwrap();
         ws.ok(
             ws.tmp.path(),
@@ -77,7 +82,7 @@ impl Ws {
     }
 
     fn dir(&self) -> PathBuf {
-        self.tmp.path().join("ws")
+        self.tmp.path().join(self.name.get())
     }
 
     fn jj(&self, cwd: &Path, args: &[&str]) -> Output {
@@ -1264,6 +1269,74 @@ fn whiteout_record_of_a_directory_keeps_the_directory() {
     ws.view_log();
     ws.ok(&ws.dir(), &["new", &other]);
     assert_eq!(ws.view_log(), [INCREMENTAL]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    ws.assert_disk_is_view("product");
+}
+
+/// `jj layer-add ../ws2 --from .` in `ws`; return its stderr. The helpers
+/// then use `ws2`.
+fn add_from(ws: &Ws) -> String {
+    let err = stderr_of(ws, &["layer-add", "../ws2", "--from", "."]);
+    ws.name.set("ws2");
+    err
+}
+
+fn commit_id(ws: &Ws, rev: &str) -> String {
+    ws.ok(
+        &ws.dir(),
+        &["log", "--no-graph", "-r", rev, "-T", "commit_id"],
+    )
+}
+
+#[test]
+fn layer_add_from_clones_a_clean_workspace() {
+    let ws = Ws::new("product");
+    let out = ws.jj(
+        &ws.dir(),
+        &["layer-add", "../ws2", "platform", "--from", "."],
+    );
+    assert!(
+        !out.status.success(),
+        "a layer that differs from the source"
+    );
+    let err = add_from(&ws);
+    assert!(err.contains("(cloned "), "{err}");
+    let status = ws.ok(&ws.dir(), &["status"]);
+    assert!(
+        status.contains("The working copy has no changes"),
+        "{status}"
+    );
+    assert_eq!(commit_id(&ws, "@-"), commit_id(&ws, "main"));
+    ws.assert_disk_is_view("product");
+    // jj tracks the cloned files.
+    ws.write("product/main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    ws.name.set("ws");
+    assert!(ws.summary().is_empty());
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+}
+
+#[test]
+fn layer_add_from_a_source_with_changes_checks_out() {
+    let ws = Ws::new("product");
+    ws.write("product/main.txt", "v2");
+    let err = add_from(&ws);
+    assert!(err.contains("no clone: the source @ has changes"), "{err}");
+    assert!(ws.summary().is_empty());
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_add_from_a_source_with_refused_edits_checks_out() {
+    let ws = Ws::new("product");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let err = add_from(&ws);
+    assert!(
+        err.contains("no clone: the source has refused edits"),
+        "{err}"
+    );
+    assert!(ws.summary().is_empty());
     assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
     ws.assert_disk_is_view("product");
 }

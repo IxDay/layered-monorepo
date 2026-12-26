@@ -2413,6 +2413,7 @@ dependencies = [
  "jj-cli",
  "jj-lib",
  "layer",
+ "libc",
  "tempfile",
  "toml",
 ]
