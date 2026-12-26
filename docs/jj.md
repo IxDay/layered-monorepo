@@ -465,13 +465,33 @@ jj API surface used:
      `platform`) is refused as E1, with the same warning as other
      refusals; the file stays on disk and `jj layer-restore` removes it.
      A closure with the root layer `.` refuses the remap.
-   - **Limits.** jj commands that show commits (`jj diff`, `jj status`,
-     `jj file show`, `jj log <path>`, `jj layer-log`) use repo paths: the
-     commit is the full repo. A path argument of such a command is a repo
-     path (use `root-file:product/main.txt`), not a view path. To change
-     the remap, run `jj layer-switch <layer> --remap` or `--no-remap`
-     (item 4).
-   Tests: `tests/remap.rs` (7 tests), `tests/model.rs`
+   - **View paths for changes: DONE (2026-12-26).** `jj layer-diff
+     [-r REV | --from A --to B] [<path>...]` diffs the view trees of two
+     commits (default: the parents of `@` against `@`). It takes the
+     format options of `jj diff` and renders with jj's own
+     `DiffRenderer`, so `--summary`, `--stat`, `--git`, `--color-words`
+     and diff tools work. An override edit shows at `core/config.yaml`,
+     not at `product/.layer/tree/core/config.yaml`; in a remapped
+     workspace an own file shows at `main.txt`. `jj layer-status` shows
+     the same summary for `@`, then the refused edits (disk differs from
+     the view of `@`) and the conflicts of the view, each under its own
+     heading. Path arguments are view paths. The view of `@` comes from
+     the working copy; other commits build their view from the closure
+     of the layer only (`read_tree`).
+   - **Directory paths.** A view path argument can be a directory. In a
+     remapped workspace, the directory of an included layer (`core`)
+     maps to itself, and the root maps to the own directory of the
+     layer. `jj layer-rebase .` rebases all contributions. A directory
+     that holds own files and an included layer (`lib` for an included
+     `lib/x`) has no repo path and stays an error.
+   - **Limits.** The stock commands that show commits (`jj diff`, `jj
+     status`, `jj file show`, `jj log <path>`, `jj layer-log`) still use
+     repo paths: the commit is the full repo. A path argument of such a
+     command is a repo path (use `root-file:product/main.txt`). There is
+     no view-path `file show` or `log <path>` yet. `jj layer-diff` shows
+     no copies or renames. To change the remap, run
+     `jj layer-switch <layer> --remap` or `--no-remap` (item 4).
+   Tests: `tests/remap.rs` (8 tests), `tests/model.rs`
    (`josh_filter_remap_*`), `crates/jj-layer/tests/e2e.rs`
    (`remap_add_shows_own_files_at_the_root`,
    `remap_edits_land_at_repo_paths`,
@@ -479,7 +499,11 @@ jj API surface used:
    `remap_refuses_a_path_with_no_repo_path`,
    `remap_layer_override_and_whiteout_take_view_paths`,
    `remap_add_refuses_a_colliding_own_path`,
-   `state_file_without_remap_loads_as_no_remap`). The other e2e tests
+   `state_file_without_remap_loads_as_no_remap`,
+   `layer_diff_and_status_show_view_paths`,
+   `remap_layer_diff_shows_own_files_at_the_root`,
+   `layer_status_labels_a_conflicted_file`,
+   `remap_layer_commands_take_directory_paths`). The other e2e tests
    run without remap and do not change.
 7. **Commits from other clients are not checked.** The working copy
    refuses E9 only for edits made through it. A push from a full checkout

@@ -1925,3 +1925,130 @@ fn layer_rebase_refreshes_a_stale_whiteout_only_with_accept() {
     assert_eq!(ws.read("core/legacy.txt"), None);
     ws.assert_disk_is_view("product");
 }
+
+#[test]
+fn layer_diff_and_status_show_view_paths() {
+    let ws = Ws::new("product");
+    ws.write(CONF, "product=2");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    // The stock commands show the repo path of the drop-in.
+    assert_eq!(ws.summary(), [format!("M {CONF_TREE}")]);
+    let want = format!("M {CONF}\n");
+    assert_eq!(ws.ok(&ws.dir(), &["layer-diff", "--summary"]), want);
+    let git = ws.ok(&ws.dir(), &["layer-diff", "--git"]);
+    assert!(
+        git.contains(&format!("diff --git a/{CONF} b/{CONF}\n")) && git.contains("+product=2"),
+        "{git}"
+    );
+    let stat = ws.ok(&ws.dir(), &["layer-diff", "--stat"]);
+    assert!(
+        stat.contains(CONF) && stat.contains("1 file changed"),
+        "{stat}"
+    );
+    // A view path argument filters, relative to the current directory.
+    let cwd = ws.dir().join("core");
+    assert_eq!(
+        ws.ok(&cwd, &["layer-diff", "--summary", "conf.d/20-product.conf"]),
+        "M conf.d/20-product.conf\n"
+    );
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "product"]),
+        ""
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(status.starts_with("Layer view: product\n"), "{status}");
+    assert!(
+        status.contains(&format!("Working copy changes (view paths):\n{want}")),
+        "{status}"
+    );
+    assert!(
+        status.contains("Refused edits, not in @") && status.contains("M core/conf.d/10-core.conf"),
+        "{status}"
+    );
+    // After `jj commit`, `-r` and `--from`/`--to` name the commits.
+    ws.ok(&ws.dir(), &["layer-restore"]);
+    ws.ok(&ws.dir(), &["commit", "-m", "drop-in"]);
+    assert_eq!(ws.ok(&ws.dir(), &["layer-diff", "--summary"]), "");
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "-r", "@-", "--summary"]),
+        want
+    );
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--from", "@--", "--summary"]),
+        want
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(status.contains("The view has no changes."), "{status}");
+}
+
+#[test]
+fn remap_layer_diff_shows_own_files_at_the_root() {
+    let ws = Ws::remapped("product");
+    ws.write("main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary"]),
+        "M main.txt\n"
+    );
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "main.txt"]),
+        "M main.txt\n"
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(
+        status.starts_with("Layer view: product, remapped\n"),
+        "{status}"
+    );
+    assert!(status.contains("\nM main.txt\n"), "{status}");
+}
+
+#[test]
+fn layer_status_labels_a_conflicted_file() {
+    let ws = Ws::new("product");
+    let b = ws.conflict(&[(CONF_TREE, "product=A", "product=B")]);
+    ws.ok(&ws.dir(), &["new", &b]);
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(
+        status.contains(&format!(
+            "There are unresolved conflicts at these view paths:\n{CONF}"
+        )),
+        "{status}"
+    );
+    assert!(status.contains("2-sided conflict"), "{status}");
+    assert!(!status.contains(CONF_TREE), "{status}");
+    // The diff of the conflicted commit shows the view path too.
+    let diff = ws.ok(&ws.dir(), &["layer-diff", "-r", &b, "--summary"]);
+    assert_eq!(diff, format!("M {CONF}\n"));
+}
+
+#[test]
+fn remap_layer_commands_take_directory_paths() {
+    let ws = Ws::remapped("product");
+    stale_product_override(&ws, "log: json\nworkers: 4\nport: 7070");
+    // The directory of an included layer maps to itself.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "core"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("merged\tcore/config.yaml"), "{status}");
+    assert_eq!(ws.check(), [W1]);
+    // The root of the view means all contributions.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "."]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("Nothing to rebase."), "{status}");
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "core"]),
+        format!("M {CONFIG}\n")
+    );
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let err = stderr_of(&ws, &["layer-restore", "core"]);
+    assert!(err.contains("Restored core/conf.d/10-core.conf"), "{err}");
+    // A directory is no file to override, but the remap maps it.
+    for op in ["layer-override", "layer-whiteout"] {
+        let out = ws.jj(&ws.dir(), &[op, "platform"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(!err.contains("no repo path"), "{op}: {err}");
+    }
+    ws.assert_disk_is_remapped_view("product");
+}

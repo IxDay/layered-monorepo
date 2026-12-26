@@ -190,6 +190,14 @@ jj conflict in the commit, shown with markers in the view. A stale
 whiteout changes only with `--accept`: the rebase refreshes its record
 and the view stays the same (spec §4.4). See `docs/jj.md` §5, item 9.
 
+Status 2026-12-26: `jj layer-diff` and `jj layer-status` show the
+changes of commits at view paths. They diff the view trees of the
+commits with the stock jj diff renderer (`--summary`, `--stat`, `--git`,
+`--color-words`, tools). `jj layer-status` also lists refused edits and
+the conflicts of the view. In a remapped workspace, the directory of an
+included layer (for example `core`) is now a valid path argument. See
+`docs/jj.md` §5, item 6.
+
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
 - Store the active layer set in the operation log, as the jj "Sparse

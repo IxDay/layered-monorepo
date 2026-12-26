@@ -1214,6 +1214,12 @@ impl LayerWorkingCopy {
         self.tree_state.current_tree()
     }
 
+    /// The view of `tree` if `tree` is the repo tree of the last check-out
+    /// or snapshot. Saves a rebuild of the view.
+    pub(crate) fn view_of(&self, tree: &MergedTree) -> Option<&MergedTree> {
+        self.exact_view().filter(|_| same(&self.repo_tree, tree))
+    }
+
     /// The view if it is exact: a state file from before the `view` field
     /// has none.
     fn exact_view(&self) -> Option<&MergedTree> {
