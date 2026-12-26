@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, bail};
 
-use crate::model::{ContribToml, Kind, Oid, Record, Repo};
+use crate::model::{ContribToml, Kind, Lower, Oid, Record, Repo};
 use crate::writeback::{contrib_file, tree_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,11 +22,12 @@ pub struct Plan {
     pub target: String,
     /// `<layer>/.layer/tree/<target>`.
     pub tree: String,
-    /// `Some`: write this blob (the lower file) at `tree`. `None`: delete
-    /// `tree` if it exists.
+    /// `Some`: write this blob (the lower content) at `tree`. `None`:
+    /// delete `tree` if it exists.
     pub content: Option<Oid>,
-    /// Blob of the lower file: the `base` of the new record.
-    pub base: Oid,
+    /// The content that the view shows below `layer`: the source of
+    /// `content` and the `from` and `base` of the new record.
+    pub lower: Lower,
 }
 
 impl Plan {
@@ -39,9 +40,8 @@ impl Plan {
     pub fn apply(&self, c: &mut ContribToml) {
         c.overrides.retain(|r| r.path != self.target);
         c.whiteouts.retain(|r| r.path != self.target);
-        let rec = Record {
-            path: self.target.clone(),
-            base: self.base.clone(),
+        let Some(rec) = Record::new(&self.target, &self.lower) else {
+            return;
         };
         match self.kind {
             Kind::Override => c.overrides.push(rec),
@@ -68,17 +68,26 @@ impl Plan {
 
 /// Plan an explicit override or whiteout of `path` by `layer` (spec §4.5).
 /// `repo` must have its contributions loaded. A refusal starts with its
-/// spec code when one applies (E1, E2, E4, E5).
+/// spec code when one applies (E1, E2, E4, E5, E6).
 pub fn plan(repo: &Repo, layer: &str, path: &str, op: Op) -> Result<Plan> {
     let owner = repo
         .target_owner(layer, path)
         .map_err(|d| anyhow::anyhow!("{d}"))?;
-    let Some(lower) = repo.files.get(path) else {
+    if !repo.files.contains_key(path) {
         let (code, msg) = match op {
             Op::Override => ("E4", "add a new file only in a drop-in directory"),
             Op::Whiteout => ("E5", "whiteout of a path that does not exist"),
         };
         bail!("{code}\t{layer}\t{path}\t{owner} has no file here: {msg}");
+    }
+    let lower = repo
+        .lower(layer, path)
+        .map_err(|d| anyhow::anyhow!("{d}"))?;
+    let Some(oid) = lower.oid.clone() else {
+        bail!(
+            "{layer}\t{path}\t{} whites out this path: the view has no file here",
+            lower.source
+        );
     };
     let tree = tree_path(layer, path);
     let current = repo.layers[layer]
@@ -100,7 +109,7 @@ pub fn plan(repo: &Repo, layer: &str, path: &str, op: Op) -> Result<Plan> {
         kind,
         target: path.to_string(),
         tree,
-        content: (kind != Kind::Whiteout).then(|| lower.clone()),
-        base: lower.clone(),
+        content: (kind != Kind::Whiteout).then_some(oid),
+        lower,
     })
 }

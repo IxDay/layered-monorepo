@@ -28,7 +28,7 @@ $L --repo $R view product                  # resolved view: path, source, kind
 $L --repo $R view product --out /tmp/v     # write the view files
 $L --repo $R checkout platform             # sparse checkout + pre-commit hook
 $L --repo $R rebase                        # 3-way merge stale overrides
-$L --repo $R override core/config.yaml     # copy a lower file as an override
+$L --repo $R override core/config.yaml     # copy what the view shows as an override
 $L --repo $R josh-filter platform          # Josh filter of a layer (Phase 2)
 $L --repo <josh clone> setup platform      # record the layer + pre-commit hook
 ```

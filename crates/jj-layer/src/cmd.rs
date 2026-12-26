@@ -250,9 +250,9 @@ pub async fn explicit(
     let plan = explicit::plan(&repo, &layer, &target, op).map_err(user)?;
 
     let mut builder = MergedTreeBuilder::new(tree.clone());
-    // Same tree value as the lower file: blob and executable bit.
+    // Same tree value as the lower content: blob and executable bit.
     let content = match &plan.content {
-        Some(_) => Some(rt.values.get(&target).cloned().ok_or_else(|| {
+        Some(_) => Some(rt.values.get(&plan.lower.path).cloned().ok_or_else(|| {
             user(format!(
                 "{target} has a conflict: resolve the conflict first, then override it"
             ))

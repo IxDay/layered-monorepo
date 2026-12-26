@@ -643,7 +643,32 @@ fn rebase(git: &Git, repo: &Repo, blobs: &mut impl Blobs, layer: &str) -> Result
         let Some(rec) = contrib.overrides.iter_mut().find(|r| r.path == c.target) else {
             continue;
         };
-        let lower = &repo.files[&c.target];
+        // Spec §4.4: a record with `from` follows the view below the
+        // layer; an old record follows the file of the owner.
+        let (from, lower) = match &rec.from {
+            None => (None, Some(repo.files[&c.target].clone())),
+            Some(_) => {
+                let l = repo
+                    .lower(layer, &c.target)
+                    .map_err(|d| anyhow::anyhow!("{d}"))?;
+                (Some(l.source), l.oid)
+            }
+        };
+        let Some(lower) = lower else {
+            println!(
+                "W1\t{layer}\t{}\tstale override: {} whites out the path below; review by hand",
+                c.target,
+                from.unwrap_or_default()
+            );
+            continue;
+        };
+        if lower == rec.base {
+            // Same content from another layer: only the record changes.
+            rec.from = from;
+            println!("merged\t{}", c.target);
+            continue;
+        }
+        let lower = &lower;
         let ours = git
             .dir()
             .join(format!("{}.layer/tree/{}", prefix(layer), c.target));
@@ -674,6 +699,7 @@ fn rebase(git: &Git, repo: &Repo, blobs: &mut impl Blobs, layer: &str) -> Result
         }
         fs::write(&ours, &out.stdout)?;
         rec.base = lower.clone();
+        rec.from = from;
         if code == 0 {
             println!("merged\t{}", c.target);
         } else {

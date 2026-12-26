@@ -156,6 +156,12 @@ Status 2026-12-26: explicit override and whiteout everywhere (spec §4.5):
 `jj layer-whiteout <path>` in a layer workspace. One shared plan
 (`src/explicit.rs`) for all four commands. See `docs/jj.md` §5, item 3.
 
+Status 2026-12-26: an explicit override copies what the view shows, not
+the file of the owner (spec §4.5). The record names the layer that gave
+the content (`from`) and its blob (`base`), so staleness and
+`layer rebase` follow the visible chain (spec §4.4). Old records
+without `from` keep their meaning.
+
 Status 2026-12-26: conflicted commits work in a layer workspace. A
 conflicted file or contribution shows at its view path as a jj conflict
 with markers; its resolution goes back to the repo path. A conflicted
