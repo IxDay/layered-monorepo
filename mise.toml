@@ -59,6 +59,6 @@ depends = ["release"]
 run = "nu scripts/jj-scale.nu"
 
 [tasks.cross-client]
-description = "Phase 1, Josh and jj clients agree on the fixture (docs/clients.md): [work] [--port N]"
+description = "Phase 1, Josh and jj clients agree on the fixture (docs/clients.md): [work] [--port N] [--only L,...]"
 depends = ["release"]
 run = "nu scripts/cross-client.nu"
