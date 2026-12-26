@@ -36,7 +36,7 @@ run = "nu fixtures/gen-large.nu"
 
 [tasks.release]
 description = "Build the release binaries that the scripts use"
-run = "cargo build --release --locked --bins --examples"
+run = "cargo build --release --locked --workspace --bins --examples"
 
 [tasks.josh-e2e]
 description = "Josh experiments on the fixture (docs/josh.md §3-4)"
@@ -52,3 +52,8 @@ run = "nu scripts/josh-scale.nu"
 description = "josh-proxy clone/push + pre-receive hook (docs/josh.md §7): [work] [--large <repo> --large-layer <id>]"
 depends = ["release"]
 run = "nu scripts/josh-proxy-e2e.nu"
+
+[tasks.jj-scale]
+description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--keep]"
+depends = ["release"]
+run = "nu scripts/jj-scale.nu"

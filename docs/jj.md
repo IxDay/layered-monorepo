@@ -284,9 +284,11 @@ jj API surface used:
    is not in jj 0.48.0. The `WorkingCopy` trait has no hook to store data
    in the View. This is the only item that needs a change in jj.
 5. **Cost is O(repo), not O(edits).** A check-out, and each snapshot with
-   changes, reads the full repo tree and all `.layer/` blobs. Not measured
-   at scale. A cache of the view tree per commit tree, or a lazy view, is
-   the fix.
+   changes, reads the full repo tree and all `.layer/` blobs. Measured
+   in §7: at 1M files a snapshot with 1 edit takes 6 s, a switch between
+   two commits 7-9 s, and up to 850 MB of memory. A cache of the view
+   tree per commit tree, plus an incremental view update, is the fix
+   (§7.4).
 6. **Path remapping: DONE (2026-12-26), opt-in.** By default the view
    keeps real paths, as in Phase 1. `jj layer-add <dest> <layer> --remap`
    makes a workspace with the remapped view of spec §4.6: the own
@@ -363,9 +365,9 @@ jj API surface used:
   pure `write_back` shared by all clients (a future VFS, or a `layer`
   command for plain Git).
 - Next, in this order: ~~`jj layer-override` and `jj layer-whiteout`
-  (limit 3)~~, ~~`jj layer-restore` (limit 1)~~ and ~~conflicted trees
-  (limit 2)~~ done 2026-12-26, and a timing on the large synthetic repo
-  (limit 5).
+  (limit 3)~~, ~~`jj layer-restore` (limit 1)~~, ~~conflicted trees
+  (limit 2)~~ and ~~a timing on the large synthetic repo (limit 5)~~
+  done 2026-12-26, then the view-tree cache (limit 5, §7.4).
 - Ask jj maintainers for a "refused path" reason in `UntrackedReason`
   with a message, so jj-cli prints the warning itself (limit 1). This is
   a nice-to-have: the current warning works with jj 0.48.
@@ -375,3 +377,121 @@ jj API surface used:
 - Josh (Phase 2) stays the answer for plain Git clients and model A. For
   model B, jj is the better base: the view is computed per commit, so no
   stored filter and no data loss.
+
+## 7. Scale, 2026-12-26
+
+Question: what does the layer working copy cost on a large repo (limit 5)?
+
+Short answer: the layer code adds 1-6 s per command at 1M files. The
+first check-out is bound by file writes, as in stock jj. Each snapshot
+with an edit, and each switch to another commit, walks the full repo tree
+and builds the view tree from scratch. After the first check-out, that is
+the main cost.
+
+### 7.1 Setup
+
+`mise run jj-scale` (`scripts/jj-scale.nu`) generates a repo with
+`fixtures/gen-large.nu` (seed 1). It imports the repo with
+`jj-layer git init --git-repo` and adds a layer workspace for the layer
+with the biggest view. It times each step with `/usr/bin/time -l` (wall,
+CPU = user + sys, max RSS). It checks that the edits land (1 and 100 repo
+paths) and that the disk shows the view of the commit after `edit`. Then
+it deletes its work directory.
+
+Machine: Apple M4 Pro (12 cores), 24 GB RAM, macOS 27.2.1, jj-lib 0.48.0,
+release build. Other builds ran on the machine at the same time (load
+average 30-75). So wall times are high and vary by up to 2x between runs.
+The CPU column is more stable. Each step ran once.
+
+| Repo | Layer | View files |
+|---|---|---|
+| 100,746 files, 50 layers | `group3/l38` | 42,085 (41,903 own, 182 contributions) |
+| 1,003,219 files, 200 layers | `group1/l166/sub167` | 385,312 |
+
+### 7.2 Results
+
+Wall time (s), CPU time (s), max RSS (MB).
+
+| Step | 100k: wall | CPU | RSS | 1M: wall | CPU | RSS |
+|---|---|---|---|---|---|---|
+| `jj git init --git-repo` (import) | 0.39 | 0.04 | 26 | 0.19 | 0.05 | 30 |
+| Baseline: `status` in the default workspace (no files) | 0.15 | 0.01 | 24 | 0.03 | 0.02 | 28 |
+| `layer-add ws <layer>` | 0.48 | 0.09 | 80 | 1.26 | 0.62 | 483 |
+| `new main` in `ws` (first check-out) | 64.4 | 16.1 | 109 | 171.7 | 86.8 | 673 |
+| `status`, no edits | 0.45 | 0.34 | 38 | 1.76 | 4.37 | 110 |
+| `status`, no edits, again | 0.10 | 0.31 | 40 | 2.14 | 4.35 | 113 |
+| `status` after an edit of 1 file (snapshot) | 1.61 | 0.56 | 115 | 6.16 | 6.05 | 815 |
+| `commit -m one` | 0.29 | 0.29 | 42 | 0.96 | 4.62 | 138 |
+| `status` after an edit of 100 files (snapshot) | 1.45 | 0.58 | 120 | 7.77 | 8.15 | 838 |
+| `commit -m hundred` | 0.51 | 0.28 | 39 | 2.01 | 4.27 | 113 |
+| `new` (same tree) | 0.50 | 0.27 | 41 | 2.46 | 5.27 | 112 |
+| `new main-` (check-out of another tree) | 2.02 | 0.52 | 117 | 9.36 | 6.98 | 639 |
+| `edit one` (switch, 100 files differ) | 1.03 | 0.48 | 116 | 8.72 | 7.21 | 695 |
+| `edit hundred` | 1.04 | 0.53 | 122 | 7.84 | 7.00 | 712 |
+| `edit one`, again | 1.30 | 0.48 | 122 | 6.73 | 7.58 | 845 |
+
+Reference points on the same machine and load:
+
+- Plain file writes: `layer view --out` writes the 42,085 view files of
+  the 100k repo in 28.8 s (0.7 ms per file). Stock jj (`sparse set --add
+  group3` in the default workspace, local working copy) writes 18,132
+  files in 12.2 s (0.7 ms per file).
+- A second layer workspace of the same layer, with all view trees already
+  in the store, also takes 62.7 s for its first check-out (0.6 s user,
+  14.3 s sys). So the time goes to file writes, not to the view build.
+- A full walk of the 1M-file tree with jj (`file list -r main`) takes
+  1.7 s user. `layer view` of the 1M layer takes 0.9 s user (Git
+  `ls-tree` plus the model).
+
+### 7.3 What dominates
+
+Read with `crates/jj-layer/src/wc.rs`:
+
+1. **First check-out: file writes.** `TreeState::check_out` writes each
+   view file (jj code, the same as for a stock workspace). At 1M, 385k
+   files take about 3 minutes and 1.5 GB of disk. The layer part
+   (`view_tree`) is about 1 s of it. A layer view is large: the biggest
+   view at 1M is 38% of the repo, because a deep include closure pulls in
+   all files of each included layer.
+2. **No-edit `status`: stat of the view.** `TreeState::snapshot` stats
+   each view file: 4.4 s CPU (parallel, 2 s wall) at 385k files. This is
+   stock jj, O(view). The layer code does nothing here (`changed` is
+   false). A file-system monitor (jj's watchman support) is the usual fix.
+3. **Snapshot with edits, and switch: full tree walk and full view
+   build.** On top of item 2:
+   - `snapshot` calls `read_tree` twice (once in `write_back`, once in
+     `view_tree`). Each call walks all 1M repo entries with
+     `MergedTree::entries()` and copies each path and value into a
+     `BTreeMap<String, TreeValue>`. Then `load_repo` builds the model from
+     all paths. `view_tree` sets each of the 385k view paths in a new
+     `MergedTreeBuilder` and writes the whole view tree. The edit count
+     has almost no effect: 1 file and 100 files cost about the same.
+   - `check_out` (`new main-`, `edit`) calls `view_tree` once. Then
+     `TreeState::check_out` updates only the files that differ.
+   - This adds 4-6 s wall and 700 MB of RSS at 1M (1 s at 100k). It is
+     O(repo) for the walk and O(view) for the build, for each command
+     that changes the tree.
+
+### 7.4 Proposed fix (not built; wc.rs is not changed)
+
+1. **Cache the view tree per (repo tree ID, layer).** Store the view tree
+   ID in a small map file next to `layer_state`. A check-out of a known
+   tree (`edit one` again, `undo`, `new` on a known commit) then skips
+   `read_tree` and `view_tree`. Expected at 1M: `edit` from 7-9 s to
+   about 2-3 s (the jj snapshot and the stock `TreeState` check-out of
+   100 files remain). Not measured.
+2. **Update the view incrementally.** `write_back` knows the changed repo
+   paths. If no `LAYER.toml` or `contrib.toml` changes, map those paths
+   to view paths and patch the old view tree with a `MergedTreeBuilder`
+   based on it, not a new builder from the empty tree. For a switch, diff
+   the old and new repo trees (`MergedTree::diff` skips equal subtrees,
+   so it is O(changes)) and patch the view the same way. Use the full
+   build when a layer file changes.
+3. **Do not copy the full tree for the model.** `write_back` and the model
+   need the owner of each path, not all 1M values in a map. Walk only the
+   include closure of the layer (a prefix matcher), and read the
+   `LAYER.toml` files by path. This also cuts the 850 MB peak.
+
+With items 1 and 2, a snapshot with edits costs O(edits) plus the stock
+jj stat of item 2. That closes limit 5 for daily work. The first
+check-out stays bound by the view size.
