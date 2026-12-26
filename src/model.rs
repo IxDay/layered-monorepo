@@ -627,7 +627,24 @@ impl Repo {
     /// Josh filter for the closure of a layer (spec §3.1). With `overlay`,
     /// contributed paths are cut from their owner and mapped from
     /// `.layer/tree/`, so each output path has one source. E6 goes to `diags`.
-    pub fn josh_filter(&self, id: &str, overlay: bool, diags: &mut Vec<Diag>) -> Result<String> {
+    /// With `remap`, the own directory of `id` goes to the root (spec §4.6);
+    /// a remap error refuses the filter.
+    pub fn josh_filter(
+        &self,
+        id: &str,
+        overlay: bool,
+        remap: bool,
+        diags: &mut Vec<Diag>,
+    ) -> Result<String> {
+        let remap = remap && id != ROOT;
+        if remap {
+            let map = crate::remap::Remap::new(self, id)?;
+            for path in self.files.keys() {
+                if self.owner(path) == Some(id) && !self.is_meta(path, id) {
+                    map.to_view(path)?;
+                }
+            }
+        }
         let mut maps = Vec::new();
         let mut cut: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         if overlay {
@@ -657,6 +674,13 @@ impl Repo {
             }
             let select = if lid == ROOT {
                 ":/".to_string()
+            } else if remap && lid == id {
+                // `:/<dir>` puts the directory at the root; excludes after
+                // it are relative to it.
+                for e in &mut excl {
+                    *e = e.replacen(&format!("::{pre}"), "::", 1);
+                }
+                format!(":/{}", josh_path(lid)?)
             } else {
                 format!("::{pre}")
             };

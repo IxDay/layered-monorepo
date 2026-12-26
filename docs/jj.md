@@ -16,10 +16,10 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
-| Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap]`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. Remap: `layer::remap::Remap` (`src/remap.rs`), also pure. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
-| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 28 tests). Both run in `mise run ci`. |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 35 tests). All run in `mise run ci`. |
 
 To repeat:
 
@@ -119,7 +119,7 @@ default logo
 $ echo x > core/conf.d/10-core.conf; jj-layer diff --summary
 Warning: Layer product refused these edits. They are not in the commit:
   E9 core/conf.d/10-core.conf: core is read-only in this view
-Hint: Undo the edits by hand, or check out a commit (for example `jj abandon` or `jj new`). A check-out puts back the view and keeps a copy of each refused file in .jj/working_copy/refused/.
+Hint: Run `jj layer-restore` to put back the view at these paths, or undo the edits by hand. Both `jj layer-restore` and a check-out keep a copy of each refused file in .jj/working_copy/refused/.
 M platform/.layer/tree/core/config.yaml
 ...
 ```
@@ -153,8 +153,9 @@ M platform/.layer/tree/core/config.yaml
 - `reset` and `recover` build the view tree and call the same methods of
   `TreeState`. Sparse patterns go to `TreeState` and apply to view paths.
 - State: jj's `tree_state` file (view tree and file stats) plus our
-  `layer_state` file (layer ID, operation ID, workspace name, repo tree ID,
-  view tree ID) in `.jj/working_copy/`.
+  `layer_state` file (layer ID, remap flag, operation ID, workspace name,
+  repo tree ID, view tree ID) in `.jj/working_copy/`. A state file without
+  the remap line (from before remap) loads as no remap.
 
 jj API surface used:
 
@@ -286,9 +287,51 @@ jj API surface used:
    changes, reads the full repo tree and all `.layer/` blobs. Not measured
    at scale. A cache of the view tree per commit tree, or a lazy view, is
    the fix.
-6. **No path remapping.** The view keeps real paths, as in Phase 1. Remap
-   is now easy: the spike builds the view tree itself, so it can put a
-   layer at the root.
+6. **Path remapping: DONE (2026-12-26), opt-in.** By default the view
+   keeps real paths, as in Phase 1. `jj layer-add <dest> <layer> --remap`
+   makes a workspace with the remapped view of spec §4.6: the own
+   directory of the layer at the root, and each included layer at its
+   layer ID. For `product` in the fixture: `LAYER.toml` and `main.txt` at
+   the root, `core/`, `platform/` and `platform/web/` as before. The
+   choice is a `remap` line in `layer_state`. The scheme is the scheme of
+   a model A Josh filter (`::core/` keeps `core/`), so
+   `layer josh-filter --remap <layer>` gives a Josh clone with the same
+   paths (`docs/josh.md` §2).
+   - **How.** `layer::remap::Remap` (`src/remap.rs`) is a pure map
+     between view paths and repo view paths (the keys of `Repo::view`).
+     `to_repo` checks that its result maps back, so the map is a
+     bijection. The working copy maps at the edges: the view tree has
+     remapped paths, so `TreeState`, the disk, `jj layer-restore`, the
+     copies in `.jj/working_copy/refused/` and sparse patterns all use
+     view paths. The snapshot maps each changed view path to its repo
+     view path before `write_back`, and each refusal back to its view
+     path. `jj layer-override` and `jj layer-whiteout` map their view
+     path argument the same way.
+   - **Errors, not loss.** An own path of the layer that collides with
+     an included layer (`product/core/x` when `core` is in the closure)
+     fails the view with an error that names both paths: `layer-add
+     --remap` refuses it before it creates anything, and a check-out of
+     such a commit fails and keeps the old disk. A view path with no repo
+     path (for example `platform/web/x.txt` in a remapped `platform/web`
+     workspace: the real directory of the layer is under the included
+     `platform`) is refused as E1, with the same warning as other
+     refusals; the file stays on disk and `jj layer-restore` removes it.
+     A closure with the root layer `.` refuses the remap.
+   - **Limits.** jj commands that show commits (`jj diff`, `jj status`,
+     `jj file show`, `jj log <path>`, `jj layer-log`) use repo paths: the
+     commit is the full repo. A path argument of such a command is a repo
+     path (use `root-file:product/main.txt`), not a view path. The remap
+     cannot change after `layer-add`; make a new workspace instead.
+   Tests: `tests/remap.rs` (7 tests), `tests/model.rs`
+   (`josh_filter_remap_*`), `crates/jj-layer/tests/e2e.rs`
+   (`remap_add_shows_own_files_at_the_root`,
+   `remap_edits_land_at_repo_paths`,
+   `remap_refuses_a_read_only_edit_at_its_view_path`,
+   `remap_refuses_a_path_with_no_repo_path`,
+   `remap_layer_override_and_whiteout_take_view_paths`,
+   `remap_add_refuses_a_colliding_own_path`,
+   `state_file_without_remap_loads_as_no_remap`). The other e2e tests
+   run without remap and do not change.
 7. **Commits from other clients are not checked.** The working copy
    refuses E9 only for edits made through it. A push from a full checkout
    needs `layer check` and the pre-commit rules on the server or in CI.
