@@ -23,6 +23,10 @@ enum LayerCommand {
         destination: String,
         /// Layer ID, for example `product`
         layer: String,
+        /// Show the layer's own directory at the workspace root, and each
+        /// included layer at its layer ID (spec §4.6)
+        #[arg(long)]
+        remap: bool,
     },
     /// Copy a lower file into the current layer as an override (or slot
     /// fill), in the working-copy commit
@@ -65,9 +69,11 @@ enum LayerCommand {
 
 async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<(), CommandError> {
     match cmd {
-        LayerCommand::LayerAdd { destination, layer } => {
-            layer_add(ui, command, destination, layer).await
-        }
+        LayerCommand::LayerAdd {
+            destination,
+            layer,
+            remap,
+        } => layer_add(ui, command, destination, layer, remap).await,
         LayerCommand::LayerOverride { path } => {
             cmd::explicit(ui, command, &path, Op::Override).await
         }
@@ -85,6 +91,7 @@ async fn layer_add(
     command: &CommandHelper,
     destination: String,
     layer: String,
+    remap: bool,
 ) -> Result<(), CommandError> {
     let old = command.workspace_helper(ui).await?;
     let dest = command.cwd().join(&destination);
@@ -106,8 +113,17 @@ async fn layer_add(
             "unknown layer {layer}: no {layer}/LAYER.toml in @"
         )));
     }
+    if remap {
+        // Refuse a remap that collides in @ before anything is created.
+        wc::view_tree(&commit.tree(), &layer, true)
+            .await
+            .map_err(|e| user_error(e.to_string()))?;
+    }
     std::fs::create_dir_all(&dest)?;
-    let factory = LayerWorkingCopyFactory { layer: Some(layer) };
+    let factory = LayerWorkingCopyFactory {
+        layer: Some(layer),
+        remap,
+    };
     Workspace::init_workspace_with_existing_repo(
         &dest,
         old.repo_path(),
@@ -125,7 +141,10 @@ fn main() -> std::process::ExitCode {
     let mut factories = WorkingCopyFactories::new();
     factories.insert(
         LayerWorkingCopy::NAME.to_owned(),
-        Box::new(LayerWorkingCopyFactory { layer: None }),
+        Box::new(LayerWorkingCopyFactory {
+            layer: None,
+            remap: false,
+        }),
     );
     CliRunner::init()
         .add_working_copy_factories(factories)

@@ -77,6 +77,28 @@ $ layer josh-filter --overlay product
 
 (Line breaks added here; the command prints one line.)
 
+With `--remap` (spec §4.6, added 2026-12-26), the part of the requested
+layer selects its directory with `:/<layer>`, so its own files show at the
+root. Its excludes are then relative to that directory. The other parts
+do not change: an included layer stays at its layer ID. A `jj layer-add
+--remap` workspace uses the same scheme (`docs/jj.md` §5, item 6). The
+command refuses a closure with the root layer, and an own file that would
+collide with an included layer.
+
+```
+$ layer josh-filter --remap product
+:[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/.layer/,::platform/web/],
+  ::platform/web/:exclude[::platform/web/.layer/],:/product]
+```
+
+Manual check with josh-cli 26.8.28 on the fixture: the clone has
+`LAYER.toml`, `main.txt` and `.layer/` at the root, and `core/`,
+`platform/` and `platform/web/` at their layer IDs. One commit that edits
+`main.txt` and `platform/server.txt` lands in the monorepo as
+`product/main.txt` and `platform/server.txt`. Limit: `layer setup` and the
+pre-commit hook do not know the remap yet, so do not use them in a
+remapped clone.
+
 ## 3. Model A results
 
 All cases: `josh clone file://<bare monorepo> <filter> <dir>`, edit,

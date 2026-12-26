@@ -160,6 +160,38 @@ changes only the `.layer/` directory of U:
 The lower file is the file of O, also when a layer between U and O
 contributes to `<p>`.
 
+### 4.6 Remapped view (optional)
+
+A live view or a per-layer clone of L can remap paths. This is a choice of
+the client, not of the repo: `jj layer-add --remap` and
+`layer josh-filter --remap`. The view (§4.3) does not change; only its
+paths move:
+
+1. A path in the own directory of L moves to the root: `<L>/<p>` shows
+   at `<p>`. This includes `LAYER.toml` of L.
+2. Each other layer X of the closure stays at its layer ID: `<X>/<p>`
+   shows at `<X>/<p>`. Contributions show at their target path, so they
+   follow the same rule.
+3. A path in a nested layer of L that is in the closure follows rule 2,
+   so it stays at its full layer ID (for example `platform/web/`, not
+   `web/`).
+4. The map must be a bijection. These cases are errors, not silent loss:
+   - An own path of L that moves to the path of a layer X of rule 2, or
+     inside it, or to a parent directory of it (for example
+     `product/core/x` when `core` is in the closure).
+   - A view path with no repo path, for example a new file in the real
+     directory of L when that directory is under an included layer.
+   - A closure that includes the root layer `.`: its files would share
+     the root with the files of L. The remap is refused.
+5. For L = `.`, the remap changes nothing.
+6. Paths in commands of the client (override, whiteout, restore) are view
+   paths. Records in `contrib.toml`, `LAYER.toml` entries and commits keep
+   repo paths.
+
+Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
+`core/`. So a Josh clone made with `layer josh-filter --remap` and a
+`jj layer-add --remap` workspace show the same paths.
+
 ## 5. Errors and warnings
 
 | Code | Meaning |
@@ -192,7 +224,7 @@ contributes to `<p>`.
 
 ## 7. Known limits of v0
 
-1. A Phase-1 checkout shows each file at its real path. Contributions are
+1. A Phase-1 checkout shows each file at its real path (no remap, §4.6). Contributions are
    visible in a `layer view` export, not in the working tree. A live view
    with write-back needs Phase 2 (Josh) or Phase 3 (jj).
 2. A sparse checkout hides files but does not protect them. Secret layers

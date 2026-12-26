@@ -204,21 +204,65 @@ fn josh_filter_root_and_nested_layers() {
     ]);
     let mut diags = Vec::new();
     assert_eq!(
-        r.josh_filter("a", false, &mut diags).unwrap(),
+        r.josh_filter("a", false, false, &mut diags).unwrap(),
         ":[::a/:exclude[::a/b/,::a/b/c/],::a/b/c/:exclude[::a/b/c/.layer/]]"
     );
     assert_eq!(
-        r.josh_filter("x", false, &mut diags).unwrap(),
+        r.josh_filter("x", false, false, &mut diags).unwrap(),
         ":[:/:exclude[::.layer/,::a/,::a/b/,::a/b/c/,::x/],::x/]"
     );
     assert!(diags.is_empty());
 }
 
 #[test]
+fn josh_filter_remap_puts_the_layer_at_the_root() {
+    let r = repo(&[
+        ("LAYER.toml", ""),
+        ("a/LAYER.toml", "include = [\"a/b/c\"]"),
+        ("a/b/LAYER.toml", ""),
+        ("a/b/c/LAYER.toml", ""),
+        ("x/LAYER.toml", "include = [\".\"]"),
+    ]);
+    let mut diags = Vec::new();
+    assert_eq!(
+        r.josh_filter("a", false, true, &mut diags).unwrap(),
+        ":[:/a:exclude[::b/,::b/c/],::a/b/c/:exclude[::a/b/c/.layer/]]"
+    );
+    // The root layer is already at the root.
+    assert_eq!(
+        r.josh_filter(".", false, true, &mut diags).unwrap(),
+        r.josh_filter(".", false, false, &mut diags).unwrap()
+    );
+    // Spec §4.6: no remap when the closure includes the root layer.
+    assert!(r.josh_filter("x", false, true, &mut diags).is_err());
+    assert!(diags.is_empty());
+}
+
+#[test]
+fn josh_filter_remap_refuses_a_colliding_own_path() {
+    let r = repo(&[
+        ("core/LAYER.toml", ""),
+        ("top/LAYER.toml", "include = [\"core\"]"),
+        ("top/core/x", "x"),
+    ]);
+    let e = r
+        .josh_filter("top", false, true, &mut Vec::new())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("top/core/x of layer top would show at core/x"),
+        "{e}"
+    );
+}
+
+#[test]
 fn josh_filter_rejects_reserved_characters() {
     for id in ["a b", "a\tb"] {
         let r = repo(&[(format!("{id}/LAYER.toml").as_str(), "")]);
-        assert!(r.josh_filter(id, false, &mut Vec::new()).is_err(), "{id:?}");
+        assert!(
+            r.josh_filter(id, false, false, &mut Vec::new()).is_err(),
+            "{id:?}"
+        );
     }
 }
 
@@ -234,7 +278,7 @@ fn josh_filter_e6_path_is_neither_cut_nor_mapped() {
         ("b/.layer/tree/core/slot", "from b"),
     ]);
     let mut diags = Vec::new();
-    let filter = r.josh_filter("top", true, &mut diags).unwrap();
+    let filter = r.josh_filter("top", true, false, &mut diags).unwrap();
     assert_eq!(diags.iter().map(|d| d.code).collect::<Vec<_>>(), ["E6"]);
     assert!(!filter.contains("core/slot"), "{filter}");
 }

@@ -364,6 +364,19 @@ fn josh_filter_overlay_maps_contributions_onto_targets() {
     );
 }
 
+#[test]
+fn josh_filter_remap_puts_the_layer_at_the_root() {
+    let (_tmp, repo) = fixture();
+    let out = layer(&repo, &["josh-filter", "--remap", "product"]);
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        ":[::core/:exclude[::core/.layer/],\
+         ::platform/:exclude[::platform/.layer/,::platform/web/],\
+         ::platform/web/:exclude[::platform/web/.layer/],:/product]\n"
+    );
+}
+
 /// Bare copy of the fixture with the pre-receive hook, and a work clone.
 fn server() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let (tmp, repo) = fixture();
