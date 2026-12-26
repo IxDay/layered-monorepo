@@ -169,6 +169,14 @@ only way out. `jj layer-log` is `jj log` limited to the closure of the
 layer, with `files()` over `Repo::closure_fileset`. See `docs/jj.md` §5,
 items 1 and 8.
 
+Status 2026-12-26: opt-in path remapping (spec §4.6).
+`jj layer-add <dest> <layer> --remap` shows the own directory of the
+layer at the root, and each included layer at its layer ID.
+`layer josh-filter --remap` gives a Josh clone with the same paths. One
+pure map (`src/remap.rs`) serves the view, the write-back, the refusals
+and `jj layer-override`/`layer-whiteout`. Collisions and paths with no
+repo path are errors. See `docs/jj.md` §5, item 6.
+
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
 - Store the active layer set in the operation log, as the jj "Sparse
@@ -193,6 +201,11 @@ switches.
    override record stored (a file next to the copy, or VCS metadata)?
 2. Must a layer checkout show the layer at the root (remapping), or is its
    real path fine? Remapping needs Josh (Phase 2) or jj (Phase 3).
+   Partly answered (2026-12-26): both work, as an opt-in per client
+   (spec §4.6). The layer goes to the root; included layers keep their
+   layer ID, the same as a model A Josh filter. Real paths stay the
+   default. Open: is remap the better default, and does the Phase 1
+   plain Git checkout need it (it cannot remap)?
 3. Must some layers be secret? A secret layer needs server-side read ACLs,
    and a Phase-1 sparse checkout does not hide anything.
 4. Target scale: number of files, commits per day, developers. This decides

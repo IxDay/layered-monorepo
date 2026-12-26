@@ -24,7 +24,7 @@ use jj_lib::store::Store;
 use layer::explicit::{self, Op};
 use layer::model::Blobs as _;
 
-use crate::wc::{LayerWorkingCopy, check_metadata, load_repo, read_tree, repo_path};
+use crate::wc::{LayerWorkingCopy, check_metadata, load_repo, path_map, read_tree, repo_path};
 
 fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
@@ -217,7 +217,8 @@ fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
 }
 
 /// `path` is a view path (relative to the current directory) of the
-/// current layer workspace. The view keeps repo paths, so it is the target.
+/// current layer workspace. In a remapped view, the target is its repo
+/// view path (spec §4.6); else the view path is the target.
 pub async fn explicit(
     ui: &mut Ui,
     command: &CommandHelper,
@@ -225,9 +226,10 @@ pub async fn explicit(
     op: Op,
 ) -> Result<(), CommandError> {
     let mut ws = command.workspace_helper(ui).await?;
-    let layer = layer_wc(&ws)?.layer().to_string();
-    let target = ws.parse_file_path(path)?;
-    let target = target.as_internal_file_string().to_string();
+    let wc = layer_wc(&ws)?;
+    let (layer, remap) = (wc.layer().to_string(), wc.remap());
+    let view_path = ws.parse_file_path(path)?;
+    let view_path = view_path.as_internal_file_string().to_string();
     let commit = ws
         .get_wc_commit()
         .await?
@@ -242,6 +244,9 @@ pub async fn explicit(
     }
     // A rewrite of a conflicted `contrib.toml` would drop the other sides.
     check_metadata(&repo, &rt, &layer).map_err(user)?;
+    let target = path_map(&repo, &layer, remap)
+        .and_then(|m| Ok(m.to_repo(&view_path)?))
+        .map_err(user)?;
     let plan = explicit::plan(&repo, &layer, &target, op).map_err(user)?;
 
     let mut builder = MergedTreeBuilder::new(tree.clone());

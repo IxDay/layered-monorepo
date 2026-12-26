@@ -10,6 +10,7 @@ use std::process::{Command, Output};
 
 use layer::git::Git;
 use layer::model::{Blobs, Repo};
+use layer::remap::Remap;
 
 const BIN: &str = env!("CARGO_BIN_EXE_jj-layer");
 
@@ -20,6 +21,15 @@ struct Ws {
 impl Ws {
     /// Fixture repo -> jj clone `mono` -> layer workspace `ws` on `main`.
     fn new(layer: &str) -> Self {
+        Self::with(layer, &[])
+    }
+
+    /// Same, with a remapped view (spec §4.6).
+    fn remapped(layer: &str) -> Self {
+        Self::with(layer, &["--remap"])
+    }
+
+    fn with(layer: &str, add_args: &[&str]) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fixture = tmp.path().join("fixture");
@@ -42,7 +52,9 @@ impl Ws {
             ws.tmp.path(),
             &["git", "clone", "--no-colocate", fx, "mono"],
         );
-        ws.ok(&ws.tmp.path().join("mono"), &["layer-add", "../ws", layer]);
+        let mut add = vec!["layer-add", "../ws", layer];
+        add.extend(add_args);
+        ws.ok(&ws.tmp.path().join("mono"), &add);
         ws.ok(&ws.dir(), &["new", "main"]);
         ws
     }
@@ -127,11 +139,24 @@ impl Ws {
 
     /// The files on disk equal `layer view <layer>` of `@`.
     fn assert_disk_is_view(&self, layer: &str) {
+        self.assert_disk_is(layer, Remap::identity());
+    }
+
+    /// The files on disk equal `layer view <layer>` of `@`, remapped.
+    fn assert_disk_is_remapped_view(&self, layer: &str) {
+        let (repo, _) = self.repo();
+        self.assert_disk_is(layer, Remap::new(&repo, layer).unwrap());
+    }
+
+    fn assert_disk_is(&self, layer: &str, remap: Remap) {
         let (repo, mut blobs) = self.repo();
         let want: BTreeMap<String, String> = repo
             .view(layer, &mut Vec::new())
             .into_iter()
-            .map(|(p, e)| (p, String::from_utf8(blobs.read(&e.oid).unwrap()).unwrap()))
+            .map(|(p, e)| {
+                let content = String::from_utf8(blobs.read(&e.oid).unwrap()).unwrap();
+                (remap.to_view(&p).unwrap(), content)
+            })
             .collect();
         let mut got = BTreeMap::new();
         disk(&self.dir(), &self.dir(), &mut got);
@@ -196,6 +221,10 @@ fn b1_b2_b3_edits_go_to_the_contributing_layer() {
 const B4_WARNING: &str = "Warning: Layer product refused these edits. They are not in the commit:\n  \
      E9 core/conf.d/10-core.conf: core is read-only in this view\n";
 
+const REFUSED_HINT: &str = "Hint: Run `jj layer-restore` to put back the view at these paths, or \
+     undo the edits by hand. Both `jj layer-restore` and a check-out keep a copy of each refused \
+     file in .jj/working_copy/refused/.\n";
+
 #[test]
 fn b4_edit_of_read_only_lower_file_is_refused() {
     let ws = Ws::new("product");
@@ -204,7 +233,10 @@ fn b4_edit_of_read_only_lower_file_is_refused() {
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains(B4_WARNING), "{err}");
+    assert!(
+        err.contains(&format!("{B4_WARNING}{REFUSED_HINT}")),
+        "{err}"
+    );
     // The edit stays on disk and out of the commit.
     assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=2");
     assert_eq!(ws.show("core/conf.d/10-core.conf"), "core=1");
@@ -908,4 +940,158 @@ fn layer_commands_refuse_a_conflicted_contrib_toml() {
     assert_eq!(diff, "");
     let list = ws.ok(&ws.dir(), &[skip, "resolve", "--list"]);
     assert!(list.starts_with(contrib), "{list}");
+}
+
+// Remapped view (spec §4.6): `layer-add --remap` shows the own files of
+// the layer at the root, and each included layer at its layer ID.
+
+#[test]
+fn remap_add_shows_own_files_at_the_root() {
+    let ws = Ws::remapped("product");
+    assert_eq!(ws.read("main.txt").unwrap(), "product main");
+    assert!(ws.read("LAYER.toml").unwrap().contains("platform/web"));
+    assert!(!ws.dir().join("product").exists());
+    assert_eq!(
+        ws.read("core/config.yaml").unwrap(),
+        "log: json\nworkers: 4\nport: 8080"
+    );
+    assert_eq!(ws.read("platform/web/app.txt").unwrap(), "web app");
+    assert_eq!(ws.read("core/legacy.txt"), None);
+    assert!(ws.summary().is_empty());
+    ws.assert_disk_is_remapped_view("product");
+    let state = fs::read_to_string(ws.dir().join(".jj/working_copy/layer_state")).unwrap();
+    assert!(state.contains("\nremap true\n"), "{state}");
+}
+
+#[test]
+fn remap_edits_land_at_repo_paths() {
+    let ws = Ws::remapped("product");
+    ws.write("main.txt", "v2");
+    ws.write("sub/new.txt", "new");
+    ws.write("core/config.yaml", "log: none");
+    ws.write("core/conf.d/30-new.conf", "n=1");
+    ws.write("platform/server.txt", "v2");
+    assert_eq!(
+        ws.summary(),
+        [
+            "M platform/.layer/tree/core/config.yaml",
+            "M platform/server.txt",
+            "A product/.layer/tree/core/conf.d/30-new.conf",
+            "M product/main.txt",
+            "A product/sub/new.txt",
+        ]
+    );
+    assert_eq!(ws.show("product/main.txt"), "v2");
+    ws.assert_disk_is_remapped_view("product");
+    // A delete of an override uncovers the lower file at the same path.
+    ws.rm("core/config.yaml");
+    ws.summary();
+    assert!(
+        ws.read("core/config.yaml")
+            .unwrap()
+            .starts_with("log: text")
+    );
+    ws.assert_disk_is_remapped_view("product");
+}
+
+#[test]
+fn remap_refuses_a_read_only_edit_at_its_view_path() {
+    let ws = Ws::remapped("product");
+    ws.write("main.txt", "v2");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let err = stderr_of(&ws, &["diff", "--summary"]);
+    assert!(
+        err.contains(&format!("{B4_WARNING}{REFUSED_HINT}")),
+        "{err}"
+    );
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=2");
+    let err = stderr_of(&ws, &["layer-restore", "core/conf.d/10-core.conf"]);
+    assert!(err.contains("Restored core/conf.d/10-core.conf"), "{err}");
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    assert_eq!(stderr_of(&ws, &["diff", "--summary"]), "");
+    ws.assert_disk_is_remapped_view("product");
+}
+
+#[test]
+fn remap_refuses_a_path_with_no_repo_path() {
+    // The real directory of `platform/web` is under the included
+    // `platform`, but the remap shows its files at the root.
+    let ws = Ws::remapped("platform/web");
+    assert_eq!(ws.read("app.txt").unwrap(), "web app");
+    assert_eq!(ws.read("platform/server.txt").unwrap(), "platform server");
+    ws.write("platform/web/x.txt", "x");
+    let err = stderr_of(&ws, &["diff", "--summary"]);
+    assert!(
+        err.contains(
+            "E1 platform/web/x.txt: platform/web/x.txt has no repo path: the remap shows \
+             platform/web/x.txt at x.txt"
+        ),
+        "{err}"
+    );
+    assert!(ws.summary().is_empty());
+    assert_eq!(ws.read("platform/web/x.txt").unwrap(), "x");
+    stderr_of(&ws, &["layer-restore"]);
+    assert_eq!(ws.read("platform/web/x.txt"), None);
+    ws.assert_disk_is_remapped_view("platform/web");
+}
+
+#[test]
+fn remap_layer_override_and_whiteout_take_view_paths() {
+    let ws = Ws::remapped("product");
+    let cwd = ws.dir().join("core/conf.d");
+    let out = ws.jj(&cwd, &["layer-override", "10-core.conf"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(
+        status.contains(
+            "override\tcore/conf.d/10-core.conf\tproduct/.layer/tree/core/conf.d/10-core.conf"
+        ),
+        "{status}"
+    );
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    ws.summary();
+    assert_eq!(
+        ws.show("product/.layer/tree/core/conf.d/10-core.conf"),
+        "core=2"
+    );
+    ws.ok(&ws.dir(), &["layer-whiteout", "platform/server.txt"]);
+    assert_eq!(ws.read("platform/server.txt"), None);
+    let contrib = ws.show("product/.layer/contrib.toml");
+    assert!(
+        contrib.contains("[[whiteout]]\npath = \"platform/server.txt\""),
+        "{contrib}"
+    );
+    ws.assert_disk_is_remapped_view("product");
+    // An own file maps to `product/main.txt`: E1, own layer.
+    let out = ws.jj(&ws.dir(), &["layer-override", "main.txt"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("product/main.txt"), "{err}");
+}
+
+#[test]
+fn remap_add_refuses_a_colliding_own_path() {
+    let ws = Ws::new("product");
+    ws.write("product/core/x.txt", "x");
+    let out = ws.jj(&ws.dir(), &["layer-add", "../ws2", "product", "--remap"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("product/core/x.txt of layer product would show at core/x.txt"),
+        "{err}"
+    );
+    assert!(!ws.tmp.path().join("ws2").exists());
+}
+
+#[test]
+fn state_file_without_remap_loads_as_no_remap() {
+    let ws = Ws::new("product");
+    let file = ws.dir().join(".jj/working_copy/layer_state");
+    let state = fs::read_to_string(&file).unwrap();
+    assert!(state.contains("\nremap false\n"), "{state}");
+    fs::write(&file, state.replace("remap false\n", "")).unwrap();
+    ws.write("product/main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    ws.assert_disk_is_view("product");
 }

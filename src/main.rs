@@ -65,6 +65,9 @@ enum Cmd {
         /// Map the view's contributions onto their targets (model B).
         #[arg(long)]
         overlay: bool,
+        /// Put the own directory of the layer at the root (spec §4.6).
+        #[arg(long)]
+        remap: bool,
     },
     /// Git hook entry points.
     Hook {
@@ -171,11 +174,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             known(&repo, &layer)?;
             rebase(&git, &repo, &mut blobs, &layer)
         }
-        Cmd::JoshFilter { layer, overlay } => {
+        Cmd::JoshFilter {
+            layer,
+            overlay,
+            remap,
+        } => {
             let (repo, _) = load(&git, &cli.rev, overlay)?;
             known(&repo, &layer)?;
             let mut diags = repo.diags.clone();
-            println!("{}", repo.josh_filter(&layer, overlay, &mut diags)?);
+            println!("{}", repo.josh_filter(&layer, overlay, remap, &mut diags)?);
             for d in diags.iter().filter(|d| d.is_error()) {
                 eprintln!("{d}");
             }
