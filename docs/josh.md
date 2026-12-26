@@ -95,9 +95,8 @@ Manual check with josh-cli 26.8.28 on the fixture: the clone has
 `LAYER.toml`, `main.txt` and `.layer/` at the root, and `core/`,
 `platform/` and `platform/web/` at their layer IDs. One commit that edits
 `main.txt` and `platform/server.txt` lands in the monorepo as
-`product/main.txt` and `platform/server.txt`. Limit: `layer setup` and the
-pre-commit hook do not know the remap yet, so do not use them in a
-remapped clone.
+`product/main.txt` and `platform/server.txt`. To prepare a remapped
+clone, run `layer setup <layer> --remap` (§8.3).
 
 ## 3. Model A results
 
@@ -517,6 +516,58 @@ Tests: `setup_records_layer_and_installs_hook`,
 `setup_refuses_paths_the_josh_filter_drops`,
 `setup_allows_a_nested_layer_the_filter_includes`,
 `pre_commit_refuses_layer_dir_of_another_layer`.
+
+**Remapped clone (added 2026-12-26).** A clone made with `layer
+josh-filter --remap <layer>` (§2) shows the own files of the layer at the
+root. Prepare it with `layer setup <layer> --remap`:
+
+```sh
+git clone "http://<proxy>/mono.git$(layer josh-filter --remap product).git" product
+cd product
+layer setup --remap product
+```
+
+- The flag is explicit. `layer setup` also checks the tree at `HEAD`: a
+  remapped clone of L has L's `LAYER.toml` at the root and no
+  `<L>/LAYER.toml`. A wrong flag stops `setup` with a hint, in both
+  directions. The check uses Git objects only, so it does not depend on
+  the form of the URL. (Detection from the URL alone was rejected: a
+  remote can be renamed, rewritten by `insteadOf`, or encoded.)
+- `setup` writes the layer to `.git/layer-remap`. Each command then reads
+  the clone tree, finds the closure from the `LAYER.toml` files of the
+  clone (L's at the root, each included layer's at its layer ID), and maps
+  each clone path to its repo path with `layer::remap::Remap` before it
+  loads the layers.
+- The pre-commit hook applies the excluded directories of the filter to
+  the clone path (the excludes of `:/<layer>` are relative to the layer, so
+  they are clone paths too). Then it applies the E9 rules (read-only,
+  outside the closure) to the repo path. It reports the clone path, and
+  the repo path when it differs:
+  `E9 product core/LICENSE not writable from product (owned by core)`.
+- `layer view`, `override` and `whiteout` take and print clone paths
+  (spec §4.6 rule 6). `override` and `whiteout` write to `.layer/` at the
+  clone root, and refuse `--layer` of another layer (the filter drops its
+  `.layer/`). `check` and `josh-filter` load the mapped tree.
+- `layer rebase` and `layer checkout` refuse in a remapped clone.
+- Limit for every model A clone, remapped or not: the filter drops the
+  `.layer/` of the included layers, so `layer view` in the clone does not
+  show their contributions (in the fixture, the `platform` override of
+  `core/config.yaml`).
+
+Results of `scripts/josh-proxy-e2e.nu` on the fixture (clone of `product`
+through josh-proxy with the `--remap` filter):
+
+| Case | Result |
+|---|---|
+| R1 clone, `layer setup --remap product` | Works. `LAYER.toml`, `main.txt` and `.layer/` at the root; `core/`, `platform/`, `platform/web/` at their layer IDs. |
+| R2 edit `main.txt` and `platform/server.txt`, push | Works. One monorepo commit: `product/main.txt` and `platform/server.txt`. |
+| R3 edit read-only `core/LICENSE` | Refused by the pre-commit hook: `E9 product core/LICENSE not writable from product (owned by core)`. |
+| R4 `layer override core/conf.d/10-core.conf` (a clone path), edit, push | The override goes to `.layer/` at the clone root. The pusher of the script does not own `product`, so the pre-receive hook refuses it with E10 on `product/.layer/contrib.toml` and `product/.layer/tree/core/conf.d/10-core.conf`: the clone paths map to the right repo paths. |
+
+Tests: `setup_checks_the_remapped_layout`,
+`pre_commit_maps_remapped_clone_paths`,
+`view_and_override_use_remapped_clone_paths` (`tests/cli.rs`),
+`remap_from_a_clone_tree_equals_the_repo_remap` (`tests/remap.rs`).
 
 ### 8.4 Open questions
 
