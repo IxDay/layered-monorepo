@@ -128,7 +128,8 @@ M platform/.layer/tree/core/config.yaml
 
 - The commit tree is the whole repo, as in Phase 1. Only the working copy
   is a view. So history, change IDs, conflicts, `jj git push` and other
-  workspaces stay normal jj (push not tested here).
+  workspaces stay normal jj. `jj git push` from a layer workspace works
+  (`docs/clients.md`).
 - jj's own `TreeState` (the engine of the local working copy) tracks the
   **view** tree on disk. The spike adds no file-system code.
 - `check_out(commit)`: read the commit tree, load the `layer` model, build

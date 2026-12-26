@@ -57,3 +57,8 @@ run = "nu scripts/josh-proxy-e2e.nu"
 description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--keep]"
 depends = ["release"]
 run = "nu scripts/jj-scale.nu"
+
+[tasks.cross-client]
+description = "Phase 1, Josh and jj clients agree on the fixture (docs/clients.md): [work] [--port N]"
+depends = ["release"]
+run = "nu scripts/cross-client.nu"
