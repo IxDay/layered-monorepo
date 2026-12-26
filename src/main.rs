@@ -708,13 +708,6 @@ fn protected(
 fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -> Result<ExitCode> {
     let layer = current(git, layer)?;
     let remap = remapped(git)?;
-    if let Some(r) = &remap
-        && *r != layer
-    {
-        bail!(
-            "this clone shows the remapped view of {r}: it cannot change the contributions of {layer}"
-        );
-    }
     let (repo, mut blobs, map) = load_mapped(git, rev, true, remap.as_deref())?;
     known(&repo, &layer)?;
     let plan = explicit::plan(&repo, &layer, &map.to_repo(path)?, op)?;

@@ -459,7 +459,7 @@ fn josh_filter_selects_own_files_of_closure() {
     assert!(out.status.success());
     assert_eq!(
         stdout(&out),
-        ":[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/web/]]\n"
+        ":[::core/,::platform/:exclude[::platform/web/]]\n"
     );
 }
 
@@ -488,9 +488,7 @@ fn josh_filter_remap_puts_the_layer_at_the_root() {
     assert!(out.status.success());
     assert_eq!(
         stdout(&out),
-        ":[::core/:exclude[::core/.layer/],\
-         ::platform/:exclude[::platform/.layer/,::platform/web/],\
-         ::platform/web/:exclude[::platform/web/.layer/],:/product]\n"
+        ":[::core/,::platform/:exclude[::platform/web/],::platform/web/,:/product]\n"
     );
 }
 
@@ -1034,7 +1032,7 @@ fn setup_refuses_paths_the_josh_filter_drops() {
     assert!(layer(&clone, &["setup", "platform"]).status.success());
     assert_eq!(
         fs::read_to_string(clone.join(".git/layer-excluded")).unwrap(),
-        "+core/\n-core/.layer/\n+platform/\n-platform/web/\n"
+        "+core/\n+platform/\n-platform/web/\n"
     );
     fs::write(clone.join("platform/web/new.txt"), "x\n").unwrap();
     git(&clone, &["add", "-A"]);
@@ -1101,10 +1099,10 @@ fn setup_allows_a_nested_layer_the_filter_includes() {
     assert!(out.status.success(), "{}", stderr(&out));
 }
 
-// Josh drops a push under an excluded `.layer/` with no error, so the hook
-// must refuse it, although spec §3.3 allows it in a full checkout.
+// Spec §3.3: the model A filter keeps the `.layer/` of every closure layer,
+// so the hook allows a writable one and refuses a read-only one (E9).
 #[test]
-fn setup_refuses_layer_dir_the_josh_filter_drops() {
+fn setup_allows_layer_dir_of_writable_included_layer() {
     let (tmp, repo) = fixture();
     let clone = tmp.path().join("clone");
     assert!(
@@ -1125,12 +1123,24 @@ fn setup_refuses_layer_dir_the_josh_filter_drops() {
             .success()
     );
     assert!(layer(&clone, &["setup", "platform/web"]).status.success());
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/layer-excluded")).unwrap(),
+        "+core/\n+platform/\n-platform/web/\n+platform/web/\n"
+    );
     fs::write(clone.join("platform/.layer/tree/core/config.yaml"), "x\n").unwrap();
     git(&clone, &["add", "-A"]);
     let out = git(&clone, &["commit", "-qm", "edit platform override"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    fs::create_dir_all(clone.join("core/.layer")).unwrap();
+    fs::write(clone.join("core/.layer/contrib.toml"), "").unwrap();
+    git(&clone, &["add", "-A"]);
+    let out = git(&clone, &["commit", "-qm", "edit core .layer"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("in platform/.layer/"),
+        stderr(&out).contains(
+            "E9\tplatform/web\tcore/.layer/contrib.toml\tnot writable from platform/web (owned by core)"
+        ),
         "{}",
         stderr(&out)
     );
@@ -1138,7 +1148,7 @@ fn setup_refuses_layer_dir_the_josh_filter_drops() {
 
 /// A clone with the tree that `josh-filter --remap product` gives (checked
 /// with josh-filter 26.8.28): product's own files at the root, the other
-/// layers at their layer IDs without their `.layer/`. Its origin URL has the
+/// layers at their layer IDs with their `.layer/`. Its origin URL has the
 /// remap filter, as a josh-proxy clone would.
 fn remapped_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let (tmp, repo) = fixture();
@@ -1154,11 +1164,6 @@ fn remapped_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
     git(&clone, &["config", "user.name", "t"]);
     git(&clone, &["config", "user.email", "t@example.invalid"]);
     git(&clone, &["config", "commit.gpgsign", "false"]);
-    assert!(
-        git(&clone, &["rm", "-rq", "platform/.layer"])
-            .status
-            .success()
-    );
     let mv = git(
         &clone,
         &[
@@ -1199,8 +1204,7 @@ fn setup_checks_the_remapped_layout() {
     );
     assert_eq!(
         fs::read_to_string(clone.join(".git/layer-excluded")).unwrap(),
-        "+core/\n-core/.layer/\n+platform/\n-platform/.layer/\n-platform/web/\n\
-         +platform/web/\n-platform/web/.layer/\n+\n"
+        "+core/\n+platform/\n-platform/web/\n+platform/web/\n+\n"
     );
 }
 
@@ -1231,14 +1235,19 @@ fn pre_commit_maps_remapped_clone_paths() {
     );
     git(&clone, &["checkout", "-q", "core/LICENSE"]);
 
-    // The `.layer/` of an included layer: the filter drops it.
-    fs::create_dir_all(clone.join("platform/.layer")).unwrap();
-    fs::write(clone.join("platform/.layer/contrib.toml"), "").unwrap();
+    // The `.layer/` of an included layer: writable platform, read-only core.
+    fs::write(clone.join("platform/.layer/tree/core/config.yaml"), "v2\n").unwrap();
+    let out = git(&clone, &["commit", "-qam", "platform .layer"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::create_dir_all(clone.join("core/.layer")).unwrap();
+    fs::write(clone.join("core/.layer/contrib.toml"), "").unwrap();
     git(&clone, &["add", "-A"]);
-    let out = git(&clone, &["commit", "-qm", "platform .layer"]);
+    let out = git(&clone, &["commit", "-qm", "core .layer"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("E9\tproduct\tplatform/.layer/contrib.toml\tin platform/.layer/"),
+        stderr(&out).contains(
+            "E9\tproduct\tcore/.layer/contrib.toml\tnot writable from product (owned by core)"
+        ),
         "{}",
         stderr(&out)
     );
@@ -1252,15 +1261,11 @@ fn view_and_override_use_remapped_clone_paths() {
             .status
             .success()
     );
-    // A model A filter drops `platform/.layer/`, so the clone has no
-    // platform override of core/config.yaml.
+    // The clone has the `.layer/` of every closure layer, so its view is
+    // the full view (with the platform override), at clone paths.
     let view = stdout(&layer(&clone, &["view", "product"]));
     let expected = fs::read_to_string(root().join("fixtures/expected/views/product.tsv"))
         .unwrap()
-        .replace(
-            "core/config.yaml\tplatform\toverride\tstale",
-            "core/config.yaml\tcore\town",
-        )
         .replace("product/LAYER.toml", "LAYER.toml")
         .replace("product/main.txt", "main.txt");
     let sorted = |s: &str| {
@@ -1291,12 +1296,37 @@ fn view_and_override_use_remapped_clone_paths() {
         "{view}"
     );
 
-    let out = layer(&clone, &["override", "--layer", "platform", "core/LICENSE"]);
-    assert!(!out.status.success());
+    // The lower content of core/config.yaml is the platform override, not
+    // the file of core: the clone has `platform/.layer/`.
+    let out = layer(&clone, &["override", "core/config.yaml"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(clone.join(".layer/tree/core/config.yaml")).unwrap(),
+        "log: json\nworkers: 4\nport: 8080\n"
+    );
+    let contrib = fs::read_to_string(clone.join(".layer/contrib.toml")).unwrap();
+    assert!(contrib.contains("from = \"platform\""), "{contrib}");
+
+    // A writable included layer: its `.layer/` is at its layer ID.
+    let out = layer(
+        &clone,
+        &[
+            "override",
+            "--layer",
+            "platform",
+            "core/conf.d/10-core.conf",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("remapped view of product"),
-        "{}",
-        stderr(&out)
+        clone
+            .join("platform/.layer/tree/core/conf.d/10-core.conf")
+            .exists()
+    );
+    let contrib = fs::read_to_string(clone.join("platform/.layer/contrib.toml")).unwrap();
+    assert!(
+        contrib.contains("path = \"core/conf.d/10-core.conf\""),
+        "{contrib}"
     );
     for args in [&["rebase"][..], &["checkout", "product"][..]] {
         let out = layer(&clone, args);

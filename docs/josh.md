@@ -44,16 +44,24 @@ mise run josh-scale .work/scale/r100k group0/l45 1000
 
 `layer josh-filter <layer>` prints one composition with one part per layer
 of the closure: the layer directory minus all nested layer directories
-(spec §3.1), and minus `.layer/` for every layer except the requested one
-(spec §3.3: a commit from L can change L's own `.layer/`). Nested layers
-that are in the closure get their own part.
+(spec §3.1). Each part keeps the `.layer/` of its layer, as a sparse
+checkout does (spec §3.1, decision 2026-12-26). Nested layers that are in
+the closure get their own part.
 
 ```
 $ layer josh-filter platform
-:[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/web/]]
+:[::core/,::platform/:exclude[::platform/web/]]
 ```
 
-The root layer `.` becomes `:/:exclude[::.layer/,::<every other layer>/]`.
+The root layer `.` becomes `:/:exclude[::<every other layer>/]`.
+
+Until 2026-12-26 the filter also cut the `.layer/` of each included
+layer. Then a `platform/web` clone could not edit the `platform`
+override (spec §3.3 allows it), `layer view` in a clone missed the
+contributions of the included layers, and `layer override` in a clone
+copied the wrong lower content (the file of the owner, not the visible
+override). `docs/clients.md` §3 has the check, the cost and the
+push-back test.
 Paths that need quoting in Josh syntax (`:`, `,`, `[`, space, ...) are
 refused.
 
@@ -87,8 +95,7 @@ collide with an included layer.
 
 ```
 $ layer josh-filter --remap product
-:[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/.layer/,::platform/web/],
-  ::platform/web/:exclude[::platform/web/.layer/],:/product]
+:[::core/,::platform/:exclude[::platform/web/],::platform/web/,:/product]
 ```
 
 Manual check with josh-cli 26.8.28 on the fixture: the clone has
@@ -105,7 +112,7 @@ All cases: `josh clone file://<bare monorepo> <filter> <dir>`, edit,
 
 | Case | Result |
 |---|---|
-| A1 clone `platform` | Works. 10 files: `core/*`, `platform/{LAYER.toml,server.txt}` and `platform/.layer/`; no `platform/web/`, no `core/.layer/`. History: the 2 commits that touch them. |
+| A1 clone `platform` | Works. 10 files: `core/*`, `platform/{LAYER.toml,server.txt}` and `platform/.layer/`; no `platform/web/`, no `core/.layer/`. History: the 2 commits that touch them. (Filter of 2026-12-09; the filter now keeps the `.layer/` of every closure layer, §2.) |
 | A2 edit `platform/server.txt`, push | Works. Monorepo commit `platform: v2` changes only `platform/server.txt`. |
 | A3 one commit over `platform/web`, `platform`, `core` | Works. One monorepo commit, 3 files in 3 layers. |
 | A4 push from a stale clone | Refused (`! [rejected] ... (fetch first)`, exit 1). `josh fetch` + `git rebase origin/main` + push works. |
@@ -312,7 +319,7 @@ mise run josh-proxy-e2e -- .work/pe-1m --large .work/scale/r1m --large-layer gro
 The clone URL is the output of `layer josh-filter`, unescaped:
 
 ```
-git clone 'http://127.0.0.1:8765/mono.git:[::core/:exclude[::core/.layer/],::platform/:exclude[::platform/web/]].git' platform
+git clone 'http://127.0.0.1:8765/mono.git:[::core/,::platform/:exclude[::platform/web/]].git' platform
 ```
 
 ### 7.2 Results on the fixture
@@ -501,21 +508,23 @@ The clone does not contain the nested layers that the filter excludes (for
 `platform`: `platform/web/`). Without them, the hook sees a new file under
 `platform/web/` as a `platform` file, and josh-proxy drops it on push
 without an error (P7). So `layer setup` also reads the filter in the URL of
-`origin`, and writes its included (`+dir`) and excluded (`-dir`, not
-`.layer/`) directories to `.git/layer-excluded`. The pre-commit hook
+`origin`, and writes its included (`+dir`) and excluded (`-dir`)
+directories to `.git/layer-excluded`. The pre-commit hook
 refuses a path when the longest matching entry is an exclude (E9). So a
 `platform/web` clone can still change `platform/web/`: that filter excludes
 it from the `platform` part, but includes it as its own part.
-Spec §3.3 lets a commit change the `.layer/` of each writable layer. A
-model A filter keeps only the `.layer/` of L, and Josh drops a push under
-an excluded path with no error (P7). So in a Josh clone, `layer setup`
-records those `.layer/` directories as excluded, and the hook refuses them
-(`setup_refuses_layer_dir_the_josh_filter_drops`).
+Spec §3.3 lets a commit change the `.layer/` of each writable layer. The
+model A filter keeps the `.layer/` of every closure layer (§2), so the
+hook applies the normal E9 rule to it: a writable layer's `.layer/` is
+allowed, a read-only one's is refused
+(`setup_allows_layer_dir_of_writable_included_layer`). Until 2026-12-26
+the filter cut those directories and the hook refused all of them.
 
 Tests: `setup_records_layer_and_installs_hook`,
 `setup_refuses_paths_the_josh_filter_drops`,
 `setup_allows_a_nested_layer_the_filter_includes`,
-`pre_commit_refuses_layer_dir_of_another_layer`.
+`setup_allows_layer_dir_of_writable_included_layer`,
+`pre_commit_refuses_layer_dir_of_read_only_layer`.
 
 **Remapped clone (added 2026-12-26).** A clone made with `layer
 josh-filter --remap <layer>` (§2) shows the own files of the layer at the
@@ -546,13 +555,14 @@ layer setup --remap product
   `E9 product core/LICENSE not writable from product (owned by core)`.
 - `layer view`, `override` and `whiteout` take and print clone paths
   (spec §4.6 rule 6). `override` and `whiteout` write to `.layer/` at the
-  clone root, and refuse `--layer` of another layer (the filter drops its
-  `.layer/`). `check` and `josh-filter` load the mapped tree.
+  clone root; with `--layer <X>` of an included layer, to `<X>/.layer/`.
+  `check` and `josh-filter` load the mapped tree.
 - `layer rebase` and `layer checkout` refuse in a remapped clone.
-- Limit for every model A clone, remapped or not: the filter drops the
-  `.layer/` of the included layers, so `layer view` in the clone does not
-  show their contributions (in the fixture, the `platform` override of
-  `core/config.yaml`).
+- The clone has the `.layer/` of every closure layer (§2), so `layer view`
+  in the clone is the full view, and the lower content of an override is
+  the visible one (in the fixture, the `platform` override of
+  `core/config.yaml`). Before 2026-12-26 the filter cut those
+  directories, and both were wrong.
 
 Results of `scripts/josh-proxy-e2e.nu` on the fixture (clone of `product`
 through josh-proxy with the `--remap` filter):

@@ -206,11 +206,11 @@ fn josh_filter_root_and_nested_layers() {
     let mut diags = Vec::new();
     assert_eq!(
         r.josh_filter("a", false, false, &mut diags).unwrap(),
-        ":[::a/:exclude[::a/b/,::a/b/c/],::a/b/c/:exclude[::a/b/c/.layer/]]"
+        ":[::a/:exclude[::a/b/,::a/b/c/],::a/b/c/]"
     );
     assert_eq!(
         r.josh_filter("x", false, false, &mut diags).unwrap(),
-        ":[:/:exclude[::.layer/,::a/,::a/b/,::a/b/c/,::x/],::x/]"
+        ":[:/:exclude[::a/,::a/b/,::a/b/c/,::x/],::x/]"
     );
     assert!(diags.is_empty());
 }
@@ -227,7 +227,7 @@ fn josh_filter_remap_puts_the_layer_at_the_root() {
     let mut diags = Vec::new();
     assert_eq!(
         r.josh_filter("a", false, true, &mut diags).unwrap(),
-        ":[:/a:exclude[::b/,::b/c/],::a/b/c/:exclude[::a/b/c/.layer/]]"
+        ":[:/a:exclude[::b/,::b/c/],::a/b/c/]"
     );
     // The root layer is already at the root.
     assert_eq!(
