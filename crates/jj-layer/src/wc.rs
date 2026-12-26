@@ -43,7 +43,8 @@ use jj_lib::working_copy::{
     SnapshotStats, UntrackedReason, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
 };
 use layer::model::{
-    Blobs, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, is_reserved, layer_file_id, prefix,
+    Blobs, ContribToml, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, is_reserved, layer_file_id,
+    prefix,
 };
 use layer::remap::Remap;
 use layer::writeback::{Change, RepoChange, contrib_file, tree_path, write_back};
@@ -456,13 +457,133 @@ pub async fn has_layer(tree: &MergedTree, layer: &str) -> Result<bool, BoxError>
 }
 
 /// Above this many paths, an incremental update falls back to a full
-/// build: each path costs one lookup per closure layer.
-const PATCH_LIMIT: usize = 10_000;
+/// build: each path costs one lookup per closure layer. Measured break-even
+/// (docs/jj.md §7.6): about 20,000 paths for a 385k-file view.
+const PATCH_LIMIT: usize = 20_000;
+
+/// `PATCH_LIMIT`, or `JJ_LAYER_PATCH_LIMIT` to measure both ways.
+fn patch_limit() -> usize {
+    std::env::var("JJ_LAYER_PATCH_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(PATCH_LIMIT)
+}
 
 /// `JJ_LAYER_VERIFY_VIEW=1`: also run the full build after each
 /// incremental one and fail if the results differ. The tests set it.
 fn verify() -> bool {
     std::env::var_os("JJ_LAYER_VERIFY_VIEW").is_some_and(|v| v == "1")
+}
+
+/// `JJ_LAYER_VIEW_LOG=<file>`: append one line per view update and
+/// write-back, `incremental` or `full: <reason>`. For tests and timings.
+fn log_view(what: &str, how: Result<(), &str>) {
+    let Some(file) = std::env::var_os("JJ_LAYER_VIEW_LOG") else {
+        return;
+    };
+    let line = match how {
+        Ok(()) => format!("{what} incremental\n"),
+        Err(reason) => format!("{what} full: {reason}\n"),
+    };
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+}
+
+/// Why an incremental update is not sure: the full build runs instead.
+type Fallback = &'static str;
+
+/// The content of the file at `path` in a resolved tree; `None` if absent.
+/// `Err(Fallback)` for another kind of value.
+async fn file_content(
+    tree: &MergedTree,
+    path: &str,
+) -> Result<Result<Option<Vec<u8>>, Fallback>, BoxError> {
+    let rp = repo_path(path)?;
+    Ok(match tree.path_value(&rp).await?.into_resolved() {
+        Ok(None) => Ok(None),
+        Ok(Some(TreeValue::File { id, .. })) => Ok(Some(read_blob(tree.store(), &rp, &id).await?)),
+        _ => Err("metadata is not a file"),
+    })
+}
+
+/// Override and whiteout bases per target path of a `contrib.toml`, parsed
+/// as `Repo::load_contribs` does (invalid TOML: no records).
+fn contrib_records(content: Option<&[u8]>) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+    let parsed: ContribToml = content
+        .and_then(|c| toml::from_str(&String::from_utf8_lossy(c)).ok())
+        .unwrap_or_default();
+    let mut out: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for r in parsed.overrides {
+        out.entry(r.path).or_default().0.push(r.base);
+    }
+    for r in parsed.whiteouts {
+        out.entry(r.path).or_default().1.push(r.base);
+    }
+    out
+}
+
+/// The `LAYER.toml` fields that the view reads: `include` (the closure),
+/// `slots`, `dropins` and `sealed` (which contributions are valid).
+/// `owners` and `readonly` do not change the view.
+fn view_fields(content: &[u8]) -> [Vec<String>; 4] {
+    let c = LayerToml::parse(content).unwrap_or_default();
+    [c.include, c.slots, c.dropins, c.sealed]
+}
+
+/// Repo view paths whose view entry can change when the `LAYER.toml` or
+/// `contrib.toml` at `path` changes from `old` to `new`, besides `path`
+/// itself. `ids` is the closure of the layer in `new`.
+///
+/// - `contrib.toml` of a closure layer: the targets whose records differ.
+///   The model reads a record only at its target.
+/// - `contrib.toml` of another layer: none. Only closure layers
+///   contribute to the view.
+/// - `LAYER.toml` of a layer in both trees: none if `view_fields` are
+///   equal, or if the layer is outside the closure. Else a full build.
+/// - An added or removed `LAYER.toml` changes the owner of paths: a
+///   full build.
+async fn metadata_targets(
+    old: &MergedTree,
+    new: &MergedTree,
+    ids: &BTreeSet<String>,
+    path: &str,
+) -> Result<Result<BTreeSet<String>, Fallback>, BoxError> {
+    let (before, after) = match (
+        file_content(old, path).await?,
+        file_content(new, path).await?,
+    ) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+    };
+    if let Some(id) = layer_file_id(path) {
+        return Ok(match (before, after) {
+            (Some(b), Some(a)) if !ids.contains(&id) || view_fields(&b) == view_fields(&a) => {
+                Ok(BTreeSet::new())
+            }
+            (Some(_), Some(_)) => Err("a LAYER.toml field that the view reads changed"),
+            _ => Err("a LAYER.toml was added or removed"),
+        });
+    }
+    let Some(id) = metadata_of(path) else {
+        return Ok(Ok(BTreeSet::new()));
+    };
+    if !ids.contains(&id) {
+        return Ok(Ok(BTreeSet::new()));
+    }
+    let (b, a) = (
+        contrib_records(before.as_deref()),
+        contrib_records(after.as_deref()),
+    );
+    // A record at an invalid path matches no file.
+    Ok(Ok(b
+        .keys()
+        .chain(a.keys())
+        .filter(|t| b.get(*t) != a.get(*t) && RepoPathBuf::from_internal_string(*t).is_ok())
+        .cloned()
+        .collect()))
 }
 
 fn resolved(t: &MergedTree) -> bool {
@@ -548,35 +669,47 @@ async fn patch_closure(
 
 /// The view of `new`, as a patch of `old_view` (the view of `old`) at the
 /// paths that differ between `old` and `new`. `MergedTree::diff` skips
-/// equal subtrees, so the cost is O(changes). `None` when only a full
-/// build is sure: a `LAYER.toml` or `contrib.toml` differs, a tree has a
-/// conflict, the layer is missing, too many paths differ, or a path does
-/// not map to the view.
+/// equal subtrees, so the cost is O(changes). A changed `LAYER.toml` or
+/// `contrib.toml` adds the targets of `metadata_targets`. `Err(Fallback)`
+/// when only a full build is sure: a tree has a conflict, the layer is
+/// missing, a metadata change needs it, too many paths differ, or a path
+/// does not map to the view.
 async fn patch_view(
     old: &MergedTree,
     old_view: &MergedTree,
     new: &MergedTree,
     layer: &str,
     remap: bool,
-) -> Result<Option<MergedTree>, BoxError> {
+) -> Result<Result<MergedTree, Fallback>, BoxError> {
     if !resolved(old) || !resolved(old_view) {
-        return Ok(None);
+        return Ok(Err("conflict"));
     }
     let Some(ids) = patch_closure(new, layer).await? else {
-        return Ok(None);
+        return Ok(Err("conflict or no layer"));
     };
+    let limit = patch_limit();
     let mut targets = BTreeSet::new();
+    let mut metadata = Vec::new();
     let mut diff = old.diff(new, &EverythingMatcher);
     while let Some(entry) = diff.next().await {
         entry.values?;
         let p = entry.path.as_internal_file_string();
         if metadata_of(p).is_some() {
-            return Ok(None);
+            metadata.push(p.to_string());
         }
         targets.extend(view_targets(p));
-        if targets.len() > PATCH_LIMIT {
-            return Ok(None);
+        if targets.len() > limit {
+            return Ok(Err("too many paths"));
         }
+    }
+    for p in &metadata {
+        match metadata_targets(old, new, &ids, p).await? {
+            Ok(t) => targets.extend(t),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if targets.len() > limit {
+        return Ok(Err("too many paths"));
     }
     let mut rt = read_paths(new, &ids, &targets).await?;
     let repo = load_repo(&mut rt)?;
@@ -594,12 +727,22 @@ async fn patch_view(
                 };
                 builder.set_or_remove(repo_path(&shown)?, Some(rt.values[&src].clone()));
             }
-            (Some(_), Err(_)) => return Ok(None),
-            (None, Ok(shown)) => builder.set_or_remove(repo_path(&shown)?, None),
+            (Some(_), Err(_)) => return Ok(Err("a path does not map to the view")),
+            (None, Ok(shown)) => {
+                // Remove a file only: a record can name a directory.
+                let shown = repo_path(&shown)?;
+                let is_file = matches!(
+                    old_view.path_value(&shown).await?.as_resolved(),
+                    Some(Some(v)) if id_hex(v).is_some()
+                );
+                if is_file {
+                    builder.set_or_remove(shown, None);
+                }
+            }
             (None, Err(_)) => {}
         }
     }
-    Ok(Some(builder.write_tree().await?))
+    Ok(Ok(builder.write_tree().await?))
 }
 
 /// The view of `new`: a patch of `old_view` when it is sure, else a full
@@ -613,9 +756,10 @@ async fn next_view(
 ) -> Result<MergedTree, BoxError> {
     let patched = match old_view {
         Some(old_view) => patch_view(old, old_view, new, layer, remap).await?,
-        None => None,
+        None => Err("no exact old view"),
     };
-    let Some(patched) = patched else {
+    log_view("view", patched.as_ref().map(|_| ()).map_err(|e| *e));
+    let Ok(patched) = patched else {
         return view_tree(new, layer, remap).await;
     };
     if verify() {
@@ -888,6 +1032,7 @@ impl LockedLayerWorkingCopy {
         };
         let mut meta = read_paths(tree, &ids, &BTreeSet::new()).await?;
         let map = path_map(&load_repo(&mut meta)?, layer, self.wc.state.remap)?;
+        let limit = patch_limit();
         let mut targets = BTreeSet::new();
         let mut diff = view.diff(disk, &EverythingMatcher);
         while let Some(entry) = diff.next().await {
@@ -896,7 +1041,7 @@ impl LockedLayerWorkingCopy {
             if let Ok(p) = map.to_repo(entry.path.as_internal_file_string()) {
                 targets.insert(p);
             }
-            if targets.len() > PATCH_LIMIT {
+            if targets.len() > limit {
                 return Ok(None);
             }
         }
@@ -912,9 +1057,11 @@ impl LockedLayerWorkingCopy {
     ) -> Result<Mapped, BoxError> {
         let layer = self.wc.state.layer.clone();
         let Some(mut rt) = self.read_for_edits(view, disk).await? else {
+            log_view("write-back", Err("not sure"));
             let mut rt = read_tree(&self.wc.repo_tree, &layer).await?;
             return self.write_back(&mut rt, view, disk).await;
         };
+        log_view("write-back", Ok(()));
         let mapped = self.write_back(&mut rt, view, disk).await?;
         if verify() {
             let mut full = read_tree(&self.wc.repo_tree, &layer).await?;

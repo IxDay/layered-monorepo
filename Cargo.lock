@@ -2403,6 +2403,7 @@ dependencies = [
  "jj-lib",
  "layer",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

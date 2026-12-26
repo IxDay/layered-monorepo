@@ -288,9 +288,12 @@ jj API surface used:
    a switch between commits now cost O(edits) in the layer code: they
    patch the view tree at the changed paths (§7.5). At 1M files they
    cost the same as a `status` without edits (the stock jj stat of the
-   view), and memory stays below 200 MB. A change of a `LAYER.toml` or
-   `contrib.toml` still builds the full view, from the directories of
-   the closure only. The first check-out stays bound by file writes.
+   view), and memory stays below 200 MB. A change of a `contrib.toml`
+   (`jj layer-override`, `jj layer-whiteout`, a delete of an override)
+   and a `LAYER.toml` change of `owners` or `readonly` also patch the
+   view (§7.6). Other `LAYER.toml` changes still build the full view,
+   from the directories of the closure only. The first check-out stays
+   bound by file writes.
 6. **Path remapping: DONE (2026-12-26), opt-in.** By default the view
    keeps real paths, as in Phase 1. `jj layer-add <dest> <layer> --remap`
    makes a workspace with the remapped view of spec §4.6: the own
@@ -526,9 +529,10 @@ nothing left to save.
    paths. `layer::writeback` and `layer::remap` do not change.
 
    A full build stays in use when a `LAYER.toml` or `contrib.toml`
-   changes, when a tree has a conflict, when the layer is missing, when
-   more than 10,000 paths change, when a path does not map to the view,
-   and for a state file without a view tree. `jj workspace update-stale`
+   changes (narrowed in §7.6), when a tree has a conflict, when the
+   layer is missing, when more paths change than the limit (10,000;
+   20,000 since §7.6), when a path does not map to the view, and for a
+   state file without a view tree. `jj workspace update-stale`
    (`reset`, `recover`) also builds the full view.
 
    Correctness: with `JJ_LAYER_VERIFY_VIEW=1`, each incremental view and
@@ -573,3 +577,103 @@ to 110-190 MB. Limit 5 is closed for daily work. Left: the first
 check-out (file writes, O(view)), the stat of a no-edit `status`
 (watchman), and a full build after a `LAYER.toml` or `contrib.toml`
 change (O(closure), not timed).
+
+### 7.6 Metadata changes and the path limit, 2026-12-26
+
+Before this step, any change of a `LAYER.toml` or `contrib.toml` built
+the full view. `jj layer-override`, `jj layer-whiteout` and a delete of
+an override all rewrite `contrib.toml`, so each took the slow path.
+
+**What patches now** (`metadata_targets` in `wc.rs`). The diff of the
+old and new commit tree gives each changed metadata file. The code reads
+its old and new content and adds view targets:
+
+- `contrib.toml` of a closure layer: the targets whose records differ
+  (override or whiteout, with the base). The model reads a record only
+  at its target, so the other view entries cannot change. The usual
+  per-target read then gives the winner at each target, in spec order.
+  An invalid TOML has no records, so all its targets differ.
+- `contrib.toml` of a layer outside the closure: no target. Only
+  closure layers contribute to the view.
+- `LAYER.toml` of a layer that is in both trees: no target if
+  `include`, `slots`, `dropins` and `sealed` are equal, or if the layer
+  is outside the closure. The view does not read `owners` or
+  `readonly` (`readonly` only changes the next write-back).
+- A record can name a directory. The patch removes a view path only if
+  the old view has a file there.
+
+**What stays full**, and why:
+
+- A change of `include`, `slots`, `dropins` or `sealed` in a closure
+  layer. `include` changes the closure. `slots`, `dropins` and `sealed`
+  change which contributions to all files of that layer are valid, and
+  only a scan of the layer's contributions finds them.
+- An added or removed `LAYER.toml`: it changes the owner of every path
+  below it.
+- A metadata path that is not a file (symlink, directory), a
+  conflicted tree, a missing layer, more paths than the limit, and a
+  path that does not map to the view (as in §7.5).
+
+`JJ_LAYER_VIEW_LOG=<file>` appends one line per view update and
+write-back (`view incremental`, `view full: <reason>`). The e2e tests
+use it to check that the new cases take the incremental path, and
+`JJ_LAYER_VERIFY_VIEW=1` still checks each one against a full build.
+New tests: override, whiteout, delete of an override and `undo`; an
+`owners`/`readonly` change (incremental) and a `slots` change (full);
+metadata of a layer outside the closure; a whiteout record that names a
+directory. A patch that removes the directory fails the last test.
+
+**Measured** with `scripts/jj-scale.nu`, which now also runs
+`layer-override` and `layer-whiteout` on two lower files, deletes the
+override, changes `owners`, `sealed` and `include` in the layer's
+`LAYER.toml`, and switches to branches that change 5k, 20k and 50k view
+files. All scripted commits have the same Git tree IDs before and after
+(100k: `one` 5a300eb, `hundred` 56264a4, `meta1` 00bb0cf, `meta2`
+67832cb, `owners` 76ffc52, `sealed` b0670fc, `include` d3afa7d; 1M:
+48d58bf, 47db421, 22467bb, 6269622, 057f341, 5f11e90, 1a95220). Same
+machine, load average 60-100 during the runs, each step once. CPU s /
+max RSS MB:
+
+| Step | 100k before | 100k after | 1M before | 1M after | 1M wall before -> after |
+|---|---|---|---|---|---|
+| `layer-override A` | 0.43 / 122 | 0.37 / 75 | 6.59 / 429 | 5.74 / 296 | 16.6 -> 6.7 |
+| `layer-whiteout B` | 0.39 / 122 | 0.35 / 75 | 6.91 / 382 | 5.15 / 346 | 15.1 -> 5.6 |
+| `status` after a delete of A (removes the override) | 0.43 / 104 | 0.31 / 47 | 6.54 / 391 | 5.20 / 137 | 15.0 -> 4.6 |
+| `status` after a `LAYER.toml` `owners` change | 0.40 / 101 | 0.32 / 49 | 6.39 / 434 | 5.17 / 137 | 12.1 -> 3.7 |
+| `status` after a `sealed` change (full) | 0.42 / 104 | 0.41 / 108 | 6.16 / 510 | 6.77 / 395 | 8.0 -> 12.2 |
+| `status` after an `include` change (full) | 0.39 / 106 | 0.37 / 106 | 6.50 / 375 | 6.83 / 551 | 9.8 -> 11.2 |
+| For reference: `status` after an edit of 1 file | 0.33 / 47 | 0.30 / 49 | 4.60 / 136 | 4.94 / 136 | |
+
+The patched metadata steps now cost the same as an edit of a file. The
+two commands still read the full closure once to plan the change
+(`cmd.rs`, `read_tree`), so their RSS stays at 300 MB at 1M. The full
+steps did not change (the wall times vary with the load).
+
+**Path limit.** The limit was 10,000 paths, not measured. The switch
+steps ran with `JJ_LAYER_PATCH_LIMIT` set to force each way. Each switch
+also writes the changed files to disk (stock `TreeState`), which is the
+same both ways. CPU s / max RSS MB, two switches each (to the branch and
+back):
+
+| Changed view files | 100k, view 42k: incremental | full | 1M, view 385k: incremental | full |
+|---|---|---|---|---|
+| 5,000 | 1.43-1.56 / 62-64 | 1.51-1.52 / 96-105 | 6.99-7.78 / 161-179 | 7.59-8.82 / 434-500 |
+| 20,000 | 4.98-5.07 / 121-122 | 4.41-4.95 / 100-111 | 12.24-12.43 / 244-249 | 11.81-12.02 / 448-479 |
+| 50,000 | - | - | 24.65-25.54 / 467-488 | 18.54-19.90 / 340-526 |
+
+At 1M, the CPU cost is equal at about 20,000 paths, and the incremental
+update uses half the memory there. At 50,000 the full build is 25%
+cheaper. An incremental path costs about 0.14 ms CPU more than a full
+build at 1M (one lookup per closure layer); the full build costs about
+2.5 s. So the break-even depends on the size of the closure as well as
+on the view: at 100k it is between 5,000 and 20,000 (12-48% of the
+view), at 1M about 20,000 (5%). A ratio of the view size does not fit
+both, and the view size is not known without a walk. The limit is now
+a fixed 20,000 paths: at 100k this costs at most 4% CPU more than the
+best choice, at 1M it is the break-even. The same limit applies to the
+small write-back of a snapshot.
+
+Left: the full closure read of `jj layer-override` and `jj
+layer-whiteout` to plan (300 MB at 1M), and a full build for changes of
+`include`, `slots`, `dropins` and `sealed` (O(closure), about 1.5 s CPU
+more than an edit at 1M).

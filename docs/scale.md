@@ -92,3 +92,29 @@ At 1M, wall time of a snapshot with edits went from 7.7-10.2 s to 2.6-2.7 s,
 and of `edit` from 2.9-6.0 s to 2.7-3.3 s. What is left is the stock jj stat
 of the 385k view files, the same as a `status` without edits. The first
 check-out stays bound by file writes.
+
+### jj-layer metadata changes, 2026-12-26
+
+A change of a `contrib.toml` (`jj layer-override`, `jj layer-whiteout`,
+a delete of an override) and a `LAYER.toml` change of `owners` or
+`readonly` now patch the view at the changed records only. Other
+`LAYER.toml` changes still build the full view (`docs/jj.md` §7.6). The
+path limit of an incremental update is now 20,000 (was 10,000), the
+measured break-even at 1M. Same Git tree IDs before and after for all
+scripted commits. CPU s / max RSS MB, load average 60-100:
+
+| Command | 100k before | 100k after | 1M before | 1M after |
+|---|---|---|---|---|
+| `layer-override` | 0.43 / 122 | 0.37 / 75 | 6.59 / 429 | 5.74 / 296 |
+| `layer-whiteout` | 0.39 / 122 | 0.35 / 75 | 6.91 / 382 | 5.15 / 346 |
+| `status` after a delete of an override | 0.43 / 104 | 0.31 / 47 | 6.54 / 391 | 5.20 / 137 |
+| `status` after a `LAYER.toml` `owners` change | 0.40 / 101 | 0.32 / 49 | 6.39 / 434 | 5.17 / 137 |
+| `status` after a `sealed` or `include` change (full) | 0.39-0.42 / 104-106 | 0.37-0.41 / 106-108 | 6.16-6.50 / 375-510 | 6.77-6.83 / 395-551 |
+| Switch, 20,000 changed view files | 4.81-5.44 / 102-112 | 4.98-5.07 / 121-122 | 11.49-11.98 / 344-433 | 12.24-12.43 / 244-249 |
+
+At 1M, wall time of the patched metadata steps went from 12-17 s to
+4-7 s. In the switch row, "before" is the full build (above the old
+limit), and "after" is the incremental update that the new limit
+selects (measured with `JJ_LAYER_PATCH_LIMIT`). Same CPU, 40% less
+memory at 1M. A switch of fewer than 10,000 paths was incremental
+before too.

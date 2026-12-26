@@ -18,10 +18,14 @@ def --wrapped jj [cwd: path, ...args: string] {
   # "  1.23 real  0.90 user  0.20 sys"
   let t = $lines | where ($it | str ends-with " sys") | last | str trim | split row -r '\s+'
   let rss = $lines | where ($it | str contains "maximum resident set size") | last | str trim | split row -r '\s+' | first | into int
+  # How the view updates ran (JJ_LAYER_VIEW_LOG; empty for an older binary).
+  let log = $env.JJ_LAYER_VIEW_LOG
+  let how = if ($log | path exists) { let l = open --raw $log | lines | uniq | str join "; "; rm $log; $l } else { "" }
   {
     secs: ($t.0 | into float)
     cpu: (($t.2 | into float) + ($t.4 | into float) | math round --precision 2)
     rss_mb: ($rss / 1048576 | math round)
+    view: $how
   }
 }
 
@@ -52,6 +56,42 @@ def edit [ws: path, files: list<string>, tag: string] {
   }
 }
 
+# Each file of the layer's view: path, source layer, kind.
+def view-rows [repo: path, layer: string] {
+  ^layer --repo $repo view $layer | lines | parse "{path}\t{source}\t{kind}"
+}
+
+# The include closure of a layer at `main`, from the LAYER.toml files.
+def closure [repo: path, layer: string] {
+  mut seen = []
+  mut todo = [$layer]
+  while ($todo | is-not-empty) {
+    let id = $todo | first
+    $todo = $todo | skip 1
+    if $id in $seen { continue }
+    $seen ++= [$id]
+    $todo ++= (^git -C $repo show $"main:($id)/LAYER.toml" | from toml | get -o include | default [])
+  }
+  $seen
+}
+
+# Rewrite a LAYER.toml on disk with `change` applied to its parsed record.
+def edit-toml [file: path, change: closure] {
+  let r = open --raw $file | from toml
+  do $change $r | to toml | save --force $file
+}
+
+# A branch `name` on top of main that changes the content of `paths`.
+def branch [repo: path, name: string, paths: list<string>] {
+  let msg = $"scale: ($name)"
+  let head = $"commit refs/heads/($name)\ncommitter t <t@example.invalid> 1767398400 +0000\ndata ($msg | str length)\n($msg)\nfrom refs/heads/main\n"
+  let body = $paths | each {|p|
+    let data = $"($p)\nchanged\n"
+    $"M 100644 inline ($p)\ndata ($data | encode utf8 | bytes length)\n($data)\n"
+  } | str join
+  $head + $body | ^git -C $repo fast-import --quiet
+}
+
 def du-mb [dir: path] {
   ^du -sk $dir | split row "\t" | first | into int | $in / 1024 | math round
 }
@@ -64,7 +104,9 @@ def main [
   --layer: string # Layer to measure. Default: the layer with the biggest view
   --keep # Keep the work directory
   --bin: path # Directory with jj-layer and layer. Default: <cargo target>/release
+  --switch: string = "5000,20000" # Changed view files of the switch steps, comma-separated
 ] {
+  let switch = $switch | split row "," | each { into int }
   let root = $env.FILE_PWD | path dirname
   let target = $env.CARGO_TARGET_DIR? | default ($root | path join target)
   let bin = $bin | default ($target | path join release) | path expand
@@ -77,6 +119,7 @@ def main [
   mkdir $work
   touch ($work | path join $MARKER)
   $env.JJ_CONFIG = $work | path join jj.toml
+  $env.JJ_LAYER_VIEW_LOG = $work | path join view.log
   "[user]\nname = \"t\"\nemail = \"t@example.invalid\"\n" | save $env.JJ_CONFIG
 
   try {
@@ -86,7 +129,8 @@ def main [
     let layer = $layer | default { biggest $gen }
     let own = own-files $gen $layer
     if ($own | length) < 100 { error make {msg: $"($layer) has fewer than 100 own files"} }
-    let view_files = ^layer --repo $gen view $layer | lines | length
+    let rows_view = view-rows $gen $layer
+    let view_files = $rows_view | length
 
     # An unborn HEAD: `jj git init` then checks out nothing in `mono`. Its
     # sparse patterns are empty, so `new main` writes no files there.
@@ -130,9 +174,58 @@ def main [
       ^git -C $gen rev-parse $"($id)^{tree}" | str trim
     }
     print $"trees: one (do $tree_of one), hundred (do $tree_of hundred)"
+
+    # Metadata changes. A and B are lower files (own files of an included
+    # layer, no contribution yet).
+    let lower = $rows_view | where kind == own and source != $layer and ($it.path | str contains "/src/") | get path
+    let a = $lower | first
+    let b = $lower | get 1
+    jj $ws new | ignore
+    $rows ++= [({step: "layer-override A (contrib.toml)"} | merge (jj $ws layer-override $a))]
+    $rows ++= [({step: "layer-whiteout B (contrib.toml)"} | merge (jj $ws layer-whiteout $b))]
+    jj $ws commit -m meta1 | ignore
+    rm ($ws | path join $a)
+    $rows ++= [({step: "status after delete of A (removes the override)"} | merge (jj $ws status))]
+    jj $ws commit -m meta2 | ignore
+    let toml = $ws | path join $layer LAYER.toml
+    edit-toml $toml {|r| $r | upsert owners (($r.owners? | default []) ++ ["@scale"]) }
+    $rows ++= [({step: "status after LAYER.toml: owners"} | merge (jj $ws status))]
+    jj $ws commit -m owners | ignore
+    let own0 = $own | first
+    edit-toml $toml {|r| $r | upsert sealed (($r.sealed? | default []) ++ [$own0]) }
+    $rows ++= [({step: "status after LAYER.toml: sealed"} | merge (jj $ws status))]
+    jj $ws commit -m sealed | ignore
+    # Include a layer that is in the closure already: same view, new include.
+    let direct = ^git -C $gen show $"main:($layer)/LAYER.toml" | from toml | get -o include | default []
+    let deep = closure $gen $layer | where $it != $layer and $it not-in $direct
+    if ($deep | is-not-empty) {
+      edit-toml $toml {|r| $r | upsert include ($direct ++ [($deep | first)]) }
+      $rows ++= [({step: "status after LAYER.toml: include"} | merge (jj $ws status))]
+      jj $ws commit -m include | ignore
+    }
+    let metas = [meta1 meta2 owners sealed] ++ (if ($deep | is-not-empty) { [include] } else { [] })
+    print $"trees: ($metas | each {|m| $'($m) (do $tree_of $m)' } | str join ', ')"
+    $rows ++= [({step: "new main (back over the metadata changes)"} | merge (jj $ws new main))]
+
+    # Switches between main and a branch that changes N view files. With
+    # JJ_LAYER_PATCH_LIMIT (if the binary reads it), force each way.
+    let changeable = $rows_view | where kind == own and ($it.path | str contains "/src/") | get path
+    for k in $switch {
+      if ($changeable | length) < $k { print $"skip switch ($k): ($changeable | length) files"; continue }
+      branch $gen $"big($k)" ($changeable | first $k)
+    }
+    jj $mono git import | ignore
+    for k in ($switch | where $it <= ($changeable | length)) {
+      for mode in [[name limit]; [default ""] [incremental "100000000"] [full "0"]] {
+        # Empty: the default limit.
+        $env.JJ_LAYER_PATCH_LIMIT = $mode.limit
+        $rows ++= [({step: $"new big($k) \(switch, ($k) paths, ($mode.name)\)"} | merge (jj $ws new $"big($k)"))]
+        $rows ++= [({step: $"new main \(switch, ($k) paths, ($mode.name)\)"} | merge (jj $ws new main))]
+      }
+    }
     print $"repo: ($n) files, ($layers) layers; layer ($layer): view ($view_files) files, ($on_disk) on disk; generated in ($secs_gen) s"
     print $"disk: gen (du-mb $gen) MB, mono/.jj (du-mb ($mono | path join .jj)) MB, ws (du-mb $ws) MB"
-    print ($rows | select step secs cpu rss_mb)
+    print ($rows | select step secs cpu rss_mb view)
   } catch {|e|
     if not $keep and ($work | path join $MARKER | path exists) { rm -r $work }
     error make {msg: $e.msg}
