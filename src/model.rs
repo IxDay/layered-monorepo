@@ -33,6 +33,14 @@ pub struct LayerToml {
     pub sealed: Vec<String>,
 }
 
+impl LayerToml {
+    /// Parse a `LAYER.toml`. The error is the message of an E8 diagnostic.
+    pub fn parse(content: &[u8]) -> Result<Self, String> {
+        toml::from_str(&String::from_utf8_lossy(content))
+            .map_err(|e: toml::de::Error| e.message().to_string())
+    }
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContribToml {
@@ -187,10 +195,8 @@ impl Repo {
         let ids: Vec<String> = repo.files.keys().filter_map(|p| layer_file_id(p)).collect();
         for id in ids {
             let file = format!("{}{LAYER_FILE}", prefix(&id));
-            let text = String::from_utf8_lossy(&blobs.read(&repo.files[&file])?).into_owned();
-            let cfg = toml::from_str(&text).unwrap_or_else(|e: toml::de::Error| {
-                repo.diags
-                    .push(Diag::new("E8", &id, &file, e.message().to_string()));
+            let cfg = LayerToml::parse(&blobs.read(&repo.files[&file])?).unwrap_or_else(|msg| {
+                repo.diags.push(Diag::new("E8", &id, &file, msg));
                 LayerToml::default()
             });
             repo.layers.insert(
