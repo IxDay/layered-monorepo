@@ -147,6 +147,74 @@ fn rebase_merges_stale_override() {
     assert_eq!(stdout(&check), "", "no W1 after rebase");
 }
 
+/// The fixture records of platform and product have no `from`: they are
+/// old records, and `rebase_merges_stale_override` rebases one of them.
+#[test]
+fn override_of_a_middle_override_follows_the_middle_layer() {
+    let (_tmp, repo) = fixture();
+    // product sees core/config.yaml of platform (port 8080), not of core.
+    assert!(layer(&repo, &["checkout", "product"]).status.success());
+    let out = layer(&repo, &["override", "core/config.yaml"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mine = repo.join("product/.layer/tree/core/config.yaml");
+    assert_eq!(
+        fs::read_to_string(&mine).unwrap(),
+        "log: json\nworkers: 4\nport: 8080\n"
+    );
+    let base = blob(&repo, "HEAD:platform/.layer/tree/core/config.yaml");
+    let contrib = fs::read_to_string(repo.join("product/.layer/contrib.toml")).unwrap();
+    let rec = format!(
+        "[[override]]\npath = \"core/config.yaml\"\nfrom = \"platform\"\nbase = \"{base}\"\n"
+    );
+    assert!(contrib.starts_with(&rec), "{contrib}");
+    fs::write(&mine, "log: debug\nworkers: 4\nport: 8080\n").unwrap();
+    assert!(git(&repo, &["add", "-A"]).status.success());
+    assert!(
+        git(&repo, &["commit", "-qm", "product override"])
+            .status
+            .success()
+    );
+    // The change of core is below platform: only platform is stale.
+    let check = stdout(&layer(&repo, &["check"]));
+    assert_eq!(check, "W1\tplatform\tcore/config.yaml\tstale override\n");
+
+    // platform takes the new port of core: now product is stale.
+    assert!(layer(&repo, &["checkout", "platform"]).status.success());
+    assert!(layer(&repo, &["rebase"]).status.success());
+    assert!(
+        git(&repo, &["commit", "-qam", "platform rebase"])
+            .status
+            .success()
+    );
+    let check = stdout(&layer(&repo, &["check"]));
+    assert_eq!(check, "W1\tproduct\tcore/config.yaml\tstale override\n");
+    assert!(layer(&repo, &["checkout", "product"]).status.success());
+    let out = layer(&repo, &["rebase"]);
+    assert_eq!(
+        stdout(&out),
+        "merged\tcore/config.yaml\n",
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(&mine).unwrap(),
+        "log: debug\nworkers: 4\nport: 9090\n"
+    );
+    let base = blob(&repo, "HEAD:platform/.layer/tree/core/config.yaml");
+    let contrib = fs::read_to_string(repo.join("product/.layer/contrib.toml")).unwrap();
+    let rec = format!(
+        "[[override]]\npath = \"core/config.yaml\"\nfrom = \"platform\"\nbase = \"{base}\"\n"
+    );
+    assert!(contrib.starts_with(&rec), "{contrib}");
+    assert!(
+        git(&repo, &["commit", "-qam", "product rebase"])
+            .status
+            .success()
+    );
+    let check = layer(&repo, &["check"]);
+    assert_eq!(stdout(&check), "");
+}
+
 #[test]
 fn rebase_conflict_reports_e7() {
     let (_tmp, repo) = fixture();
@@ -223,7 +291,7 @@ fn whiteout_creates_record_and_hides_file() {
     let base = blob(&repo, "HEAD:core/conf.d/10-core.conf");
     assert!(
         contrib.ends_with(&format!(
-            "[[whiteout]]\npath = \"core/conf.d/10-core.conf\"\nbase = \"{base}\"\n"
+            "[[whiteout]]\npath = \"core/conf.d/10-core.conf\"\nfrom = \"core\"\nbase = \"{base}\"\n"
         )),
         "{contrib}"
     );
@@ -252,7 +320,7 @@ fn whiteout_replaces_own_contribution() {
     let base = blob(&repo, "HEAD:core/config.yaml");
     assert_eq!(
         contrib,
-        format!("[[whiteout]]\npath = \"core/config.yaml\"\nbase = \"{base}\"\n")
+        format!("[[whiteout]]\npath = \"core/config.yaml\"\nfrom = \"core\"\nbase = \"{base}\"\n")
     );
     // product: a whiteout of its slot fill, then an override of its
     // whiteout. The last record left goes, so contrib.toml goes too.

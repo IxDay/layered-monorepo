@@ -305,11 +305,17 @@ jj API surface used:
    (E1, E2, E4, E5, a second contribution of the same kind) are jj user
    errors (exit 1) and change nothing. Tests: `tests/model.rs`
    (`explicit_*`), `tests/cli.rs` (`whiteout_*`), and `crates/jj-layer/tests/e2e.rs`
-   (`layer_override_*`, `layer_whiteout_*`). The override copies the file
-   of the owner, not the file that the view shows: when a middle layer
-   overrides the path (for example `core/config.yaml`, overridden by
-   `platform`), the new override of `product` starts from the `core`
-   content.
+   (`layer_override_*`, `layer_whiteout_*`). Changed 2026-12-26: the
+   override copies what the view shows, not the file of the owner. When a
+   middle layer overrides the path (for example `core/config.yaml`,
+   overridden by `platform`), the new override of `product` starts from
+   the `platform` content, and its record has `from = "platform"` and the
+   blob of that content as `base`. Staleness follows `platform`, not
+   `core` (spec §4.4). The B6 write-back (a new file at a whited-out
+   path) writes the same kind of record. Records without `from` are old
+   records and keep their meaning. Tests:
+   `layer_override_copies_the_content_of_a_middle_override` (jj),
+   `override_of_a_middle_override_follows_the_middle_layer` (Git).
 4. **The layer in the operation log: DONE (2026-12-27), no jj change.**
    Before, the layer was only in `layer_state`, so a layer switch needed
    a new workspace and was not undoable. Now the operation log holds the
