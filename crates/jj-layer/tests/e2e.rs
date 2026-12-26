@@ -193,34 +193,125 @@ fn b1_b2_b3_edits_go_to_the_contributing_layer() {
     ws.assert_disk_is_view("product");
 }
 
+const B4_WARNING: &str = "Warning: Layer product refused these edits. They are not in the commit:\n  \
+     E9 core/conf.d/10-core.conf: core is read-only in this view\n";
+
 #[test]
 fn b4_edit_of_read_only_lower_file_is_refused() {
     let ws = Ws::new("product");
     ws.write("core/conf.d/10-core.conf", "core=2");
     let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
-    assert!(!out.status.success());
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(B4_WARNING), "{err}");
+    // The edit stays on disk and out of the commit.
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=2");
+    assert_eq!(ws.show("core/conf.d/10-core.conf"), "core=1");
+    // Undo by hand: jj is clean again.
+    ws.write("core/conf.d/10-core.conf", "core=1");
+    let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
     assert!(
-        err.contains("E9\tproduct\tcore/conf.d/10-core.conf\tcore is read-only in this view"),
-        "{err}"
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    // `jj restore` snapshots first, so it fails too.
+    assert!(ws.summary().is_empty());
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn refused_edit_warns_on_each_command_and_exits_zero() {
+    let ws = Ws::new("product");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    for args in [&["log", "-r", "@"][..], &["status"], &["file", "list"]] {
+        let out = ws.jj(&ws.dir(), args);
+        assert_eq!(out.status.code(), Some(0), "jj {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(B4_WARNING), "jj {args:?}: {err}");
+    }
+    let status = ws.ok(&ws.dir(), &["status"]);
+    assert!(
+        status.contains("Untracked paths:\n? core/conf.d/10-core.conf"),
+        "{status}"
+    );
+    // Nothing reached a commit.
+    assert!(ws.summary().is_empty());
+}
+
+#[test]
+fn refused_edit_is_put_back_by_a_check_out() {
+    let ws = Ws::new("product");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    // `@` has no change at the path, so `jj restore` has nothing to do.
     let out = ws.jj(&ws.dir(), &["restore", "core/conf.d/10-core.conf"]);
-    assert!(!out.status.success());
-    // Recovery: read the file from `@` without a snapshot. Nothing is lost.
+    assert!(out.status.success());
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=2");
+    // A check-out puts back the lower content.
+    ws.ok(&ws.dir(), &["abandon"]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn restore_puts_back_refused_edit_with_other_changes() {
+    let ws = Ws::new("product");
+    ws.write("product/main.txt", "v2");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    // `jj restore` rewrites `@`, so jj checks it out.
+    ws.ok(&ws.dir(), &["restore"]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+    assert!(ws.summary().is_empty());
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn allowed_edit_lands_next_to_a_refused_one() {
+    let ws = Ws::new("product");
+    ws.write("core/conf.d/20-product.conf", "product=2");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "M product/.layer/tree/core/conf.d/20-product.conf\n"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains(B4_WARNING));
+    assert_eq!(
+        ws.show("product/.layer/tree/core/conf.d/20-product.conf"),
+        "product=2"
+    );
+    assert_eq!(ws.show("core/conf.d/10-core.conf"), "core=1");
+    // A commit takes the allowed edit only. Its check-out of the new `@`
+    // puts back the view and keeps a copy of the refused file.
+    let out = ws.jj(&ws.dir(), &["commit", "-m", "product: conf"]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("replaced refused edits"), "{err}");
     let old = ws.ok(
         &ws.dir(),
         &[
-            "--ignore-working-copy",
             "file",
             "show",
             "-r",
-            "@",
+            "@-",
             "root-file:core/conf.d/10-core.conf",
         ],
     );
-    fs::write(ws.dir().join("core/conf.d/10-core.conf"), old).unwrap();
-    assert!(ws.summary().is_empty());
+    assert_eq!(old, "core=1\n");
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    let copy = ws
+        .dir()
+        .join(".jj/working_copy/refused/core/conf.d/10-core.conf");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "core=2\n");
     ws.assert_disk_is_view("product");
 }
 
@@ -278,8 +369,12 @@ fn b7_delete_override_removes_file_and_record() {
     // A second delete is refused: core is read-only, no implicit whiteout.
     ws.rm("core/config.yaml");
     let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("E9\tproduct\tcore/config.yaml"));
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "D platform/.layer/contrib.toml\nD platform/.layer/tree/core/config.yaml\n"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("  E9 core/config.yaml: "));
 }
 
 #[test]
@@ -299,14 +394,13 @@ fn delete_read_only_lower_file_is_refused() {
     let ws = Ws::new("product");
     ws.rm("core/conf.d/10-core.conf");
     let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
-    assert!(!out.status.success());
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("E9\tproduct\tcore/conf.d/10-core.conf\tcore is read-only in this view"),
-        "{err}"
-    );
-    // Nothing is lost: restore the file and jj works again.
-    ws.write("core/conf.d/10-core.conf", "core=1");
+    assert!(err.contains(B4_WARNING), "{err}");
+    // A check-out puts the file back.
+    ws.ok(&ws.dir(), &["abandon"]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
     assert!(ws.summary().is_empty());
     ws.assert_disk_is_view("product");
 }
@@ -362,9 +456,13 @@ fn commit_without_the_layer_has_an_empty_view() {
     assert!(files.is_empty(), "{files:?}");
     // An edit there is refused, not lost.
     ws.write("x.txt", "x");
-    assert!(!ws.jj(&ws.dir(), &["diff", "--summary"]).status.success());
-    ws.rm("x.txt");
+    let out = ws.jj(&ws.dir(), &["diff", "--summary"]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("  E1 x.txt: "));
     ws.ok(&ws.dir(), &["new", "main"]);
+    let copy = ws.dir().join(".jj/working_copy/refused/x.txt");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "x\n");
     ws.assert_disk_is_view("product");
 }
 
