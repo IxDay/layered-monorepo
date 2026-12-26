@@ -49,6 +49,8 @@ use layer::model::{
 use layer::remap::Remap;
 use layer::writeback::{Change, RepoChange, contrib_file, tree_path, write_back};
 
+use crate::par_checkout;
+
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn err(message: impl Into<String>, e: impl Into<BoxError>) -> WorkingCopyStateError {
@@ -478,13 +480,18 @@ pub(crate) fn verify() -> bool {
 /// `JJ_LAYER_VIEW_LOG=<file>`: append one line per view update and
 /// write-back, `incremental` or `full: <reason>`. For tests and timings.
 fn log_view(what: &str, how: Result<(), &str>) {
+    log_line(&match how {
+        Ok(()) => format!("{what} incremental"),
+        Err(reason) => format!("{what} full: {reason}"),
+    });
+}
+
+/// Append a line to `JJ_LAYER_VIEW_LOG`, if set.
+fn log_line(line: &str) {
     let Some(file) = std::env::var_os("JJ_LAYER_VIEW_LOG") else {
         return;
     };
-    let line = match how {
-        Ok(()) => format!("{what} incremental\n"),
-        Err(reason) => format!("{what} full: {reason}\n"),
-    };
+    let line = format!("{line}\n");
     let _ = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -958,6 +965,7 @@ impl WorkingCopy for LayerWorkingCopy {
             wc,
             dirty: false,
             pending_view: None,
+            adopted: None,
             _lock: lock,
         }))
     }
@@ -1049,6 +1057,9 @@ struct LockedLayerWorkingCopy {
     dirty: bool,
     /// View to write to disk in `finish`, after jj commits the operation.
     pending_view: Option<MergedTree>,
+    /// State directory of a parallel first check-out (`par_checkout`).
+    /// `finish` moves its tree state into place.
+    adopted: Option<PathBuf>,
     _lock: FileLock,
 }
 
@@ -1359,7 +1370,36 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             .await
             .map_err(co_err)?;
         self.pending_view = None;
-        let stats = self.wc.tree_state.check_out(&view).await?;
+        let parallel = if par_checkout::is_first(&self.wc.tree_state) {
+            let wc = &self.wc;
+            let r = par_checkout::first_check_out(
+                &wc.store,
+                &wc.state_path,
+                &wc.settings,
+                &wc.tree_state,
+                &view,
+                verify(),
+            );
+            Some(r.await.map_err(co_err)?)
+        } else {
+            None
+        };
+        let stats = match parallel {
+            None => self.wc.tree_state.check_out(&view).await?,
+            Some(Ok(adopted)) => {
+                log_line(&format!("checkout parallel: {} files", adopted.files));
+                self.wc.tree_state = adopted.tree_state;
+                self.adopted = Some(adopted.dir);
+                CheckoutStats {
+                    added_files: adopted.files.try_into().unwrap_or(u32::MAX),
+                    ..CheckoutStats::default()
+                }
+            }
+            Some(Err(why)) => {
+                log_line(&format!("checkout jj: {why}"));
+                self.wc.tree_state.check_out(&view).await?
+            }
+        };
         self.set_trees(tree, view);
         Ok(stats)
     }
@@ -1423,6 +1463,20 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
                 .tree_state
                 .save()
                 .map_err(|e| err("save tree state", e))?;
+        }
+        if let Some(dir) = self.adopted.take() {
+            // The parallel check-out saved its tree state in `dir`.
+            let wc = &mut self.wc;
+            fs::rename(dir.join("tree_state"), wc.state_path.join("tree_state"))
+                .map_err(|e| err("move tree state", e))?;
+            fs::remove_dir_all(&dir).map_err(|e| err("move tree state", e))?;
+            wc.tree_state = TreeState::load(
+                wc.store.clone(),
+                wc.wc_path.clone(),
+                wc.state_path.clone(),
+                &wc.settings,
+            )
+            .map_err(|e| err("load tree state", e))?;
         }
         self.wc.state.op = operation_id;
         self.wc.state.save(&self.wc.state_path)?;

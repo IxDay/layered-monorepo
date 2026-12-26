@@ -109,6 +109,8 @@ def main [
   --switch: string = "5000,20000" # Changed view files of the switch steps, comma-separated
   --fsmonitor # Use watchman (fsmonitor.backend) through a private daemon
   --clone-from # Also time `layer-add ws2 --from ws` (APFS clone) after the first check-out
+  --first-checkout: string # Thread counts, comma-separated: time the first check-out of a new workspace with each (1: jj's own path)
+  --checkout-only # Stop after the first check-out steps
 ] {
   let switch = $switch | split row "," | each { into int }
   let root = $env.FILE_PWD | path dirname
@@ -171,6 +173,36 @@ def main [
       $rows ++= [({step: "status in ws2, no edits"} | merge (jj $ws2 status))]
       let same = {|w| do { cd $w; ^$env.JJ_LAYER_BIN log --no-graph -r "@-" -T commit_id } }
       if (do $same $ws) != (do $same $ws2) { error make {msg: "ws2 is not on the parent of ws"} }
+    }
+    if $first_checkout != null {
+      # One new workspace per thread count, one at a time. Each must be
+      # clean, and its disk must give the same Git tree (modes, symlinks).
+      mut disk_trees = []
+      for t in ($first_checkout | split row "," | each { into int }) {
+        let name = $"wsc($t)"
+        let w = $work | path join $name
+        jj $mono layer-add $"../($name)" $layer | ignore
+        let r = with-env {JJ_LAYER_CHECKOUT_THREADS: ($t | into string)} { jj $w new main }
+        $rows ++= [({step: $"first check-out, ($t) threads"} | merge $r)]
+        let st = do { cd $w; ^$env.JJ_LAYER_BIN status } | complete
+        if not ($st.stdout | str contains "The working copy has no changes") { error make {msg: $"($name) shows changes:\n($st.stdout)($st.stderr)"} }
+        $rows ++= [({step: $"status after it, ($t) threads"} | merge (jj $w status))]
+        let git_dir = ^git -C $gen rev-parse --absolute-git-dir | str trim
+        let tree = with-env {GIT_INDEX_FILE: ($work | path join $"($name).index")} {
+          do { cd $w; ^git --git-dir $git_dir --work-tree . add -A -- . ":(exclude).jj" }
+          ^git --git-dir $git_dir write-tree | str trim
+        }
+        $disk_trees ++= [{threads: $t, disk_tree: $tree}]
+        jj $mono workspace forget $name | ignore
+        rm -r $w
+      }
+      print ($disk_trees | table)
+      print ($rows | select step secs cpu rss_mb view)
+      if ($disk_trees | get disk_tree | uniq | length) != 1 { error make {msg: "the disk trees differ"} }
+      if $checkout_only {
+        do $cleanup
+        return
+      }
     }
 
     edit $ws ($own | first 1) "edit 1"

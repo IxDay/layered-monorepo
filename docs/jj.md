@@ -744,6 +744,33 @@ CPU s, load average 40-70:
 Result: 7-8x less wall time and 8-11x less CPU than the first check-out,
 and no new data blocks on disk. At 1M, the snapshot of the source (a
 stat of 385k files) is most of what is left; watchman (§7.7) removes
-it. jj 0.48 writes the files of a check-out on one thread, so a
-parallel writer upstream would help the fallback path
-(`docs/phase4.md` §3.3).
+it. jj 0.48 writes the files of a check-out on one thread; §7.9 writes
+the first check-out in parallel, which also speeds up the fallback path.
+
+### 7.9 Parallel first check-out, 2026-12-26
+
+The first check-out of a new layer workspace no longer uses jj's
+one-thread `TreeState::check_out`. `crates/jj-layer/src/par_checkout.rs`
+writes the view files with up to 8 threads (`JJ_LAYER_CHECKOUT_THREADS`),
+each with `create_new`, after it creates all parent directories. Then
+it gives jj a tree state with the mtime and size of each file, as the
+clone of §7.8 does. Conditions: jj's tree state is empty, the directory
+has only `.jj`, Unix, default sparse patterns and EOL settings, no
+conflict in the view, only files and symlinks, no `.git` or `.jj`
+component. Any other case, and any write error (after a clean-up), uses
+jj's check-out. `JJ_LAYER_VERIFY_VIEW=1` runs jj's snapshot after the
+adoption and fails unless it gives the view. Design and tests:
+`docs/phase4.md` §3.4.
+
+`scripts/jj-scale.nu --first-checkout 1,4,8` (1 = jj's path). All
+counts give the same disk tree (100k: `57a5fc3`, 1M: `cd1651f`) and a
+clean `status`. Wall s / CPU s, load average 50-58:
+
+| First check-out | 100k, view 42k | 1M, view 385k |
+|---|---|---|
+| jj (1 thread) | 43.7-48.7 / 10.6-10.8 | 591 / 107 |
+| 4 threads | 7.9-11.0 / 5.8-6.0 | 114 / 57 |
+| 8 threads | 5.9-6.9 / 6.2-6.5 | 101 / 61 |
+
+Result: 5.8-8x less wall time and 1.7-1.8x less CPU. A switch to a far
+commit still uses jj's update (`docs/phase4.md` §3.4).
