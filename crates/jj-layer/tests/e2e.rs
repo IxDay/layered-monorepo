@@ -1340,3 +1340,162 @@ fn layer_add_from_a_source_with_refused_edits_checks_out() {
     assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
     ws.assert_disk_is_view("product");
 }
+
+const PARALLEL: &str = "checkout parallel: ";
+
+/// `jj layer-add ../<name> product` in `mono`, with `JJ_LAYER_VIEW_LOG`
+/// cleared. The helpers then use `<name>`.
+fn add_ws(ws: &Ws, name: &'static str) {
+    ws.ok(&ws.mono(), &["layer-add", &format!("../{name}"), "product"]);
+    ws.name.set(name);
+    ws.view_log();
+}
+
+fn logged(ws: &Ws, line: &str) -> bool {
+    let log = ws.view_log();
+    let found = log.iter().any(|l| l.starts_with(line));
+    if !found {
+        eprintln!("view log: {log:?}");
+    }
+    found
+}
+
+#[test]
+fn first_check_out_writes_the_view_in_parallel() {
+    let ws = Ws::new("product");
+    add_ws(&ws, "ws2");
+    // JJ_LAYER_VERIFY_VIEW=1: jj's own snapshot of the disk is the view.
+    ws.ok(&ws.dir(), &["new", "main"]);
+    assert!(logged(&ws, PARALLEL));
+    let status = ws.ok(&ws.dir(), &["status"]);
+    assert!(
+        status.contains("The working copy has no changes"),
+        "{status}"
+    );
+    assert!(!ws.dir().join(".jj/working_copy/parallel_checkout").exists());
+    ws.assert_disk_is_view("product");
+    // jj tracks the written files.
+    ws.write("product/main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+}
+
+#[test]
+fn parallel_check_out_keeps_modes_and_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new("product");
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", "main", "-m", "modes"]);
+    let run = mono.join("product/run.sh");
+    fs::write(&run, "echo hi\n").unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("main.txt", mono.join("product/link")).unwrap();
+    let modes = ws.id(&mono, "@");
+    ws.ok(&mono, &["new"]);
+    add_ws(&ws, "ws2");
+    ws.ok(&ws.dir(), &["new", &modes]);
+    assert!(logged(&ws, PARALLEL));
+    let mode = |p: &str| {
+        let m = fs::metadata(ws.dir().join(p)).unwrap();
+        m.permissions().mode() & 0o777
+    };
+    assert_eq!(mode("product/run.sh"), 0o755);
+    assert_eq!(mode("product/main.txt"), 0o644);
+    let link = ws.dir().join("product/link");
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("main.txt"));
+    assert!(ws.summary().is_empty());
+}
+
+#[test]
+fn conflicted_view_falls_back_to_the_jj_check_out() {
+    let ws = Ws::new("product");
+    let b = ws.conflict(&[("product/main.txt", "main A", "main B")]);
+    add_ws(&ws, "ws2");
+    ws.ok(&ws.dir(), &["new", &b]);
+    assert!(logged(&ws, "checkout jj: the view has a conflict"));
+    assert!(ws.read("product/main.txt").unwrap().contains("<<<<<<<"));
+    assert_eq!(ws.conflicts(), ["product/main.txt"]);
+}
+
+#[test]
+fn parallel_check_out_never_writes_over_a_file() {
+    let ws = Ws::new("product");
+    add_ws(&ws, "ws2");
+    // An ignored file: the snapshot before the check-out leaves it alone.
+    let info = ws.tmp.path().join("mono/.jj/repo/store/git/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("exclude"), "/product/main.txt\n").unwrap();
+    ws.write("product/main.txt", "mine");
+    ws.ok(&ws.dir(), &["new", "main"]);
+    assert!(logged(&ws, "checkout jj: the directory has files"));
+    assert_eq!(ws.read("product/main.txt").unwrap(), "mine");
+    assert_eq!(ws.read("core/conf.d/20-product.conf").unwrap(), "product=1");
+}
+
+/// Two view files whose names differ only in case. On a file system that
+/// ignores case (APFS by default), the second write fails: the parallel
+/// path removes what it wrote and jj's check-out runs.
+#[test]
+fn failed_parallel_write_cleans_up_and_falls_back() {
+    let ws = Ws::new("product");
+    let fixture = ws.tmp.path().join("fixture");
+    let file = |p: &str| format!("M 100644 inline {p}\ndata 3\n{}\n\n", &p[8..10]);
+    let script = format!(
+        "commit refs/heads/case\ncommitter t <t@example.invalid> 1767398400 +0000\ndata 4\ncase\n\
+         from refs/heads/main\n{}{}",
+        file("product/Ab.txt"),
+        file("product/ab.txt")
+    );
+    let mut child = Command::new("git")
+        // Else git folds the two names into one on such a file system.
+        .args([
+            "-C",
+            fixture.to_str().unwrap(),
+            "-c",
+            "core.ignorecase=false",
+        ])
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    ws.ok(&ws.mono(), &["git", "fetch"]);
+    add_ws(&ws, "ws2");
+    ws.ok(&ws.dir(), &["new", "case@origin"]);
+    let log = ws.view_log();
+    let fell_back = log.iter().any(|l| l.starts_with("checkout jj: write: "));
+    assert!(
+        fell_back || log.iter().any(|l| l.starts_with(PARALLEL)),
+        "{log:?}"
+    );
+    assert!(!ws.dir().join(".jj/working_copy/parallel_checkout").exists());
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+    if !fell_back {
+        ws.assert_disk_is_view("product");
+    }
+}
+
+#[test]
+fn one_thread_uses_the_jj_check_out() {
+    let ws = Ws::new("product");
+    add_ws(&ws, "ws2");
+    let out = Command::new(BIN)
+        .current_dir(ws.dir())
+        .args(["new", "main"])
+        .env("JJ_CONFIG", ws.tmp.path().join("jj.toml"))
+        .env("JJ_LAYER_VIEW_LOG", ws.tmp.path().join("view.log"))
+        .env("JJ_LAYER_CHECKOUT_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(logged(&ws, "checkout jj: 1 thread"));
+    ws.assert_disk_is_view("product");
+    assert!(ws.summary().is_empty());
+}
