@@ -239,6 +239,55 @@ fn rebase_conflict_reports_e7() {
 }
 
 #[test]
+fn rebase_refreshes_a_stale_whiteout_only_with_accept() {
+    let (_tmp, repo) = fixture();
+    // core changes the file that product whites out (an old record).
+    fs::write(repo.join("core/legacy.txt"), "old feature v2\n").unwrap();
+    assert!(git(&repo, &["commit", "-qam", "core"]).status.success());
+    assert!(layer(&repo, &["checkout", "product"]).status.success());
+    let file = repo.join("product/.layer/contrib.toml");
+    let before = fs::read_to_string(&file).unwrap();
+    let old = blob(&repo, "HEAD~:core/legacy.txt");
+    let new = blob(&repo, "HEAD:core/legacy.txt");
+    // Without --accept: W1 names the change, exit 1, no change.
+    let out = layer(&repo, &["rebase"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "W1\tproduct\tcore/legacy.txt\tstale whiteout: the lower content changed from core \
+             {} to core {}; review it, then rebase it with --accept\n",
+            &old[..12],
+            &new[..12]
+        )
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    // With --accept: the record follows the new file; it stays an old record.
+    let out = layer(&repo, &["rebase", "--accept", "core/legacy.txt"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "accepted\tcore/legacy.txt\twhiteout now hides core {}\n",
+            &new[..12]
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        before.replace(&old, &new)
+    );
+    assert!(git(&repo, &["commit", "-qam", "accept"]).status.success());
+    let check = stdout(&layer(&repo, &["check"]));
+    assert_eq!(check, "W1\tplatform\tcore/config.yaml\tstale override\n");
+    let view = stdout(&layer(&repo, &["view", "product"]));
+    assert!(!view.contains("core/legacy.txt"), "{view}");
+    // A path with no record of the layer is an error.
+    let out = layer(&repo, &["rebase", "core/LICENSE"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("product has no override or whiteout at core/LICENSE"));
+}
+
+#[test]
 fn override_creates_record_and_wins() {
     let (_tmp, repo) = fixture();
     assert!(layer(&repo, &["checkout", "product"]).status.success());

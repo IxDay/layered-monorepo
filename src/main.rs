@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
 
@@ -10,7 +10,8 @@ use clap::{Parser, Subcommand};
 
 use layer::explicit::{self, Op};
 use layer::git::Git;
-use layer::model::{Blobs, ContribToml, Kind, Repo, is_reserved, layer_file_id, prefix};
+use layer::model::{Blobs, Repo, is_reserved, layer_file_id};
+use layer::rebase;
 
 /// Layered monorepo tool. Spec: spec/layers.md.
 #[derive(Parser)]
@@ -55,7 +56,15 @@ enum Cmd {
         layer: Option<String>,
     },
     /// 3-way merge each stale override of the current layer (spec §4.4).
+    /// Exit 1 if a stale contribution is left: a conflict, or a whiteout
+    /// without --accept.
     Rebase {
+        /// Targets (or directories above them) to rebase. Default: all.
+        paths: Vec<String>,
+        /// Also refresh the record of each stale whiteout. Review the
+        /// change of the lower content first.
+        #[arg(long)]
+        accept: bool,
         #[arg(long)]
         layer: Option<String>,
     },
@@ -168,11 +177,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Override { path, layer } => contribute(&git, &cli.rev, layer, &path, Op::Override),
         Cmd::Whiteout { path, layer } => contribute(&git, &cli.rev, layer, &path, Op::Whiteout),
-        Cmd::Rebase { layer } => {
+        Cmd::Rebase {
+            paths,
+            accept,
+            layer,
+        } => {
             let layer = current(&git, layer)?;
             let (repo, mut blobs) = load(&git, &cli.rev, true)?;
             known(&repo, &layer)?;
-            rebase(&git, &repo, &mut blobs, &layer)
+            let plan = rebase::plan(&repo, &layer, &paths, accept)?;
+            rebase(&git, &plan, &mut blobs)
         }
         Cmd::JoshFilter {
             layer,
@@ -573,25 +587,6 @@ fn protected(
     Ok(refused)
 }
 
-fn contrib_path(git: &Git, layer: &str) -> PathBuf {
-    git.dir()
-        .join(format!("{}.layer/contrib.toml", prefix(layer)))
-}
-
-fn read_contrib(path: &Path) -> Result<ContribToml> {
-    match fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).with_context(|| format!("parse {}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ContribToml::default()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn write_contrib(path: &Path, contrib: &ContribToml) -> Result<()> {
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(path, toml::to_string(contrib)?)?;
-    Ok(())
-}
-
 /// `layer override` and `layer whiteout`: apply the shared plan to the
 /// working tree. The base comes from `rev`; `contrib.toml` from the disk.
 fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -> Result<ExitCode> {
@@ -627,93 +622,56 @@ fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -
     Ok(ExitCode::SUCCESS)
 }
 
-fn rebase(git: &Git, repo: &Repo, blobs: &mut impl Blobs, layer: &str) -> Result<ExitCode> {
-    let file = contrib_path(git, layer);
-    let mut contrib = read_contrib(&file)?;
+/// `layer rebase`: apply the shared plan (spec §4.4) to the working tree.
+/// The merge uses `git merge-file`; a conflict keeps markers in the file.
+fn rebase(git: &Git, plan: &rebase::Plan, blobs: &mut impl Blobs) -> Result<ExitCode> {
+    for d in &plan.skipped {
+        println!("{d}");
+    }
+    if plan.steps.is_empty() {
+        return Ok(exit(!plan.skipped.is_empty()));
+    }
     let tmp = tempdir()?;
     let mut conflicts = false;
-    for c in repo.layers[layer].contribs.iter().filter(|c| c.stale) {
-        if c.kind == Kind::Whiteout {
-            println!(
-                "W1\t{layer}\t{}\tstale whiteout: review, then update its base by hand",
-                c.target
-            );
-            continue;
-        }
-        let Some(rec) = contrib.overrides.iter_mut().find(|r| r.path == c.target) else {
-            continue;
-        };
-        // Spec §4.4: a record with `from` follows the view below the
-        // layer; an old record follows the file of the owner.
-        let (from, lower) = match &rec.from {
-            None => (None, Some(repo.files[&c.target].clone())),
-            Some(_) => {
-                let l = repo
-                    .lower(layer, &c.target)
-                    .map_err(|d| anyhow::anyhow!("{d}"))?;
-                (Some(l.source), l.oid)
+    for step in &plan.steps {
+        let conflict = match &step.action {
+            rebase::Action::Merge { base, lower, .. } => {
+                let ours = git.dir().join(&step.tree);
+                let (b, l) = (tmp.join("base"), tmp.join("lower"));
+                fs::write(&b, blobs.read(base)?)?;
+                fs::write(&l, blobs.read(lower)?)?;
+                let out = Command::new("git")
+                    .args(["merge-file", "-p"])
+                    .args(["-L", "override", "-L", "base", "-L", "lower"])
+                    .args([&ours, &b, &l])
+                    .output()?;
+                let code = out.status.code().context("git merge-file killed")?;
+                if !(0..=127).contains(&code) {
+                    bail!(
+                        "git merge-file {}: {}",
+                        step.target,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                fs::write(&ours, &out.stdout)?;
+                code != 0
             }
+            rebase::Action::Source | rebase::Action::Accept => false,
         };
-        let Some(lower) = lower else {
-            println!(
-                "W1\t{layer}\t{}\tstale override: {} whites out the path below; review by hand",
-                c.target,
-                from.unwrap_or_default()
-            );
-            continue;
-        };
-        if lower == rec.base {
-            // Same content from another layer: only the record changes.
-            rec.from = from;
-            println!("merged\t{}", c.target);
-            continue;
-        }
-        let lower = &lower;
-        let ours = git
-            .dir()
-            .join(format!("{}.layer/tree/{}", prefix(layer), c.target));
-        let base = tmp.join("base");
-        let theirs = tmp.join("lower");
-        fs::write(&base, blobs.read(&rec.base)?)?;
-        fs::write(&theirs, blobs.read(lower)?)?;
-        let out = Command::new("git")
-            .args([
-                "merge-file",
-                "-p",
-                "-L",
-                "override",
-                "-L",
-                "base",
-                "-L",
-                "lower",
-            ])
-            .args([&ours, &base, &theirs])
-            .output()?;
-        let code = out.status.code().context("git merge-file killed")?;
-        if !(0..=127).contains(&code) {
-            bail!(
-                "git merge-file {}: {}",
-                c.target,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        fs::write(&ours, &out.stdout)?;
-        rec.base = lower.clone();
-        rec.from = from;
-        if code == 0 {
-            println!("merged\t{}", c.target);
+        let line = step.report(&plan.layer, conflict);
+        if conflict {
+            let file = git.dir().join(&step.tree);
+            println!("{line}: resolve the markers in {}", file.display());
         } else {
-            println!(
-                "E7\t{layer}\t{}\tconflict: resolve the markers in {}",
-                c.target,
-                ours.display()
-            );
-            conflicts = true;
+            println!("{line}");
         }
+        conflicts |= conflict;
     }
-    write_contrib(&file, &contrib)?;
+    let file = git.dir().join(plan.contrib_file());
+    let old = fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    fs::write(&file, plan.rewrite_contrib(&old)?)?;
     fs::remove_dir_all(&tmp)?;
-    Ok(exit(conflicts))
+    Ok(exit(conflicts || !plan.skipped.is_empty()))
 }
 
 fn tempdir() -> Result<PathBuf> {

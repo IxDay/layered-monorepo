@@ -1775,3 +1775,153 @@ fn op_descriptions_match_jj() {
         assert!(seen.contains(&prefix), "no jj command checks {prefix:?}");
     }
 }
+
+const CONFIG: &str = "core/config.yaml";
+const CONFIG_TREE: &str = "product/.layer/tree/core/config.yaml";
+const PRODUCT_CONFIG: &str = "log: debug\nworkers: 4\nport: 8080";
+const W1_PRODUCT: &str = "W1 product core/config.yaml";
+
+/// product overrides `core/config.yaml` (`log: debug`) in a commit. Then
+/// a commit of the full workspace sets the platform override (the
+/// middle layer) to `platform`, and `@` of the layer workspace moves on
+/// top. The override of product is then stale.
+fn stale_product_override(ws: &Ws, platform: &str) {
+    ws.ok(&ws.dir(), &["layer-override", CONFIG]);
+    ws.write(CONFIG, PRODUCT_CONFIG);
+    ws.ok(&ws.dir(), &["commit", "-m", "product override"]);
+    let product = ws.id(&ws.dir(), "@-");
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", &product, "-m", "platform change"]);
+    fs::write(
+        mono.join("platform/.layer/tree/core/config.yaml"),
+        format!("{platform}\n"),
+    )
+    .unwrap();
+    let mid = ws.id(&mono, "@");
+    ws.ok(&mono, &["new"]);
+    ws.ok(&ws.dir(), &["new", &mid]);
+    assert_eq!(ws.check(), [W1, W1_PRODUCT]);
+}
+
+/// The record of product follows the platform override of `@`.
+fn assert_product_record_is_fresh(ws: &Ws) {
+    let (repo, _) = ws.repo();
+    let base = &repo.files["platform/.layer/tree/core/config.yaml"];
+    let contrib = ws.show("product/.layer/contrib.toml");
+    let rec = format!("[[override]]\npath = \"{CONFIG}\"\nfrom = \"platform\"\nbase = \"{base}\"");
+    assert!(contrib.starts_with(&rec), "{contrib}");
+}
+
+#[test]
+fn layer_rebase_merges_a_middle_layer_change() {
+    let ws = Ws::new("product");
+    stale_product_override(&ws, "log: json\nworkers: 4\nport: 7070");
+    let out = ws.jj(&ws.dir(), &["layer-rebase"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("merged\tcore/config.yaml"), "{status}");
+    assert_eq!(
+        ws.summary(),
+        ["M product/.layer/contrib.toml", &format!("M {CONFIG_TREE}"),]
+    );
+    assert_eq!(ws.show(CONFIG_TREE), "log: debug\nworkers: 4\nport: 7070");
+    assert_product_record_is_fresh(&ws);
+    // Only the old record of platform stays stale.
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+    // One operation: `jj undo` brings back the stale override.
+    ws.ok(&ws.dir(), &["undo"]);
+    assert_eq!(ws.check(), [W1, W1_PRODUCT]);
+    assert_eq!(ws.read(CONFIG).unwrap(), PRODUCT_CONFIG);
+}
+
+#[test]
+fn layer_rebase_conflict_is_a_jj_conflict_and_resolves_in_the_view() {
+    let ws = Ws::new("product");
+    stale_product_override(&ws, "log: warn\nworkers: 4\nport: 8080");
+    let out = ws.jj(&ws.dir(), &["layer-rebase", CONFIG]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(
+        status.contains(
+            "E7\tproduct\tcore/config.yaml\tconflict: resolve the conflict at core/config.yaml"
+        ),
+        "{status}"
+    );
+    // The commit has a jj conflict, not a file with markers.
+    assert_eq!(ws.conflicts(), [CONFIG_TREE]);
+    let text = ws.read(CONFIG).unwrap();
+    assert!(text.contains("<<<<<<<"), "{text}");
+    assert!(
+        text.contains("log: debug") && text.contains("log: warn"),
+        "{text}"
+    );
+    // The record follows platform already; the resolution lands as an
+    // edit of the override.
+    assert_product_record_is_fresh(&ws);
+    ws.write(CONFIG, "log: warn+debug\nworkers: 4\nport: 8080");
+    ws.summary();
+    assert!(ws.conflicts().is_empty());
+    assert_eq!(
+        ws.show(CONFIG_TREE),
+        "log: warn+debug\nworkers: 4\nport: 8080"
+    );
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn remap_layer_rebase_takes_view_paths() {
+    let ws = Ws::remapped("product");
+    stale_product_override(&ws, "log: json\nworkers: 4\nport: 7070");
+    // An own file of product maps to `product/main.txt`: no record there.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "main.txt"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("product has no override or whiteout at product/main.txt"),
+        "{err}"
+    );
+    let cwd = ws.dir().join("core");
+    let out = ws.jj(&cwd, &["layer-rebase", "config.yaml"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("merged\tcore/config.yaml"), "{status}");
+    assert_eq!(ws.show(CONFIG_TREE), "log: debug\nworkers: 4\nport: 7070");
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_remapped_view("product");
+}
+
+#[test]
+fn layer_rebase_refreshes_a_stale_whiteout_only_with_accept() {
+    let ws = Ws::new("product");
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", "main", "-m", "core change"]);
+    fs::write(mono.join("core/legacy.txt"), "old feature v2\n").unwrap();
+    let core = ws.id(&mono, "@");
+    ws.ok(&mono, &["new"]);
+    ws.ok(&ws.dir(), &["new", &core]);
+    let stale = "W1 product core/legacy.txt";
+    assert_eq!(ws.check(), [W1, stale]);
+    // Without --accept: a warning that names the change, no rewrite.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "core/legacy.txt"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(
+        status.contains(
+            "W1\tproduct\tcore/legacy.txt\tstale whiteout: the lower content changed from core "
+        ),
+        "{status}"
+    );
+    assert!(status.contains("Nothing to rebase."), "{status}");
+    assert!(ws.summary().is_empty());
+    // With --accept: only the record changes; the file stays hidden.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "--accept", "core/legacy.txt"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("accepted\tcore/legacy.txt"), "{status}");
+    assert_eq!(ws.summary(), ["M product/.layer/contrib.toml"]);
+    assert_eq!(ws.check(), [W1]);
+    assert_eq!(ws.read("core/legacy.txt"), None);
+    ws.assert_disk_is_view("product");
+}
