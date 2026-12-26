@@ -64,7 +64,7 @@ fn stdout(o: &Output) -> String {
 #[test]
 fn views_match_expected() {
     let (_tmp, repo) = fixture();
-    for id in ["core", "platform", "platform/web", "product"] {
+    for id in ["core", "platform", "platform/web", "product", "vault"] {
         let out = layer(&repo, &["view", id]);
         assert!(out.status.success(), "view {id}");
         let want =
@@ -278,7 +278,12 @@ fn rebase_refreshes_a_stale_whiteout_only_with_accept() {
     );
     assert!(git(&repo, &["commit", "-qam", "accept"]).status.success());
     let check = stdout(&layer(&repo, &["check"]));
-    assert_eq!(check, "W1\tplatform\tcore/config.yaml\tstale override\n");
+    // vault overrides core/legacy.txt too: the core change makes it stale.
+    assert_eq!(
+        check,
+        "W1\tplatform\tcore/config.yaml\tstale override\n\
+         W1\tvault\tcore/legacy.txt\tstale override\n"
+    );
     let view = stdout(&layer(&repo, &["view", "product"]));
     assert!(!view.contains("core/legacy.txt"), "{view}");
     // A path with no record of the layer is an error.
@@ -1710,4 +1715,207 @@ fn ci_github_format_escapes() {
         "::error file=core/a%2Cb%3Ac/LAYER.toml,title=E10 core::new layer inside needs an owner (@core-team); author owns 50%25\n\
          ::error file=core/a%2Cb%3Ac/LAYER.toml,title=E10 core/a%2Cb%3Ac::layer file needs an owner (@core-team); author owns 50%25\n"
     );
+}
+
+#[test]
+fn acl_lists_filters_of_readable_closures() {
+    let (_tmp, repo) = fixture();
+    let filters = |names: &str| {
+        let out = layer(&repo, &["acl", names, "--url", "/mono.git"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let public = filters("");
+    assert_eq!(public.lines().count(), 4, "{public}");
+    assert!(public.lines().all(|l| l.starts_with("/mono.git:[")));
+    assert!(public.lines().all(|l| l.ends_with("].git")));
+    assert!(!public.contains("vault"), "{public}");
+    let p = stdout(&layer(&repo, &["josh-filter", "platform"]));
+    assert!(public.contains(&format!("/mono.git{}.git\n", p.trim())));
+    let reader = filters("alice, @vault-team");
+    assert_eq!(
+        reader.strip_prefix(&public).unwrap(),
+        "/mono.git:[::core/:exclude[::core/.layer/],::vault/].git\n"
+    );
+    let ids = stdout(&layer(&repo, &["acl", "@vault-team", "--ids"]));
+    assert_eq!(ids.lines().count(), 5, "{ids}");
+    assert!(
+        ids.contains("vault\t:[::core/:exclude[::core/.layer/],::vault/]\n"),
+        "{ids}"
+    );
+    assert!(ids.contains(&format!("platform\t{}", p)), "{ids}");
+}
+
+#[test]
+fn check_reports_public_layer_that_includes_secret_layer() {
+    let (_tmp, repo) = fixture();
+    fs::create_dir_all(repo.join("open")).unwrap();
+    fs::write(repo.join("open/LAYER.toml"), "include = [\"vault\"]\n").unwrap();
+    assert!(git(&repo, &["add", "-A"]).status.success());
+    assert!(git(&repo, &["commit", "-qm", "open"]).status.success());
+    let out = layer(&repo, &["check"]);
+    assert!(!out.status.success());
+    assert!(
+        stdout(&out)
+            .contains("E11\topen\topen/LAYER.toml\tpublic layer includes secret layer vault"),
+        "{}",
+        stdout(&out)
+    );
+    let acl = stdout(&layer(&repo, &["acl", ""]));
+    assert!(!acl.contains("vault"), "{acl}");
+}
+
+/// Push a refspec as a pusher with these owner and reader names; `None`
+/// readers: the variable is not set.
+fn push_reader(work: &Path, refspec: &str, owners: &str, readers: Option<&str>) -> Output {
+    push_ref(
+        work,
+        refspec,
+        &[("LAYER_OWNERS", Some(owners)), ("LAYER_READERS", readers)],
+    )
+}
+
+/// The hook output names no hidden layer or path.
+fn assert_redacted(out: &Output) {
+    let err = stderr(out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("E12\t"), "{err}");
+    assert!(!err.contains("vault"), "{err}");
+}
+
+#[test]
+fn pre_receive_hidden_change_needs_a_reader() {
+    let (_tmp, _mono, work) = server();
+    fs::write(work.join("vault/keys.txt"), "leaked\n").unwrap();
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(git(&work, &["commit", "-qm", "edit"]).status.success());
+    for readers in [None, Some(""), Some("@platform-team")] {
+        assert_redacted(&push_reader(&work, "HEAD:main", "@platform-team", readers));
+    }
+    let out = push_reader(&work, "HEAD:main", "@platform-team", Some("@vault-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn pre_receive_public_push_keeps_hidden_layers() {
+    let (_tmp, _mono, work) = server();
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "platform"]).status.success());
+    let out = push_reader(&work, "HEAD:main", "@platform-team", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn pre_receive_hidden_errors_are_redacted() {
+    let (_tmp, _mono, work) = server();
+    // A protected path of the hidden layer: E10 and E12, both redacted.
+    let toml = fs::read_to_string(work.join("vault/LAYER.toml")).unwrap();
+    fs::write(work.join("vault/LAYER.toml"), toml.replace("readers", "#")).unwrap();
+    assert!(
+        git(&work, &["commit", "-qam", "open vault"])
+            .status
+            .success()
+    );
+    let out = push_reader(&work, "HEAD:main", "@platform-team", None);
+    assert_redacted(&out);
+    assert!(stderr(&out).contains("E10\t\t\terror in a hidden layer"));
+}
+
+#[test]
+fn pre_receive_hidden_bad_commit_then_revert_is_refused() {
+    let (_tmp, _mono, work) = server();
+    fs::write(work.join("vault/keys.txt"), "x\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "change"]).status.success());
+    assert!(
+        git(&work, &["revert", "--no-edit", "HEAD"])
+            .status
+            .success()
+    );
+    assert_redacted(&push_reader(&work, "HEAD:main", "", None));
+}
+
+#[test]
+fn pre_receive_hidden_force_push_revert_is_refused() {
+    let (_tmp, _mono, work) = server();
+    fs::write(work.join("vault/keys.txt"), "v2\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "vault v2"]).status.success());
+    let out = push_reader(&work, "HEAD:main", "", Some("@vault-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    // No new commit: the server already has main~1.
+    let out = push_reader(&work, "+HEAD~1:main", "", None);
+    assert_redacted(&out);
+    assert!(stderr(&out).contains("not a fast-forward"));
+}
+
+#[test]
+fn pre_receive_hidden_root_commit_takes_the_base() {
+    let (_tmp, _mono, work) = server();
+    assert!(
+        git(&work, &["checkout", "-q", "--orphan", "o"])
+            .status
+            .success()
+    );
+    assert!(git(&work, &["commit", "-qm", "same tree"]).status.success());
+    let out = push_reader(&work, "o:refs/heads/o", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::write(work.join("vault/keys.txt"), "x\n").unwrap();
+    assert!(
+        git(&work, &["commit", "-q", "--amend", "-am", "crafted"])
+            .status
+            .success()
+    );
+    assert_redacted(&push_reader(&work, "+o:refs/heads/o", "", None));
+}
+
+/// main gets a reader's vault change; branch b (from main~1) a platform
+/// change. Returns (main, b).
+fn hidden_fork(work: &Path) -> (String, String) {
+    fs::write(work.join("vault/keys.txt"), "v2\n").unwrap();
+    assert!(git(work, &["commit", "-qam", "vault v2"]).status.success());
+    let out = push_reader(work, "HEAD:main", "", Some("@vault-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        git(work, &["checkout", "-q", "-b", "b", "HEAD~1"])
+            .status
+            .success()
+    );
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(git(work, &["commit", "-qam", "platform"]).status.success());
+    (rev(work, "main"), rev(work, "b"))
+}
+
+#[test]
+fn pre_receive_hidden_merge_keeps_both_parents() {
+    let (_tmp, _mono, work) = server();
+    let (main, b) = hidden_fork(&work);
+    // A merge that takes the old vault of b drops the change of main.
+    let tree = rev(&work, "b^{tree}");
+    let m = merge_commit(&work, &tree, &[&main, &b]);
+    assert_redacted(&push_reader(&work, &format!("{m}:main"), "", None));
+    // A real merge keeps both.
+    assert!(
+        git(&work, &["merge", "-q", "--no-edit", "main"])
+            .status
+            .success()
+    );
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn pre_receive_hidden_merge_conflict_is_refused() {
+    let (_tmp, _mono, work) = server();
+    let (main, _) = hidden_fork(&work);
+    // b also changes vault (pushed by a reader): the merge conflicts there.
+    fs::write(work.join("vault/keys.txt"), "v3\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "vault v3"]).status.success());
+    let out = push_reader(&work, "b:refs/heads/b", "", Some("@vault-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let b = rev(&work, "b");
+    for side in [&main, &b] {
+        let tree = rev(&work, &format!("{side}^{{tree}}"));
+        let m = merge_commit(&work, &tree, &[&main, &b]);
+        assert_redacted(&push_reader(&work, &format!("{m}:main"), "", None));
+    }
 }

@@ -144,6 +144,54 @@ impl Git {
         Some(String::from_utf8_lossy(&out).trim().to_string())
     }
 
+    /// The ID of the tree or blob at `dir` in a commit or tree (`.`: the
+    /// root tree), or `None` if there is none.
+    pub fn tree_at(&self, rev: &str, dir: &str) -> Option<String> {
+        let spec = if dir == "." {
+            format!("{rev}^{{tree}}")
+        } else {
+            format!("{rev}:{dir}")
+        };
+        let out = self.run(&["rev-parse", "--verify", "-q", &spec]).ok()?;
+        Some(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// `ancestor` is an ancestor of (or equal to) `commit`.
+    pub fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
+        let st = self
+            .cmd()
+            .args(["merge-base", "--is-ancestor", ancestor, commit])
+            .status()
+            .context("run git")?;
+        match st.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("git merge-base --is-ancestor {ancestor} {commit} failed"),
+        }
+    }
+
+    /// The server's own 3-way merge of two commits: the result tree and the
+    /// conflicted paths. `None` if Git refuses the merge (for example
+    /// unrelated histories).
+    pub fn merge_tree(&self, a: &str, b: &str) -> Result<Option<(String, Vec<String>)>> {
+        let out = self
+            .cmd()
+            .args(["merge-tree", "--write-tree", "--name-only", "--no-messages"])
+            .args(["-z", a, b])
+            .output()
+            .context("run git")?;
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Ok(None);
+        }
+        let mut parts = out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned());
+        let tree = parts.next().context("git merge-tree: no tree")?;
+        Ok(Some((tree, parts.collect())))
+    }
+
     /// The ref that HEAD points to (the default branch of a bare repo).
     pub fn head_ref(&self) -> Option<String> {
         let out = self.run(&["symbolic-ref", "-q", "HEAD"]).ok()?;

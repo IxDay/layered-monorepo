@@ -12,6 +12,8 @@ toml = "1.2.3"
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
+# gzip request bodies in examples/josh-gate.rs. Already in Cargo.lock (gix).
+zlib-rs = "0.6.9"
 
 [workspace]
 members = ["crates/jj-layer"]

@@ -166,6 +166,47 @@ make its author an owner. The owner names of the author come from the CI
 workflow. Example workflow: `docs/examples/layer-check.yml`. See
 `docs/josh.md` §8.5 and spec §8 rule 8.
 
+Status 2026-12-26 (secret layers): prototype of the gate in front of
+josh-proxy and of pre-receive S3. Conditional go. See
+`docs/secret-layers.md`, "Prototype results".
+
+Status 2026-12-26 (mirror per audience): `scripts/audience-mirror.nu`
+builds one bare mirror per audience (same `layer acl` allowlist) with the
+`josh-filter` CLI, and maps a push back with `josh-filter --reverse` in
+the mirror's pre-receive hook. A plain Git HTTP server serves the
+mirrors; no josh-proxy. On the fixture (`scripts/audience-mirror-e2e.nu`):
+
+| Case | Result |
+|---|---|
+| G1' whole mirror store has no hidden object | PASS (0 of 8, then 0 of 12 `vault/` objects; 0 monorepo commits) |
+| G2' mirror auth per repo | PASS |
+| G6' `want <hidden id>` | PASS: the object is not in the store, also with `allowAnySHA1InWant` |
+| G3' push-back lands, no rewrite | PASS (2.6-4.3 s) |
+| R1 other refs and audiences refresh | PASS |
+| G4'a E10 with the mirror user's identity | PASS (alice refused, carol lands) |
+| G4'b path outside the filter | PASS: refused, not dropped |
+| G4'c S3 (E12) with the audience readers | PASS |
+| G5' cross-layer message | Known leak, as G5 |
+| L1 30 pushes in a row | PASS: 0 failures (josh-proxy fails after about 16) |
+| C1 two concurrent pushes | PASS: serialized by one lock |
+| A1 revocation of a layer | PASS: ref and objects leave the mirror |
+
+Go on the fixture. Costs: one store per audience, a serialized push-back
+(median 3.3-4.5 s per push on a loaded machine). See
+`docs/secret-layers.md` §8.
+
+Status 2026-12-26 (mirror hardening, §8.2, §8.4, §8.7 there):
+
+| Item | Result |
+|---|---|
+| Lock | Symlink lock with holder PID, start time, host and age; a waiter takes over a dead or timed-out holder. Push-back idempotent, keyed by the pushed commit. e2e K1-K4 PASS: a push-back killed after the upstream push is repaired by the next push. |
+| Branches | `main` and `release/*` by default (config), filtered per layer, push-back to the same upstream branch, branch deletion follows the upstream. e2e B1-B4 PASS. |
+| Refresh cost | Grows with the layers a push changes, not with history. Skip of unchanged layers: leaf commit at 100k/50 layers 1 `josh-filter` run instead of 50 (filter 2.3-3.0 s to 0.3-0.4 s); at 1M/200 a leaf commit refreshes in 3-7 s, a commit in a layer that all include in 43-45 s. Same mirror refs with and without the skip. |
+| Maintenance | `audience-mirror.nu gc`; e2e GC1 PASS (0 loose, 0 unreachable, 0 hidden after gc). |
+
+Open: one lock per upstream (throughput), one `josh-filter` process per
+changed layer, `layer acl` cost at 1M (1.4-3.5 s per refresh).
+
 - ~~Run `josh-proxy` in front of the fixture repo.~~ Done (Phase 2b).
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
   `LAYER.toml` files.
@@ -282,6 +323,21 @@ own. See `docs/phase4.md`.
    plain Git checkout need it (it cannot remap)?
 3. Must some layers be secret? A secret layer needs server-side read ACLs,
    and a Phase-1 sparse checkout does not hide anything.
+   Design (2026-12-26): `docs/secret-layers.md`. One history cannot hide
+   names from a user who has the real commits. Proposal: a gate with an
+   exact-filter allowlist in front of josh-proxy, a pre-receive rule that
+   a restricted push keeps hidden content, and no public layer may
+   include a secret layer. Known leak: messages of cross-layer commits.
+   Prototype (2026-12-26, "Prototype results" there): `readers`, E11,
+   `layer acl`, pre-receive S3 (E12) and `examples/josh-gate.rs`. G1-G5
+   pass. G6 fails with a path-only gate: josh-proxy serves any object of
+   its store to a `want <id>`, also with its `uploadpack.allow*SHA1InWant`
+   settings off (blobs and trees). The gate fixes it with
+   `--check-wants` (a want must be an advertised tip). Result:
+   conditional go. Open: gzip request bodies (refused now), `have` lines
+   of hidden commits, and questions in §9 there. Mirror per audience
+   (§8 there): no hidden object behind restricted reads, identity set
+   on the server; all fixture cases pass.
 4. Target scale: number of files, commits per day, developers. This decides
    whether Phase 4 is ever needed.
 5. Git compatibility: must GitHub and plain `git` keep working? If yes,

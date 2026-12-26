@@ -2,7 +2,13 @@
 //! (CGI) run per request. Binds 127.0.0.1 only. No auth: every push is
 //! accepted as user `local`. The server's environment reaches the hooks.
 //!
-//! Usage: cargo run --example git-http -- <project root> <port>
+//! With `--auth <file>` (audience mirrors, docs/secret-layers.md §8): each
+//! line `<user> <repo path>` (for example `alice /public.git`) lets the
+//! Basic-auth user use that repo. No user: 401. Another repo, or `%` or
+//! `..` in the path: 403. `REMOTE_USER` is the user. No password check: a
+//! test tool, not real auth.
+//!
+//! Usage: cargo run --example git-http -- <project root> <port> [--auth <file>]
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -11,18 +17,22 @@ use std::process::{Command, Stdio};
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, root, port] = args.as_slice() else {
-        eprintln!("usage: git-http <project root> <port>");
-        std::process::exit(2);
+    let (root, port, auth) = match args.as_slice() {
+        [_, r, p] => (r, p, None),
+        [_, r, p, f, a] if f == "--auth" => (r, p, Some(std::fs::canonicalize(a)?)),
+        _ => {
+            eprintln!("usage: git-http <project root> <port> [--auth <file>]");
+            std::process::exit(2);
+        }
     };
     let root = std::fs::canonicalize(root)?;
     let listener = TcpListener::bind(format!("127.0.0.1:{port}"))?;
     eprintln!("git-http: {} on 127.0.0.1:{port}", root.display());
     for stream in listener.incoming() {
-        let root = root.clone();
+        let (root, auth) = (root.clone(), auth.clone());
         let stream = stream?;
         std::thread::spawn(move || {
-            if let Err(e) = serve(stream, &root) {
+            if let Err(e) = serve(stream, &root, auth.as_deref()) {
                 eprintln!("git-http: {e}");
             }
         });
@@ -30,7 +40,38 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn serve(stream: TcpStream, root: &Path) -> io::Result<()> {
+/// The user that may use `path`, or the HTTP status of the refusal.
+fn authorize(auth: &Path, headers: &[(String, String)], path: &str) -> Result<String, String> {
+    let basic = headers
+        .iter()
+        .find(|(k, _)| k == "authorization")
+        .and_then(|(_, v)| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+        .and_then(|(_, b64)| base64_decode(b64.trim()))
+        .and_then(|b| String::from_utf8(b).ok());
+    let Some(plain) = basic else {
+        return Err("401 Unauthorized".into());
+    };
+    let user = plain.split_once(':').map_or(plain.as_str(), |(u, _)| u);
+    if path.contains('%') || path.contains("..") {
+        return Err("403 Forbidden".into());
+    }
+    let table = std::fs::read_to_string(auth).unwrap_or_default();
+    let allowed = table.lines().any(|l| {
+        l.split_once(' ').is_some_and(|(u, repo)| {
+            u == user
+                && path
+                    .strip_prefix(repo.trim())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    });
+    if !allowed {
+        return Err("403 Forbidden".into());
+    }
+    Ok(user.to_string())
+}
+
+fn serve(stream: TcpStream, root: &Path, auth: Option<&Path>) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -73,11 +114,30 @@ fn serve(stream: TcpStream, root: &Path) -> io::Result<()> {
         reader.read_exact(&mut body)?;
     }
 
+    let user = match auth.map(|a| authorize(a, &headers, path)) {
+        None => "local".to_string(),
+        Some(Ok(u)) => u,
+        Some(Err(status)) => {
+            eprintln!("git-http: {method} {path} -> {status}");
+            let extra = if status.starts_with("401") {
+                "WWW-Authenticate: Basic realm=\"git\"\r\n"
+            } else {
+                ""
+            };
+            let mut stream = stream;
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            return stream.flush();
+        }
+    };
+
     let mut cmd = Command::new("git");
     cmd.arg("http-backend")
         .env("GIT_PROJECT_ROOT", root)
         .env("GIT_HTTP_EXPORT_ALL", "1")
-        .env("REMOTE_USER", "local")
+        .env("REMOTE_USER", &user)
         .env("REMOTE_ADDR", "127.0.0.1")
         .env("REQUEST_METHOD", method)
         .env("PATH_INFO", path)
@@ -141,4 +201,26 @@ fn serve(stream: TcpStream, root: &Path) -> io::Result<()> {
     )?;
     stream.write_all(content)?;
     stream.flush()
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.trim_end_matches('=').bytes() {
+        acc = (acc << 6) | u32::from(val(c)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }

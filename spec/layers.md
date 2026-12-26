@@ -28,6 +28,7 @@ owners   = ["@core-team"]     # reviewers of the own files
 slots    = ["core/branding/logo.txt"]  # paths a higher layer may replace
 dropins  = ["core/conf.d"]             # directories a higher layer may add files to
 sealed   = ["core/LICENSE"]            # paths nobody may override or remove
+readers  = []                 # secret layer: who may read it. Empty: public.
 ```
 
 Rules:
@@ -41,6 +42,13 @@ Rules:
 5. The root directory can have a `LAYER.toml`. Its layer ID is `.`.
 6. The name `.layer` is reserved in each layer directory (§4.1).
 7. `LAYER.toml` and everything under `.layer/` are always sealed.
+8. **Secret layers** (PROPOSED, `docs/secret-layers.md` §6.1). A layer is
+   secret when it, or a layer whose directory contains it, has a
+   non-empty `readers` list. A principal may read a layer when its names
+   meet each `readers` list on that path (one entry of each list). A
+   layer that is not secret must not include a secret layer (E11).
+   `readers` is in `LAYER.toml`, so rule 7 and §8 protect it. `readers`
+   and `owners` are separate lists.
 
 ## 3. Model A: selection
 
@@ -276,6 +284,8 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | E8 | Include cycle, unknown layer ID, or bad `LAYER.toml` |
 | E9 | Commit changes a file that is not writable in this checkout (§3.3) |
 | E10 | Proposed (§8): push or pull request changes a protected path, and the pusher or author is not an owner |
+| E11 | Proposed (§2 rule 8): a public layer includes a secret layer |
+| E12 | Proposed (§8, S3): push changes a layer that the pusher may not read |
 | W1 | Stale override or whiteout |
 
 ## 6. Commands (Phase 1 CLI)
@@ -290,8 +300,9 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer rebase [<path>...] [--accept]` | 3-way merge each stale override (§4.4). With `--accept`, also refresh the record of each stale whiteout. The paths are targets or directories above them (default: all). Exit 1 if a stale contribution is left. If `contrib.toml` or an override file that the rebase changes differs from `--rev` (an uncommitted change), it stops before any write (exit 2). In a remapped clone (§4.6), the paths are clone paths. `jj layer-rebase` does the same in a live view. |
 | `layer hook pre-commit` | Refuse a commit with E9. |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
-| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8 or with E10. |
-| `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request. Exit 1 on any error. |
+| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. |
+| `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3: CI gets no reader names). Exit 1 on any error. |
+| `layer acl <names> [--url <base>]` | Proposed. Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. |
 
 ## 7. Known limits of v0
 
@@ -360,3 +371,19 @@ A server that receives a push of ref R from old tip O to new tip N:
      (rule 5). If it gives none, the author owns nothing.
    - The check and its tool come from B, not from the pull request, and
      the check reads the pull request only as Git objects.
+   - Rule 9 (S3) does not apply: the CI workflow gives no reader names.
+9. **Hidden layers keep their content (S3, PROPOSED).** Only the Git host
+   or the gate gives the reader names of the pusher (`LAYER_READERS`).
+   If it gives none, the pusher reads no secret layer (fail closed). Let
+   H be the directories of the layers at B and at N that the pusher may
+   not read. Then:
+   - Each pushed commit with one parent has the same subtree at each
+     path of H as its parent. A root commit has the subtree of B.
+   - A merge has the subtree of its parents where they agree. Where they
+     differ, it has the subtree of the server's 3-way merge of two
+     parents (`git merge-tree`), and that merge has no conflict under H.
+     Else E12. The pusher cannot see or resolve a hidden conflict.
+   - If the push is not a fast-forward from B, N has the subtree of B at
+     each path of H. Else E12.
+   - An error whose text names a layer of H shows only its code and
+     "error in a hidden layer". E12 names no path.

@@ -1444,7 +1444,9 @@ fn layer_rebase_refreshes_a_stale_whiteout_only_with_accept() {
     ws.ok(&mono, &["new"]);
     ws.ok(&ws.dir(), &["new", &core]);
     let stale = "W1 product core/legacy.txt";
-    assert_eq!(ws.check(), [W1, stale]);
+    // The vault fixture layer overrides the same file, so it goes stale too.
+    let vault = "W1 vault core/legacy.txt";
+    assert_eq!(ws.check(), [W1, stale, vault]);
     // Without --accept: a warning that names the change, no rewrite.
     let out = ws.jj(&ws.dir(), &["layer-rebase", "core/legacy.txt"]);
     let status = String::from_utf8_lossy(&out.stderr);
@@ -1463,7 +1465,7 @@ fn layer_rebase_refreshes_a_stale_whiteout_only_with_accept() {
     assert!(out.status.success(), "{status}");
     assert!(status.contains("accepted\tcore/legacy.txt"), "{status}");
     assert_eq!(ws.summary(), ["M product/.layer/contrib.toml"]);
-    assert_eq!(ws.check(), [W1]);
+    assert_eq!(ws.check(), [W1, vault]);
     assert_eq!(ws.read("core/legacy.txt"), None);
     ws.assert_disk_is_view("product");
 }

@@ -55,6 +55,16 @@ description = "josh-proxy clone/push + pre-receive hook (docs/josh.md §7): [wor
 depends = ["release"]
 run = "nu scripts/josh-proxy-e2e.nu"
 
+[tasks.audience-mirror-e2e]
+description = "Mirror per audience, cases G1'-G6', K, B, GC (docs/secret-layers.md §8): [work] [--port N] [--loop N]"
+depends = ["release"]
+run = "nu scripts/audience-mirror-e2e.nu"
+
+[tasks.audience-mirror-scale]
+description = "Mirror refresh and push-back timings (docs/secret-layers.md §8.7): [--files N] [--layers N] [--verify] [--no-full]"
+depends = ["release"]
+run = "nu scripts/audience-mirror-scale.nu"
+
 [tasks.jj-scale]
 description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--switch N,N] [--fsmonitor] [--clone-from] [--first-checkout 1,4,8] [--checkout-only] [--keep]"
 depends = ["release"]

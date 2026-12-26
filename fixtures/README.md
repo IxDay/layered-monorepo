@@ -2,7 +2,7 @@
 
 `build.nu [dir]` builds a small Git repo that uses every rule of
 `spec/layers.md`. Default output: `.work/fixture` (gitignored). The build is
-deterministic: HEAD is always `ba46678`.
+deterministic: HEAD is always `97f8462`.
 
 | Layer | Includes | Shows |
 |---|---|---|
@@ -10,6 +10,7 @@ deterministic: HEAD is always `ba46678`.
 | `platform` | `core` (read-only) | override of `core/config.yaml`, stale after commit 2 |
 | `platform/web` | `platform` | nested layer, not in the `platform` view |
 | `product` | `platform/web` | slot fill, drop-in, whiteout |
+| `vault` | `core` | secret layer (`readers`), override of `core/legacy.txt` |
 
 `expected/views/<layer>.tsv`: the view of each layer (spec §4.3), one line
 per file: `path, source layer, kind[, stale]`.
