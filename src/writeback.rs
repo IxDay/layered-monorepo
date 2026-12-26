@@ -192,10 +192,12 @@ impl WriteBack<'_> {
                 self.put(path.to_string(), oid, path);
             }
         } else if e.kind == Kind::Override
+            && e.oid != *oid
             && self.repo.files.get(path) == Some(oid)
             && !self.others(path, &e.source)
         {
             // Back to the lower content: the override is no longer needed.
+            // A mode-only change (same blob) is not such an edit.
             self.remove(path, owner, e, blobs)?;
         } else if self.check_writable(&e.source, path) {
             // The base of an override does not change: staleness stays visible.

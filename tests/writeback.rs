@@ -500,6 +500,38 @@ fn edit_override_back_to_lower_content_drops_it() {
 }
 
 #[test]
+fn mode_change_of_override_with_lower_content_keeps_it() {
+    // A mode-only change (same blob as the view) is not an edit back to
+    // the lower content: the override stays, with the new mode.
+    let files: BTreeMap<String, String> = [
+        ("core/LAYER.toml", ""),
+        ("core/a", "a"),
+        ("top/LAYER.toml", "include = [\"core\"]"),
+        ("top/.layer/tree/core/a", "a"),
+        (
+            "top/.layer/contrib.toml",
+            "[[override]]\npath = \"core/a\"\nbase = \"a\"",
+        ),
+    ]
+    .iter()
+    .map(|(p, c)| (p.to_string(), c.to_string()))
+    .collect();
+    let mut repo = Repo::load(files, &mut Mem).unwrap();
+    repo.load_contribs(&mut Mem).unwrap();
+    let changes = BTreeMap::from([("core/a".to_string(), Change::Put("a".into()))]);
+    let plan = write_back(&repo, "top", &changes, &mut Mem).unwrap();
+    assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+    let put = RepoChange::Put {
+        oid: "a".into(),
+        from: "core/a".into(),
+    };
+    assert_eq!(
+        plan.changes,
+        BTreeMap::from([("top/.layer/tree/core/a".to_string(), put)])
+    );
+}
+
+#[test]
 fn nested_layer_dir_name_is_an_own_file() {
     // Only `<owner>/.layer/` is hidden, in the view and in write-back.
     let fx = fixture();
