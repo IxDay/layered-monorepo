@@ -810,3 +810,64 @@ fn rebase_paths_select_targets() {
             .is_empty()
     );
 }
+
+fn names(list: &[&str]) -> std::collections::BTreeSet<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+const SECRET: (&str, &str) = (
+    "vault/LAYER.toml",
+    "include = [\"core\"]\nreaders = [\"@vault\"]",
+);
+
+#[test]
+fn e11_public_layer_includes_secret_layer() {
+    let r = repo(&[CORE, SECRET, ("pub/LAYER.toml", "include = [\"vault\"]")]);
+    assert_eq!(codes(&r), ["E11 pub pub/LAYER.toml"]);
+    // A secret layer may include a secret layer.
+    let r = repo(&[
+        CORE,
+        SECRET,
+        (
+            "top/LAYER.toml",
+            "include = [\"vault\"]\nreaders = [\"@top\"]",
+        ),
+    ]);
+    assert!(codes(&r).is_empty(), "{:?}", codes(&r));
+}
+
+#[test]
+fn nested_layer_of_a_secret_layer_is_secret() {
+    let r = repo(&[
+        CORE,
+        SECRET,
+        ("vault/sub/LAYER.toml", "readers = [\"@sub\"]"),
+        ("vault/sub2/LAYER.toml", ""),
+    ]);
+    assert!(!r.is_secret("core"));
+    assert!(r.is_secret("vault/sub2"));
+    // Every readers list on the path must be met.
+    assert!(r.can_read("vault/sub2", &names(&["@vault"])));
+    assert!(!r.can_read("vault/sub", &names(&["@sub"])));
+    assert!(r.can_read("vault/sub", &names(&["@sub", "@vault"])));
+}
+
+#[test]
+fn readable_layers_need_a_readable_closure() {
+    let r = repo(&[
+        CORE,
+        SECRET,
+        (
+            "top/LAYER.toml",
+            "include = [\"vault\"]\nreaders = [\"@top\"]",
+        ),
+    ]);
+    assert_eq!(r.readable_layers(&names(&[])), ["core"]);
+    assert_eq!(r.readable_layers(&names(&["@vault"])), ["core", "vault"]);
+    // top is readable by @top, but its closure has vault.
+    assert_eq!(r.readable_layers(&names(&["@top"])), ["core"]);
+    assert_eq!(
+        r.readable_layers(&names(&["@top", "@vault"])),
+        ["core", "top", "vault"]
+    );
+}
