@@ -189,6 +189,14 @@ switches.
 
 ### Phase 4: Server and virtual file system (months, only at large scale)
 
+Status 2026-12-26: design done, nothing built. Two O(view) costs are
+left at 1M files (385k-file view): the first check-out (140-230 s, file
+writes) and the stat at each snapshot (2-4 s). Plan: watchman first
+(build flag and config), then cheap check-out paths (template clone,
+parallel writes), and a VFS only if the target scale needs it. The jj
+project now has jj-vfs and jj-server; evaluate them before we build our
+own. See `docs/phase4.md`.
+
 - A VFS (FUSE / NFS) that shows a base snapshot plus local edits, like CitC
   and EdenFS. Checkout becomes "move the base pointer".
 - A server that keeps commits and op heads, with per-path read ACLs.
