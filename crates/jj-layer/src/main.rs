@@ -36,6 +36,31 @@ enum LayerCommand {
         /// View path of the file
         path: String,
     },
+    /// Write the view of the working-copy commit over refused edits
+    ///
+    /// `jj restore` does nothing at a refused edit: the commit has no
+    /// change there. A copy of each replaced file goes to
+    /// `.jj/working_copy/refused/`.
+    LayerRestore {
+        /// View paths to restore. Default: all refused edits
+        paths: Vec<String>,
+    },
+    /// Show `jj log` for the commits that touch the closure of the layer
+    ///
+    /// The revset is `files(<closure>)`, intersected with `-r` if given.
+    /// Other arguments go to `jj log`.
+    LayerLog {
+        /// Print the revset and exit, for example for a `revset-aliases`
+        /// entry
+        #[arg(long)]
+        print_revset: bool,
+        /// Revisions to show, before the layer filter
+        #[arg(long, short)]
+        revisions: Vec<String>,
+        /// Other `jj log` arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<(), CommandError> {
@@ -49,6 +74,9 @@ async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<
         LayerCommand::LayerWhiteout { path } => {
             cmd::explicit(ui, command, &path, Op::Whiteout).await
         }
+        LayerCommand::LayerRestore { paths } => cmd::restore(ui, command, &paths).await,
+        // `cmd::log` reads the raw arguments, so `jj log` gets them as typed.
+        LayerCommand::LayerLog { .. } => cmd::log(ui, command).await,
     }
 }
 

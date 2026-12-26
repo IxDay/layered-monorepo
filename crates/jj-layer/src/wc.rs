@@ -24,7 +24,7 @@ use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::local_working_copy::{TreeState, TreeStateSettings};
 use jj_lib::lock::FileLock;
-use jj_lib::matchers::EverythingMatcher;
+use jj_lib::matchers::{EverythingMatcher, Matcher};
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
@@ -402,6 +402,45 @@ impl LayerWorkingCopy {
         &self.state.layer
     }
 
+    /// View of the repo tree. The disk differs from it at refused edits.
+    pub(crate) fn view(&self) -> &MergedTree {
+        &self.view
+    }
+
+    /// Tree on disk at the last snapshot.
+    pub(crate) fn disk(&self) -> &MergedTree {
+        self.tree_state.current_tree()
+    }
+
+    /// Copy the files of refused edits (disk differs from view) that
+    /// `matcher` matches to `.jj/working_copy/refused/`, before the view
+    /// replaces them.
+    pub(crate) async fn save_refused(&self, matcher: &dyn Matcher) -> Result<(), BoxError> {
+        let dir = self.state_path.join("refused");
+        let mut saved = Vec::new();
+        let mut diff = self.view.diff(self.disk(), matcher);
+        while let Some(entry) = diff.next().await {
+            if entry.values?.after.is_absent() {
+                continue;
+            }
+            let dst = entry.path.to_fs_path(&dir)?;
+            fs::create_dir_all(dst.parent().unwrap())?;
+            fs::copy(entry.path.to_fs_path(&self.wc_path)?, dst)?;
+            saved.push(entry.path.as_internal_file_string().to_string());
+        }
+        if !saved.is_empty() {
+            let mut text = format!(
+                "Warning: The view replaced refused edits. Copies are in {}:\n",
+                dir.display()
+            );
+            for p in saved {
+                text.push_str(&format!("  {p}\n"));
+            }
+            let _ = std::io::stderr().write_all(text.as_bytes());
+        }
+        Ok(())
+    }
+
     fn settings(s: &UserSettings) -> Result<TreeStateSettings, WorkingCopyStateError> {
         TreeStateSettings::try_from_user_settings(s).map_err(|e| err("tree state settings", e))
     }
@@ -641,37 +680,6 @@ impl LockedLayerWorkingCopy {
         })
     }
 
-    /// Copy the files of refused edits to `.jj/working_copy/refused/`
-    /// before a check-out replaces them with the view.
-    async fn save_refused(&self) -> Result<(), BoxError> {
-        let dir = self.wc.state_path.join("refused");
-        let mut saved = Vec::new();
-        let mut diff = self
-            .wc
-            .view
-            .diff(self.wc.tree_state.current_tree(), &EverythingMatcher);
-        while let Some(entry) = diff.next().await {
-            if entry.values?.after.is_absent() {
-                continue;
-            }
-            let dst = entry.path.to_fs_path(&dir)?;
-            fs::create_dir_all(dst.parent().unwrap())?;
-            fs::copy(entry.path.to_fs_path(&self.wc.wc_path)?, dst)?;
-            saved.push(entry.path.as_internal_file_string().to_string());
-        }
-        if !saved.is_empty() {
-            let mut text = format!(
-                "Warning: The check-out replaced refused edits with the view. Copies are in {}:\n",
-                dir.display()
-            );
-            for p in saved {
-                text.push_str(&format!("  {p}\n"));
-            }
-            let _ = std::io::stderr().write_all(text.as_bytes());
-        }
-        Ok(())
-    }
-
     /// Set the repo tree and its view tree.
     fn set_trees(&mut self, tree: MergedTree, view: MergedTree) {
         self.wc.state.tree = tree_ref(&tree);
@@ -785,7 +793,10 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         let view = view_tree(&tree, &self.wc.state.layer)
             .await
             .map_err(co_err)?;
-        self.save_refused().await.map_err(co_err)?;
+        self.wc
+            .save_refused(&EverythingMatcher)
+            .await
+            .map_err(co_err)?;
         self.pending_view = None;
         let stats = self.wc.tree_state.check_out(&view).await?;
         self.set_trees(tree, view);

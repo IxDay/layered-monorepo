@@ -670,6 +670,37 @@ impl Repo {
         Ok(format!(":[{}]", parts.join(",")))
     }
 
+    /// jj fileset of the own files, `.layer/` and `LAYER.toml` of each layer
+    /// in the closure of `id` (spec §3.1): each layer directory minus its
+    /// nested layers. A nested layer of the closure is its own term.
+    pub fn closure_fileset(&self, id: &str) -> String {
+        let quote = |p: &str| format!("root:\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""));
+        let mut terms = Vec::new();
+        for lid in self.closure(id) {
+            let select = if lid == ROOT {
+                "all()".to_string()
+            } else {
+                quote(lid)
+            };
+            let nested: Vec<String> = self
+                .layers
+                .keys()
+                .filter(|n| *n != lid && (lid == ROOT || under(n, lid)))
+                .map(|n| quote(n))
+                .collect();
+            if nested.is_empty() {
+                terms.push(select);
+            } else {
+                terms.push(format!("({select} ~ ({}))", nested.join(" | ")));
+            }
+        }
+        if terms.is_empty() {
+            "none()".to_string()
+        } else {
+            terms.join(" | ")
+        }
+    }
+
     /// Non-cone sparse-checkout patterns for the closure of a layer (spec §3.1).
     pub fn sparse_patterns(&self, id: &str) -> Vec<String> {
         let closure = self.closure(id);
