@@ -19,8 +19,12 @@ run = [
 ]
 
 [tasks.test]
-description = "Run all tests"
-run = "cargo test --locked --workspace"
+description = "Run all tests: one process per test binary, in parallel [--filter NAME]"
+run = "nu scripts/test.nu"
+
+[tasks.verify-branches]
+description = "Lint and test branches in parallel, each in its own worktree: <branch>... [--jobs N]"
+run = "nu scripts/verify-branches.nu"
 
 [tasks.ci]
 description = "Everything CI runs"
