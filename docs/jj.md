@@ -774,3 +774,11 @@ clean `status`. Wall s / CPU s, load average 50-58:
 
 Result: 5.8-8x less wall time and 1.7-1.8x less CPU. A switch to a far
 commit still uses jj's update (`docs/phase4.md` §3.4).
+
+Profile (2026-12-27, `JJ_LAYER_CHECKOUT_PROFILE=1`): jj's Git backend
+reads each blob under one mutex, and the writer threads wait on it for
+35-49% of their time. A thread-local gix reader for each thread removes
+that wait, but the file writes then take the same time longer. Gain at
+8 threads: 1.0-1.2x, so the reader is not kept. The limit is the file
+create rate of APFS, not the reads. Numbers: `docs/phase4.md` §3.4,
+"Profile".
