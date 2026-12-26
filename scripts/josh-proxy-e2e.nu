@@ -4,7 +4,7 @@
 # install` (josh-proxy), `cargo build --release` (layer, examples git-http
 # and josh-gate).
 #
-# Then the secret-layer gate cases G1-G6 (examples/josh-gate in front of
+# Then the secret-layer gate cases G1-G7 (examples/josh-gate in front of
 # josh-proxy). Results: docs/secret-layers.md, "Prototype results".
 #
 # Upstream: examples/git-http (git http-backend on 127.0.0.1). josh-proxy
@@ -272,7 +272,120 @@ def want-case [work: path, name: string, gate: string, filter: string, oids: tab
   $c.exit_code == 0 and ($rows | all {|r| not $r.received })
 }
 
-# Secret layers through the gate: go/no-go G1-G6 (docs/secret-layers.md §7.3).
+# One pkt-line.
+def pkt [s: string] {
+  let n = ($s | str length --utf-8-bytes) + 4
+  let hex = [12 8 4 0] | each {|b| '0123456789abcdef' | str substring (($n bit-shr $b) bit-and 15)..(($n bit-shr $b) bit-and 15) } | str join
+  $"($hex)($s)"
+}
+
+# A protocol v0 `git-upload-pack` request body (josh-proxy answers v0
+# even when a client asks for v2).
+def fetch-body [wants: list, haves: list] {
+  [
+    (pkt $"want ($wants | first) ofs-delta no-progress\n")
+    ...($wants | skip 1 | each {|w| pkt $"want ($w)\n" })
+    "0000"
+    ...($haves | each {|h| pkt $"have ($h)\n" })
+    (pkt "done\n")
+  ] | str join
+}
+
+# POST a git-upload-pack request as alice: HTTP status, response size and
+# the first response line (NAK or ACK <id>).
+def upload-pack [url: string, body: string, --encoding: string] {
+  mut h = [X-Layer-User alice]
+  mut b = $body | into binary
+  if $encoding != null {
+    $h = $h | append [Content-Encoding $encoding]
+    $b = $body | ^gzip -c -n | into binary
+  }
+  let r = http post --full --allow-errors --headers $h --content-type application/x-git-upload-pack-request $"($url)/git-upload-pack" $b
+  let raw = $r.body | into binary
+  let end = $raw | bytes index-of 0x[0a]
+  let first = if $end > 4 { $raw | bytes at 4..<$end | decode utf-8 } else { "" }
+  {status: $r.status, bytes: ($raw | bytes length), first: $first}
+}
+
+# Make `n` commits that change platform/ (no hooks) on top of origin/main.
+def commits [n: int, tag: string] {
+  ^git fetch -q origin
+  ^git reset -q --hard origin/main
+  for i in 1..$n {
+    write platform/g7.txt $"($tag) ($i)"
+    ^git add platform/g7.txt
+    ^git commit -qn -m $"g7: ($tag) ($i)"
+  }
+}
+
+# G7: gzip request bodies through `josh-gate --check-wants`. True if an
+# incremental fetch with a gzip body works and crafted gzip bodies get the
+# right refusal.
+def g7 [work: path, writer: path, gate: string, filter: string, oids: table] {
+  title "G7 incremental fetch with many haves (gzip body) through `josh-gate --check-wants`"
+  let url = $"http://alice:x@($gate | str replace 'http://' '')/mono.git($filter).git"
+  cd $writer
+  commits 50 "first batch"
+  ^git push -q origin HEAD:main
+  let reader = $work | path join g7-reader
+  ^git clone -q $url $reader
+  cd $reader
+  # Local commits that the server does not have: Git sends them as haves.
+  ^git switch -q -c wip
+  commits 60 "local wip"
+  ^git switch -q main
+  cd $writer
+  commits 50 "second batch"
+  ^git push -q origin HEAD:main
+  let log = $work | path join josh-gate-check.log
+  let skip_n = open $log | lines | length
+  cd $reader
+  let f = ^git fetch origin | complete
+  let tip = ^git ls-remote $url refs/heads/main | str trim | split row "\t" | first
+  let got = ^git rev-parse origin/main | str trim
+  let reqs = open $log | lines | skip $skip_n | where ($it | str contains "git-upload-pack ->")
+  print $"  fetch: exit ($f.exit_code), origin/main is the server tip: ($got == $tip)"
+  print-lines "  gate: " ($reqs | str join "\n")
+  let gz = $reqs | where ($it =~ 'forward \(gzip')
+  let fetch_ok = $f.exit_code == 0 and $got == $tip and ($gz | is-not-empty)
+
+  print "  crafted requests to git-upload-pack:"
+  let g = $"($gate)/mono.git($filter).git"
+  let bomb = '' | fill --character a --width 9_000_000
+  let rows = [
+    [case, body, encoding, expect];
+    ["control: want tip", (fetch-body [$tip] []), gzip, 200]
+  ] | append ($oids | each {|o| {case: $"want ($o.what)", body: (fetch-body [$o.oid] []), encoding: gzip, expect: 403} }) | append [
+    {case: "9 MB decoded", body: $bomb, encoding: gzip, expect: 413}
+    {case: "deflate encoding", body: (fetch-body [$tip] []), encoding: deflate, expect: 403}
+  ]
+  let crafted = $rows | each {|r|
+    {case: $r.case, encoding: $r.encoding, expect: $r.expect, got: (upload-pack $g $r.body --encoding $r.encoding).status}
+  }
+  print ($crafted | table)
+
+  # Not a pass criterion: what a `have` does (docs/secret-layers.md §7.4).
+  print "  haves (no gzip): response for want <tip> + one have"
+  let mono = $work | path join up mono.git
+  let id = {|what| $oids | where what == $what | get oid.0 }
+  let haves = [
+    [have, oid];
+    [none, null]
+    ["unknown ID", ("0123456789abcdef" | fill --character 0 --width 40)]
+    ["hidden: monorepo commit", (do $id "monorepo commit")]
+    ["hidden: vault blob", (do $id blob)]
+    ["hidden: monorepo platform/ tree", (^git -C $mono rev-parse main:platform | str trim)]
+    ["public: parent of the tip", (^git -C $reader rev-parse origin/main~1 | str trim)]
+  ] | each {|r|
+    let list = if $r.oid == null { [] } else { [$r.oid] }
+    {have: $r.have} | merge (upload-pack $g (fetch-body [$tip] $list)) | update first { str substring 0..15 }
+  }
+  print ($haves | table)
+
+  $fetch_ok and ($crafted | all {|r| $r.got == $r.expect })
+}
+
+# Secret layers through the gate: go/no-go G1-G7 (docs/secret-layers.md §7.3).
 def gate-cases [work: path, gate: string, check_gate: string, upstream: string, mono: path] {
   let filter = ^layer --repo $mono josh-filter platform | str trim
   let vfilter = ^layer --repo $mono josh-filter vault | str trim
@@ -389,6 +502,9 @@ def gate-cases [work: path, gate: string, check_gate: string, upstream: string, 
   let r = want-case $work g6-check $check_gate $filter $oids
   $results = $results | append {id: "G6 + check-wants", result: (verdict $r)}
 
+  let r = g7 $work $clone $check_gate $filter $oids
+  $results = $results | append {id: G7, result: (verdict $r)}
+
   # josh-proxy writes uploadpack.allow{Any,Reachable,Tip}SHA1InWant = true
   # into its repos. Try again with them off, without the want check.
   title "G6 with uploadpack.allow*SHA1InWant = false in the josh-proxy repos"
@@ -405,7 +521,7 @@ def gate-cases [work: path, gate: string, check_gate: string, upstream: string, 
 
   title "Gate decisions (audit log, refusals)"
   for log in [josh-gate.log josh-gate-check.log] {
-    open ($work | path join $log) | lines | where ($it =~ '-> 40[13]') | uniq | each { print $"  ($log): ($in)" } | ignore
+    open ($work | path join $log) | lines | where ($it =~ '-> 4(01|03|13)') | uniq | each { print $"  ($log): ($in)" } | ignore
   }
 
   title "Go/no-go"
