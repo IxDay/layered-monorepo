@@ -67,7 +67,28 @@ table, method and analysis: `docs/jj.md` §7.
 - The first check-out is bound by file writes (0.4-1.5 ms per file on
   this machine, the same rate as stock jj and plain `fs::write`).
 - A no-edit `status` is the stock jj stat of each view file.
-- A snapshot with edits, and each switch, walks the full repo tree and
-  builds the view tree from scratch. This adds 4-6 s at 1M. Fix: a view
-  tree cache per repo tree and an incremental view update
-  (`docs/jj.md` §7.4).
+- A snapshot with edits, and each switch, walked the full repo tree and
+  built the view tree from scratch. This added 4-6 s at 1M. Fixed by an
+  incremental view update (next section).
+
+### jj-layer view update, 2026-12-26 (limit 5: closed for daily work)
+
+The layer working copy now reads only the directories of the closure,
+and patches the view tree at the changed paths for a snapshot with edits
+and for a switch (`docs/jj.md` §7.5). Same scripted edits before and
+after: same Git tree IDs for both commits, at 100k and 1M. CPU s / max
+RSS MB, same machine under load:
+
+| Command | 100k before | 100k after | 1M before | 1M after |
+|---|---|---|---|---|
+| `layer-add` | 0.08 / 80 | 0.01 / 27 | 0.68 / 472 | 0.01 / 35 |
+| `status`, no edits (stock jj stat) | 0.3 / 38 | 0.3 / 40 | 3.9-4.9 / 116 | 4.8-5.1 / 110 |
+| `status` after an edit of 1 file | 0.56 / 120 | 0.34 / 47 | 5.85 / 838 | 4.91 / 136 |
+| `status` after an edit of 100 files | 0.59 / 121 | 0.37 / 51 | 7.71 / 800 | 4.76 / 137 |
+| `new main-` (another tree) | 0.46 / 127 | 0.39 / 54 | 7.30 / 823 | 4.87 / 187 |
+| `edit` between two commits | 0.49-0.52 / 129 | 0.32-0.36 / 50 | 7.0-8.8 / 906 | 5.0-5.2 / 190 |
+
+At 1M, wall time of a snapshot with edits went from 7.7-10.2 s to 2.6-2.7 s,
+and of `edit` from 2.9-6.0 s to 2.7-3.3 s. What is left is the stock jj stat
+of the 385k view files, the same as a `status` without edits. The first
+check-out stays bound by file writes.
