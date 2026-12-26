@@ -166,6 +166,10 @@ filters ("old filtered oid not found"); the check now starts one proxy
 per layer and mode. Reproduce and report upstream
 (`docs/clients.md` §5).
 
+Status 2026-12-26 (secret layers): prototype of the gate in front of
+josh-proxy and of pre-receive S3. Conditional go. See
+`docs/secret-layers.md`, "Prototype results".
+
 - ~~Run `josh-proxy` in front of the fixture repo.~~ Done (Phase 2b).
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
   `LAYER.toml` files.
@@ -293,8 +297,14 @@ Spike done: go as an optional store (`docs/jj-vfs-eval.md` §6).
    exact-filter allowlist in front of josh-proxy, a pre-receive rule that
    a restricted push keeps hidden content, and no public layer may
    include a secret layer. Known leak: messages of cross-layer commits.
-   Next: a prototype with go/no-go tests (§7.3 there). Open: questions
-   in §8 there.
+   Prototype (2026-12-26, "Prototype results" there): `readers`, E11,
+   `layer acl`, pre-receive S3 (E12) and `examples/josh-gate.rs`. G1-G5
+   pass. G6 fails with a path-only gate: josh-proxy serves any object of
+   its store to a `want <id>`, also with its `uploadpack.allow*SHA1InWant`
+   settings off (blobs and trees). The gate fixes it with
+   `--check-wants` (a want must be an advertised tip). Result:
+   conditional go. Open: gzip request bodies (refused now), `have` lines
+   of hidden commits, and questions in §8 there.
 4. Target scale: number of files, commits per day, developers. This decides
    whether Phase 4 is ever needed.
 5. Git compatibility: must GitHub and plain `git` keep working? If yes,

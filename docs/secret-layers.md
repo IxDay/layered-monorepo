@@ -1,6 +1,7 @@
 # Secret layers, 2026-12-26
 
-Status: design. No code yet. Answers `PLAN.md` §5 question 3.
+Status: design plus prototype (§7.4: conditional go). Answers `PLAN.md`
+§5 question 3.
 
 Question: can some layers be secret, so that a user who may not read them
 gets no information from them, while the repo keeps one history and atomic
@@ -122,7 +123,7 @@ user ──HTTPS──> gate ──> josh-proxy ──service credential──> 
 | Cross-layer commits (S + public) | Message, author, committer, dates, and the public part of the change. |
 | Size of S | No direct leak. Timing of josh-proxy (cache work) is a weak side channel. |
 | Existence of S | Only through public files that name it. |
-| Hidden objects by ID | UNVERIFIED. josh-proxy keeps all upstream objects in its local repo (`--local`). If its upload-pack accepts a `want` or a delta base outside the filtered refs, the attacks of [gitnamespaces] apply. The precondition is a known object ID; filtered trees do not show hidden IDs. §7 G6 tests this. |
+| Hidden objects by ID | **Yes, unless the gate checks wants** (§7.4, G6). josh-proxy keeps all upstream objects in its local repo (`--local`) and serves any of them to a `want <id>`. The precondition is a known object ID; filtered trees do not show hidden IDs. Delta bases (`have`) are not tested. |
 
 ### 2.3 Cost
 
@@ -363,6 +364,90 @@ Go/no-go criteria:
 No-go: G1, G2 or G6 fails and the gate cannot fix it without changes to
 josh-proxy. Then use option b (variant 2) for secret layers, and keep Josh
 for public layers only.
+
+### 7.4 Prototype results (2026-12-26)
+
+**Verdict: conditional go.** G1-G5 pass. G6 fails with a gate that only
+checks the URL. The gate fixes G6 when it also checks each `want` against
+the ref advertisement of the same URL (`josh-gate --check-wants`). No
+change to josh-proxy is needed. The conditions are in "Open issues"
+below.
+
+What was built:
+
+| Part | Where |
+|---|---|
+| `readers` in `LAYER.toml`; rule 8 and E11 | spec §2, §5; `src/model.rs`; `tests/model.rs` (`e11_*`, `nested_layer_of_a_secret_layer_is_secret`, `readable_layers_need_a_readable_closure`) |
+| Fixture layer `vault/` (`readers = ["@vault-team"]`, includes `core`, overrides `core/legacy.txt`) | `fixtures/build.nu`, `fixtures/expected/views/vault.tsv` |
+| `layer acl <names> [--url <base>]` | `src/main.rs`; `tests/cli.rs` (`acl_lists_filters_of_readable_closures`, `check_reports_public_layer_that_includes_secret_layer`) |
+| Pre-receive S3 (E12), redacted messages, `LAYER_READERS` | spec §8 rule 8; `src/main.rs` (`Hidden`); `tests/cli.rs` (`pre_receive_hidden_*`, `pre_receive_public_push_keeps_hidden_layers`) |
+| Gate | `examples/josh-gate.rs`: std only, like `examples/git-http.rs`. Principal from Basic auth or `X-Layer-User`; allowlist file per principal from `layer acl`; exact path match after one percent-decode; only `info/refs`, `git-upload-pack`, `git-receive-pack`; client credentials dropped; each decision logged. |
+| Cases G1-G6 | `scripts/josh-proxy-e2e.nu` (`gate-cases`) |
+
+Setup: josh-proxy 26.8.28 (mise), Git 2.56.1, the fixture behind
+`examples/git-http.rs`. alice: allowlist of `layer acl ""` (4 public
+layers). bob: `layer acl "bob,@vault-team"` (adds `vault`). The upstream
+hook runs without `LAYER_READERS`, so a push through Josh is a restricted
+push. To repeat:
+
+```sh
+cargo build --release -p layer --bins --examples
+nu scripts/josh-proxy-e2e.nu .work/gate-e2e --port 8831 --bin target/release
+```
+
+| ID | Result | Evidence (one run) |
+|---|---|---|
+| G1 | PASS | alice clones `platform` through the gate with Basic auth (the first request gets 401, Git retries with the user). The clone has 31 objects: 0 of the 8 objects of `vault/` in the monorepo history, 0 monorepo commit IDs, 0 `vault/` paths in `git log --all --name-only`. |
+| G2 | PASS | 403 for: `:/vault`; the exact `vault` filter of bob; the full repo; `:[::core/,::vault/]`; the `platform` filter plus `,::vault/`; the `platform` filter plus `:"{@}"`; a double-encoded path (`%253A`); dumb HTTP `/HEAD`; `POST /~/graphql/mono.git`; `/~/ui/`. Controls: alice on `platform` and bob on `vault` get 200; no principal gets 401. |
+| G3 | PASS | alice pushes a `platform` change through the gate. Monorepo commit `platform: via gate` changes only `platform/server.txt`. `main:vault` is the same tree before and after. |
+| G4 | PASS | A commit that changes `vault/keys.txt` and a `platform` file, pushed to the upstream with the restricted hook environment: refused. Output (tabs shown as spaces): `E12    push changes a layer the pusher may not read  (449aed6976ed in refs/heads/main)`. No `vault` in the output. Also: alice adds `vault/new.txt` in her `platform` clone with `--no-verify` and pushes through the gate. josh-proxy drops the file (`REWRITE`, exit 0, as P7 in `docs/josh.md` §7.2); the monorepo has no `vault/new.txt` and the same `vault` tree. |
+| G5 | PASS, known leak | A reader commits `vault/keys.txt` and `platform/server.txt` in one commit, message `reader: rotate vault keys, bump server`. alice fetches: she sees the full message and author, and only `platform/server.txt`. |
+| G6 | **FAIL** | URL check only. alice sends `git fetch <url> <id>` through the gate for the blob of `vault/keys.txt`, the tree of `vault/`, and the monorepo commit, with protocol v2 and v0, from her clone (with haves) and from an empty repo (no haves). **All 12 fetches get the object** (exit 0). The monorepo commit brings the full tree, `vault/` included. |
+| G6, josh config | FAIL | josh-proxy writes `uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant` and `allowTipSHA1InWant` = `true` into its `mirror` and `overlay` repos. With all three set to `false` (josh-proxy keeps the change while it runs): the commit want gets `not our ref`, but the blob and tree wants still get the object (8 of 12 fetches). |
+| G6, `--check-wants` | PASS | The gate reads the `want` lines of the `git-upload-pack` request and fetches the ref advertisement of the same URL from josh-proxy. A want that is not an advertised tip gets 403. All 12 fetches fail (`HTTP 403`), no object arrives. A normal clone through this gate works. |
+
+Why G6 fails: Josh serves a filtered repo from a local repo that holds
+every upstream object. The URL check limits the refs, not the objects. So
+the only safe layer is a check of the object IDs that a client may ask
+for. A ref tip check is enough for a plain clone or fetch, because Git
+wants only tips.
+
+Open issues (the conditions of the go):
+
+1. **gzip request bodies.** Git compresses a `git-upload-pack` request
+   between 1 KiB and `http.postBuffer` (about 20 or more `have` lines).
+   The gate cannot read the wants in it and refuses it (403). So
+   incremental fetches with many haves fail today. Fix: decode gzip in
+   the gate (a small dependency such as `flate2`). Not tested.
+2. **`have` lines.** The gate does not check them. A client that knows a
+   hidden commit ID can claim it as a `have`. The server then leaves out
+   the objects of that commit and can send deltas against them (thin
+   pack). That shows which public objects are in the hidden commit, and
+   the offsets of shared bytes. The client cannot get a hidden commit ID
+   from the gate (G1: 0 monorepo IDs). Not tested. Options: drop the
+   `thin-pack` capability in the gate, or allow only haves that are in
+   the filtered history.
+3. **`want-ref`** (protocol v2) is refused. A Git client uses it only with
+   special settings.
+4. **Defense in depth.** josh-proxy still holds every object. A bug in the
+   gate parser is a full leak. A per-audience mirror that holds only the
+   filtered objects removes this class, at the cost of one mirror per
+   audience (§4.1).
+5. **Push identity.** The prototype sets `LAYER_READERS` in the upstream
+   environment for all pushes (as `LAYER_OWNERS`). A real host must set
+   it per pusher; josh-proxy forwards the user's credentials, but the
+   gate drops them. The gate must pass the identity in another way, for
+   example a signed header that the host maps (§2.1 step 6). The reader
+   push in G5 is a local push with `LAYER_READERS=@vault-team`.
+6. **S3 limits.** A non-fast-forward push (and a new branch from an old
+   commit, as for S2 in `docs/josh.md` §8.2) by a restricted user is
+   refused when a hidden layer changed since. An octopus merge whose
+   parents differ in a hidden layer is refused. The full text of a
+   redacted error is not logged on the server yet (§6.3 rule 3).
+7. **Cost of `--check-wants`.** Each fetch makes one extra advertisement
+   request to josh-proxy. Not measured on the large repos.
+8. Not tested: the `jj-layer` crate tests with the new fixture layer
+   (the crate was not built in this step).
 
 ## 8. Open questions for the project owner
 
