@@ -1,7 +1,7 @@
 # Secret layers, 2026-12-26
 
-Status: design plus prototype (§7.4: conditional go). Answers `PLAN.md`
-§5 question 3.
+Status: design plus prototype (§7.4: gate, conditional go; §8: mirror
+per audience, go on the fixture). Answers `PLAN.md` §5 question 3.
 
 Question: can some layers be secret, so that a user who may not read them
 gets no information from them, while the repo keeps one history and atomic
@@ -18,13 +18,17 @@ Short answer:
   restricted push keeps hidden content. It reuses Phase 2b. It hides
   content and names. It leaks the messages, authors and dates of
   cross-layer commits, and it has new commit IDs.
+- **Stronger variant:** a mirror per audience (§8). Each audience reads
+  from its own bare repo that holds only its filtered histories. No
+  josh-proxy serves reads, so a parser bug cannot leak a hidden object.
+  It costs one store per audience and a slower, serialized push.
 - **Not recommended:** encrypted blobs (names, sizes and diffs leak; no
   merge, so model B rebase fails), and plain sparse checkout (hides
   nothing, spec §7.2).
 - **Fallback:** a separate private repo on top of the public one, when the
   gate fails the go/no-go in §7.
 
-Sources: tags in brackets, list in §9. Repo facts come from
+Sources: tags in brackets, list in §10. Repo facts come from
 `docs/josh.md`, `docs/jj.md` and `spec/layers.md`.
 
 ## 1. Threat model
@@ -464,13 +468,14 @@ Open issues (the conditions of the go):
 4. **Defense in depth.** josh-proxy still holds every object. A bug in the
    gate parser is a full leak. A per-audience mirror that holds only the
    filtered objects removes this class, at the cost of one mirror per
-   audience (§4.1).
+   audience (§4.1). Prototype and results: §8.
 5. **Push identity.** The prototype sets `LAYER_READERS` in the upstream
    environment for all pushes (as `LAYER_OWNERS`). A real host must set
    it per pusher; josh-proxy forwards the user's credentials, but the
    gate drops them. The gate must pass the identity in another way, for
    example a signed header that the host maps (§2.1 step 6). The reader
-   push in G5 is a local push with `LAYER_READERS=@vault-team`.
+   push in G5 is a local push with `LAYER_READERS=@vault-team`. The
+   mirror per audience (§8) sets the identity on the server (G4'a).
 6. **S3 limits.** A non-fast-forward push (and a new branch from an old
    commit, as for S2 in `docs/josh.md` §8.2) by a restricted user is
    refused when a hidden layer changed since. An octopus merge whose
@@ -481,7 +486,200 @@ Open issues (the conditions of the go):
 8. Not tested: the `jj-layer` crate tests with the new fixture layer
    (the crate was not built in this step).
 
-## 8. Open questions for the project owner
+## 8. Mirror per audience
+
+### 8.1 Why
+
+The gate of §7.4 works, but three problems stay:
+
+1. josh-proxy holds every object of the monorepo. Only the parser of the
+   gate stands between a request and a hidden object. A parser bug is a
+   full leak (§7.4 issue 4). The `have` oracle stays (issue 2).
+2. The gate drops the user's credentials, so the host does not know the
+   pusher. The identity needs a new channel (issue 5).
+3. josh-proxy 26.8.28 fails after about 16 pushes per process: josh-core
+   opens its overlay repo once with 32 gix pack slots, and each push adds
+   one or two packs (`docs/josh.md` §9, "josh-proxy limit: 32 pack files
+   per process", on branch `test/josh-proxy-repro`). A deployment must
+   restart the proxy often.
+
+A mirror per audience removes the first two problems by construction, and
+it has no long-running josh process.
+
+### 8.2 Design
+
+Terms:
+
+| Term | Meaning |
+|---|---|
+| Audience | A set of principals with the same allowlist (`layer acl <readers>`). The fixture has two: `public` (readers `""`, 4 layers) and `vault` (readers `@vault-team`, 5 layers). The count grows with distinct reader sets, not with users. |
+| Builder | One trusted bare repo per upstream. It holds a copy of the upstream `main` and the josh cache. For each layer that some audience may read, it makes `refs/filtered/<layer>/main` with `josh-filter <filter> refs/heads/main`. One filtered history per layer, shared by all audiences. Never served. |
+| Audience mirror | One bare repo per audience. One ref per allowed layer: `refs/heads/layer/<layer id>/main`. It gets objects only from a `git push` of filtered refs from the builder (only reachable objects travel) and from the pushes of its users. |
+
+```
+          trusted, never served                             served
+upstream mono.git ──fetch──> builder.git ──push filtered refs──> public.git ──┐ git http-backend
+  pre-receive: layer hook    josh-filter                         vault.git  ──┤ auth per repo
+  post-receive: refresh                                                       │
+        ^                                                                     │
+        └── push, identity of the user <── push-back (mirror pre-receive) <───┘ users
+```
+
+**Read path.** A plain Git HTTP server serves the mirrors
+(`examples/git-http.rs --auth`): each user reaches the mirror of its
+audience only. This is the repo-level read permission that every Git host
+has. No josh-proxy, no gate, no request parsing. A `want` of a hidden ID
+fails because the object is not in the store.
+
+**Refresh.** After each upstream push (an upstream post-receive hook, or a
+polling job): fetch `main` into the builder, run `josh-filter` for each
+allowed layer (incremental with the josh cache), and push the filtered
+refs to each mirror. A layer that leaves an allowlist loses its ref; then
+`git gc --prune=now` removes its objects from that mirror.
+
+**Write path (push-back).** The pre-receive hook of the mirror does this,
+under one lock per upstream:
+
+1. The ref must be a layer ref of this mirror. Deletes are refused.
+2. Fetch the upstream `main` and filter the layer. If the filtered tip is
+   not the old value of the push, the mirror was behind: refresh and
+   refuse ("fetch, rebase and push again").
+3. Copy the pushed commits from the push quarantine to the builder. Refuse
+   a non-fast-forward.
+4. `josh-filter --reverse --check-roundtrip <filter> refs/heads/main
+   --update refs/filtered/<layer>/main`. Josh builds the monorepo commits
+   with the hidden subtrees of the parent. If the forward filter of the
+   result is not the pushed commit (a change outside the filter), refuse.
+   josh-filter 26.8.28 prints `Roundtrip failed` and exits 0 in that case,
+   so the script checks the output, not the exit code.
+5. Push the builder `main` to the upstream with `LAYER_READERS` = the
+   readers of the audience and `LAYER_OWNERS` = the owner names of the
+   mirror user. The user is `REMOTE_USER`, which the mirror's own auth
+   sets; the prototype maps it with `users.tsv`. The upstream pre-receive
+   runs S1, S2 (E10) and S3 (E12) with this identity. Its output goes back
+   to the client.
+6. Refused: reset the builder, refuse the mirror push. Accepted: refresh
+   all other refs of all mirrors. Git then sets the pushed ref to the
+   user's commit, which is the new filtered tip (step 4): no rewrite on
+   the client.
+
+**Identity.** The push-back runs on the server, after the mirror's auth.
+It sets the hook environment itself. No identity travels through a proxy.
+
+**Pack-slot bug.** No josh process lives longer than one command. Each
+`josh-filter` run opens the repo once and exits. `git http-backend` runs
+once per request. L1 below: 30 pushes in a row, no failure.
+
+**Implementation choice.** A nushell script (`scripts/audience-mirror.nu`),
+not a `layer mirror` subcommand: every step is an external tool (`git`,
+`josh-filter`, `layer acl`, `layer hook pre-receive`), and the script has
+no tree logic. It reads only Git objects (builder and mirrors, all bare).
+Rust changes: `layer acl --ids` (layer ID before each filter) and
+`examples/git-http.rs --auth` (Basic-auth user per repo path, sets
+`REMOTE_USER`; no password check).
+
+Client side: `git clone -b layer/platform/main <host>/public.git platform`,
+then `layer setup platform` and `git push origin HEAD:layer/platform/main`.
+A real host can map `<host>/<audience>/<layer>.git` to these refs with
+`GIT_NAMESPACE`.
+
+```sh
+cargo build --release -p layer --bins --examples
+nu scripts/audience-mirror.nu build public --readers "" --upstream <mono.git> --state <dir> --out <public.git>
+nu scripts/audience-mirror-e2e.nu .work/mirror-e2e --port 8901 --bin target/release
+```
+
+### 8.3 Cost
+
+| Item | Cost |
+|---|---|
+| Storage | One store per audience with the filtered histories of its layers (layers of one audience share objects). Worst case: audiences × the readable part of the repo. Plus the builder: a full copy and the josh cache. Fixture after the run: upstream 864 KiB, builder 864 KiB, each mirror about 1.6 MiB (loose objects, one 4 KiB block each; `git gc` packs them). Not measured on the large repos. |
+| Refresh latency | One refresh per upstream push: `josh-filter` per allowed layer, one push per mirror. A polling refresh adds the poll interval. A direct upstream push (G5') reaches the mirrors before its `git push` returns, because the post-receive refresh runs in the push. |
+| Push latency | Push-back: 2 + (number of allowed layers) `josh-filter` runs, the upstream push with its hook, and the refresh. Fixture: median 3.3-4.5 s, see L1. |
+| Concurrency | One lock per upstream serializes push-backs and refreshes. Push throughput is at most 1 / (push-back time). A push on a mirror that is behind is refused with a clear message. The lock is a directory: a crash leaves it behind (open issue 1). |
+| Commit IDs | Synthetic, as option a. |
+
+### 8.4 Results (2026-12-26)
+
+Setup: josh-cli 26.8.28 (mise), Git 2.56.1, the fixture. Users: alice
+(`public`, owns `@platform-team`), carol (`public`, owns `@core-team`),
+bob (`vault`, owns `@vault-team`). Upstream: a bare repo on disk with
+`layer hook pre-receive` and the refresh as post-receive. Mirrors behind
+`git-http --auth`. No josh-proxy. Two runs of `nu
+scripts/audience-mirror-e2e.nu` (30-push loop), with the same results.
+Counts below are from both runs; times show both. The test machine had a
+load average of about 50 from other jobs during the runs, so the times
+are upper bounds: a single `josh-filter` or `layer acl` call took
+0.05-0.1 s.
+
+Build of the two mirrors: 1.2-2.2 s (`public`) and 0.9-1.7 s (`vault`,
+with a warm josh cache).
+
+| ID | Result | Evidence |
+|---|---|---|
+| G1' | PASS | Whole store of `public.git` on the server: 50 objects; 0 of the 8 `vault/` objects of the upstream, 0 of its 2 commits, 0 of its 2 root trees, 0 unreachable objects, 0 `vault` paths. alice's clone: the same 50 objects. Control: `vault.git` has 62 objects, the 8 `vault/` objects among them. |
+| G2' | PASS | 200 for alice on `public.git` and bob on `vault.git`; 401 with no user; 403 for alice on `vault.git`, on `public.git/../vault.git`, on `%2e%2e`, and on a josh filter URL (`public.git:/vault.git`). |
+| G6' | PASS | alice fetches the blob of `vault/keys.txt`, the tree of `vault/`, the monorepo commit and its root tree by ID, from her clone and from an empty repo, with default settings and with `uploadpack.allowAnySHA1InWant=true` on the mirror: 16 fetches, each exit 128, no object received. `git cat-file -e` on the mirror store: none of the 4 objects exists. |
+| G3' | PASS | alice pushes a `platform` change to `public.git`. The upstream commit `platform: via mirror` changes only `platform/server.txt`; the `vault` tree is the same. The mirror ref is alice's own commit (no rewrite). 4.3 s and 2.6 s. |
+| R1 | PASS | In the same push: `layer/platform/main` and `layer/platform/web/main` of `public.git` and of `vault.git` are equal, and `platform/web` has the change. |
+| G4'a | PASS | alice edits sealed `core/LICENSE` (`--no-verify`): refused by the upstream, `E10 core core/LICENSE sealed path needs an owner (@core-team); pusher owns @platform-team`. Upstream and mirror do not move. carol (same audience, owns `@core-team`) pushes the same edit to `layer/core/main`: lands. The identity comes from the mirror's auth. |
+| G4'b | PASS | alice adds `vault/new.txt` in her `platform` clone (`--no-verify`): refused before the upstream, `the push changes paths outside the filter of layer platform`. josh-proxy drops this file without an error (P7, G4 of §7.4). |
+| G4'c | PASS | S3 with the identity of the mirror: alice merges an orphan commit (only `platform/orphan.txt`) into her `platform` branch and pushes. The reverse filter maps the orphan to a monorepo root commit without `vault/`. The upstream refuses with two `E12 push changes a layer the pusher may not read` lines (one per new commit). No `vault` in the output. |
+| G3'b | PASS | bob pushes a `vault/keys.txt` change to `layer/vault/main` of `vault.git`: lands (S3 passes with `@vault-team`). The refs of `public.git` do not change. |
+| G5' | PASS, known leak | A reader pushes one commit over `vault/` and `platform/` to the upstream. The post-receive refresh updates both mirrors. alice pulls: full message, only `platform/server.txt`. Same leak as G5. |
+| L1 | PASS | alice pushes 30 times in a row through `public.git`: 0 failures, 30 commits on the upstream `main`, the mirror tip equals her tip. Push time (run 1; run 2): min 2.5 s; 1.9 s, median 3.3 s; 4.5 s, max 4.6 s; 6.8 s. `public.git`: 0 packs, 348 loose objects. |
+| C1 | PASS | alice (`platform`) and carol (`core`) push at the same time. The lock serializes them: both land, no lock is left, every mirror ref equals its filtered tip. If carol goes first, alice must get "the mirror was behind" (step 2); this order did not occur in the run. |
+| G1' final | PASS | After all pushes (38 monorepo commits, 12 `vault/` objects): `public.git` 368 objects, 0 hidden, 0 unreachable (refused pushes leave nothing). alice's and carol's clones: 0 hidden. `vault.git` (control): 12 `vault/` objects. |
+| A1 | PASS | Revocation: `build vault --readers ""` again. `vault.git` loses `layer/vault/main`; after `gc --prune=now` its store has 368 objects, 0 hidden, 0 unreachable. |
+
+### 8.5 Gate or mirror
+
+| | Gate in front of josh-proxy (§7.4) | Mirror per audience (§8) |
+|---|---|---|
+| Store behind restricted reads | josh-proxy: every object of the monorepo | Only the filtered histories of the audience |
+| What stops a hidden read | Request parsing: exact URL allowlist, `--check-wants`, gzip decode | The object is not in the store (G6', also with `allowAnySHA1InWant`) |
+| Effect of a parser bug | Full leak | None: the server has no hidden object to send |
+| `have` existence oracle | Yes: ACK for a hidden ID (§7.4 issue 2) | No ACK is possible for an object the store does not have (by construction; not measured) |
+| Pusher identity at the upstream hook | Needs a new channel (signed header) | Set by the push-back from the mirror's auth (G4'a, G4'c) |
+| Push of a path outside the filter | josh-proxy drops it, exit 0 (G4) | Refused with a message (G4'b) |
+| josh-proxy pack-slot bug | Applies (one proxy process, about 16 pushes) | Does not apply: no josh-proxy; 30 pushes pass (L1) |
+| Components on the read path | Gate and josh-proxy | `git http-backend` only |
+| Freshness | Live: josh filters on request | After the refresh (inside the push for push-backs and post-receive) |
+| Storage | One josh cache | Builder plus one store per audience |
+| Push cost | One proxy push | 2 + layers `josh-filter` runs plus refresh, serialized by one lock (median 3.3-4.5 s here) |
+| Access control | Per user and per filter URL, in the gate | Per repo, in any Git host |
+| Cross-layer message leak | Yes (G5) | Yes (G5') |
+| Branches | All | `main` only in the prototype |
+
+Verdict: **go on the fixture** for the mirror. It meets G1', G2', G3',
+G4', G6' with no request parsing, and it removes §7.4 issues 2, 4 and 5.
+Before a decision, measure the refresh and the push-back on the large
+repos.
+
+### 8.6 Open issues
+
+1. **Lock.** A directory lock with no stale-lock recovery. One lock per
+   upstream limits push throughput. A per-layer lock is not safe: the
+   push-back moves the shared upstream `main`.
+2. **Scale.** The refresh runs `josh-filter` for every allowed layer on
+   each push. Not measured on the 1M-file repo with 200 layers. A refresh
+   could skip the layers whose closure the push does not touch.
+3. **Branches.** Only `main`. Other branches need a ref per branch and
+   layer in each mirror, and a policy for the push-back target.
+4. **Revocation.** A layer that leaves an allowlist loses its ref and its
+   objects (`gc --prune=now`). A user who moves to another audience only
+   needs a change in the host's repo permissions. Data that a user has
+   already fetched stays with that user, as with every revocation.
+5. **Housekeeping.** Small pushes arrive as loose objects
+   (`transfer.unpackLimit`). The mirrors need a periodic `git gc`.
+6. **Upstream access.** The upstream must still be closed to restricted
+   users (§2.3). The mirror host needs only repo-level permissions.
+7. **Test tool.** `git-http --auth` checks no password. A real host gives
+   the auth and `REMOTE_USER`.
+8. **Times.** Measured on a loaded machine (see §8.4); repeat on an idle
+   one.
+
+## 9. Open questions for the project owner
 
 1. Do file names and the existence of a secret layer have to be hidden, or
    only content? If only content, option c with real IDs (Phase 4, jj
@@ -498,7 +696,7 @@ Open issues (the conditions of the go):
 6. Are secret layers always leaves (nothing public above them, which R1
    gives), or must a secret layer sit in the middle of the tree?
 
-## 9. Sources
+## 10. Sources
 
 Read on 2026-12-26.
 

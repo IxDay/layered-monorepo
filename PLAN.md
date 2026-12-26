@@ -170,6 +170,31 @@ Status 2026-12-26 (secret layers): prototype of the gate in front of
 josh-proxy and of pre-receive S3. Conditional go. See
 `docs/secret-layers.md`, "Prototype results".
 
+Status 2026-12-26 (mirror per audience): `scripts/audience-mirror.nu`
+builds one bare mirror per audience (same `layer acl` allowlist) with the
+`josh-filter` CLI, and maps a push back with `josh-filter --reverse` in
+the mirror's pre-receive hook. A plain Git HTTP server serves the
+mirrors; no josh-proxy. On the fixture (`scripts/audience-mirror-e2e.nu`):
+
+| Case | Result |
+|---|---|
+| G1' whole mirror store has no hidden object | PASS (0 of 8, then 0 of 12 `vault/` objects; 0 monorepo commits) |
+| G2' mirror auth per repo | PASS |
+| G6' `want <hidden id>` | PASS: the object is not in the store, also with `allowAnySHA1InWant` |
+| G3' push-back lands, no rewrite | PASS (2.6-4.3 s) |
+| R1 other refs and audiences refresh | PASS |
+| G4'a E10 with the mirror user's identity | PASS (alice refused, carol lands) |
+| G4'b path outside the filter | PASS: refused, not dropped |
+| G4'c S3 (E12) with the audience readers | PASS |
+| G5' cross-layer message | Known leak, as G5 |
+| L1 30 pushes in a row | PASS: 0 failures (josh-proxy fails after about 16) |
+| C1 two concurrent pushes | PASS: serialized by one lock |
+| A1 revocation of a layer | PASS: ref and objects leave the mirror |
+
+Go on the fixture. Costs: one store per audience, a serialized push-back
+(median 3.3-4.5 s per push on a loaded machine). Open: scale of the
+refresh, one branch only. See `docs/secret-layers.md` §8.
+
 - ~~Run `josh-proxy` in front of the fixture repo.~~ Done (Phase 2b).
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
   `LAYER.toml` files.
@@ -304,7 +329,9 @@ Spike done: go as an optional store (`docs/jj-vfs-eval.md` §6).
    settings off (blobs and trees). The gate fixes it with
    `--check-wants` (a want must be an advertised tip). Result:
    conditional go. Open: gzip request bodies (refused now), `have` lines
-   of hidden commits, and questions in §8 there.
+   of hidden commits, and questions in §9 there. Mirror per audience
+   (§8 there): no hidden object behind restricted reads, identity set
+   on the server; all fixture cases pass.
 4. Target scale: number of files, commits per day, developers. This decides
    whether Phase 4 is ever needed.
 5. Git compatibility: must GitHub and plain `git` keep working? If yes,
