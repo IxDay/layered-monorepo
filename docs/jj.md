@@ -283,12 +283,13 @@ jj API surface used:
    layer switch is not undoable. Sparse patterns v2 (patterns in the View)
    is not in jj 0.48.0. The `WorkingCopy` trait has no hook to store data
    in the View. This is the only item that needs a change in jj.
-5. **Cost is O(repo), not O(edits).** A check-out, and each snapshot with
-   changes, reads the full repo tree and all `.layer/` blobs. Measured
-   in §7: at 1M files a snapshot with 1 edit takes 6 s, a switch between
-   two commits 7-9 s, and up to 850 MB of memory. A cache of the view
-   tree per commit tree, plus an incremental view update, is the fix
-   (§7.4).
+5. **Cost: DONE (2026-12-26) for daily work.** A snapshot with edits and
+   a switch between commits now cost O(edits) in the layer code: they
+   patch the view tree at the changed paths (§7.5). At 1M files they
+   cost the same as a `status` without edits (the stock jj stat of the
+   view), and memory stays below 200 MB. A change of a `LAYER.toml` or
+   `contrib.toml` still builds the full view, from the directories of
+   the closure only. The first check-out stays bound by file writes.
 6. **Path remapping: DONE (2026-12-26), opt-in.** By default the view
    keeps real paths, as in Phase 1. `jj layer-add <dest> <layer> --remap`
    makes a workspace with the remapped view of spec §4.6: the own
@@ -367,7 +368,8 @@ jj API surface used:
 - Next, in this order: ~~`jj layer-override` and `jj layer-whiteout`
   (limit 3)~~, ~~`jj layer-restore` (limit 1)~~, ~~conflicted trees
   (limit 2)~~ and ~~a timing on the large synthetic repo (limit 5)~~
-  done 2026-12-26, then the view-tree cache (limit 5, §7.4).
+  done 2026-12-26, and ~~the incremental view (limit 5, §7.5)~~ done
+  2026-12-26.
 - Ask jj maintainers for a "refused path" reason in `UntrackedReason`
   with a message, so jj-cli prints the warning itself (limit 1). This is
   a nice-to-have: the current warning works with jj 0.48.
@@ -472,7 +474,7 @@ Read with `crates/jj-layer/src/wc.rs`:
      O(repo) for the walk and O(view) for the build, for each command
      that changes the tree.
 
-### 7.4 Proposed fix (not built; wc.rs is not changed)
+### 7.4 Proposed fix (items 2 and 3 built, see §7.5)
 
 1. **Cache the view tree per (repo tree ID, layer).** Store the view tree
    ID in a small map file next to `layer_state`. A check-out of a known
@@ -495,3 +497,78 @@ Read with `crates/jj-layer/src/wc.rs`:
 With items 1 and 2, a snapshot with edits costs O(edits) plus the stock
 jj stat of item 2. That closes limit 5 for daily work. The first
 check-out stays bound by the view size.
+
+### 7.5 Fix built, 2026-12-26
+
+Built in the order of the task: read less (item 3), then update the view
+incrementally (item 2). The cache (item 1) is not built: after item 2, a
+switch costs the same as a `status` without edits, so a cache has
+nothing left to save.
+
+1. **Read the closure only** (`read_tree`). The closure comes from the
+   `LAYER.toml` files of the closure, read by path. Then a prefix
+   matcher walks only the directories of the closure layers. All files
+   that the view needs are in them: own files, nested layers, and the
+   targets and `.layer/tree/` files of contributions. `layer-add` and a
+   full build no longer read the other 60% of the 1M repo.
+2. **Incremental view** (`patch_view`, `read_for_edits`). `MergedTree::diff`
+   gives the repo paths that differ between the old and the new commit
+   tree (equal subtrees are skipped). Each path gives the view paths it
+   can change: the path itself, and its target if it is under
+   `.layer/tree/`. For these targets only, the code reads by path the
+   files that the model needs: the target, the `.layer/tree/` file of
+   each closure layer for it, each `LAYER.toml` above it, and the
+   `LAYER.toml` and `contrib.toml` of each closure layer. The unchanged
+   `layer::model` gives the view entries at the targets from these
+   files, and a `MergedTreeBuilder` on the old view tree sets them. The
+   write-back of a snapshot uses the same small read, at the edited
+   paths. `layer::writeback` and `layer::remap` do not change.
+
+   A full build stays in use when a `LAYER.toml` or `contrib.toml`
+   changes, when a tree has a conflict, when the layer is missing, when
+   more than 10,000 paths change, when a path does not map to the view,
+   and for a state file without a view tree. `jj workspace update-stale`
+   (`reset`, `recover`) also builds the full view.
+
+   Correctness: with `JJ_LAYER_VERIFY_VIEW=1`, each incremental view and
+   each small write-back also runs the full build and fails if the tree
+   or the refusals differ. The e2e tests set it, so every test checks the
+   incremental path (before the 2 new tests: 21 incremental views and 40 small
+   write-backs; the 2 new tests switch between commits). A broken
+   patch (a wrong source path) fails the tests.
+
+Same output: the scripted commits `one` and `hundred` have the same Git
+tree IDs before and after (100k: `5a300eb`, `56264a4`; 1M: `48d58bf`,
+`47db421`), and the script checks that the disk is the view of `one`.
+
+Same machine, load average 27-45 during the runs. Each step ran once.
+CPU (s) and max RSS (MB); wall times vary by up to 2x with the load.
+
+| Step (1M files, view 385k) | before: CPU | RSS | read closure: CPU | RSS | + incremental: CPU | RSS | wall before -> after |
+|---|---|---|---|---|---|---|---|
+| `layer-add` | 0.68 | 472 | 0.01 | 36 | 0.01 | 35 | 2.46 -> 0.05 |
+| `new main` (first check-out) | 87.4 | 696 | 84.6 | 471 | 93.4 | 571 | 142 -> 230 (load) |
+| `status`, no edits | 3.9-4.9 | 116 | 3.6-4.9 | 110 | 4.8-5.1 | 110 | 1.4-2.1 -> 2.5-4.1 |
+| `status` after an edit of 1 file | 5.85 | 838 | 5.17 | 577 | 4.91 | 136 | 7.68 -> 2.70 |
+| `status` after an edit of 100 files | 7.71 | 800 | 4.97 | 675 | 4.76 | 137 | 10.15 -> 2.59 |
+| `new main-` (another tree) | 7.30 | 823 | 4.71 | 692 | 4.87 | 187 | 5.55 -> 3.86 |
+| `edit one` | 7.03 | 706 | 6.23 | 690 | 5.16 | 190 | 5.98 -> 3.01 |
+| `edit hundred` | 8.57 | 906 | 6.37 | 530 | 5.07 | 166 | 2.87 -> 2.74 |
+| `edit one`, again | 8.84 | 709 | 5.24 | 656 | 4.97 | 159 | 5.26 -> 3.25 |
+
+| Step (100k files, view 42k) | before: CPU | RSS | read closure: CPU | RSS | + incremental: CPU | RSS |
+|---|---|---|---|---|---|---|
+| `layer-add` | 0.08 | 80 | 0.02 | 27 | 0.01 | 27 |
+| `status`, no edits | 0.26-0.30 | 38 | 0.31-0.33 | 40 | 0.27-0.29 | 40 |
+| `status` after an edit of 1 file | 0.56 | 120 | 0.39 | 108 | 0.34 | 47 |
+| `status` after an edit of 100 files | 0.59 | 121 | 0.40 | 108 | 0.37 | 51 |
+| `new main-` (another tree) | 0.46 | 127 | 0.43 | 110 | 0.39 | 54 |
+| `edit` between commits | 0.49-0.52 | 123-129 | 0.33-0.46 | 101-111 | 0.32-0.36 | 46-50 |
+
+Result: after the fix, a snapshot with edits and a switch cost the same
+CPU as a `status` without edits (about 5 s CPU at 1M, the stock jj stat
+of 385k view files). Peak memory of daily commands drops from 700-900 MB
+to 110-190 MB. Limit 5 is closed for daily work. Left: the first
+check-out (file writes, O(view)), the stat of a no-edit `status`
+(watchman), and a full build after a `LAYER.toml` or `contrib.toml`
+change (O(closure), not timed).
