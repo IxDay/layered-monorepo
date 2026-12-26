@@ -44,3 +44,30 @@ Test: `checkout_fills_a_no_checkout_clone`. The hook also prints at most
 - The hook loads the full file list (1 s at 1M files). It could read only
   the `LAYER.toml` files.
 - No test with deep history (only 2 commits) or large blobs.
+
+## jj-layer, 2026-12-26
+
+`mise run jj-scale [--files N --layers N]` times the jj layer working
+copy (`crates/jj-layer`) on the same generated repos. It uses the layer
+with the biggest view. Same machine (24 GB RAM), jj-lib 0.48.0, release
+build. Other builds ran at the same time, so wall times are high. Full
+table, method and analysis: `docs/jj.md` §7.
+
+| Command (wall, s) | 100k files, 50 layers (view: 42k files) | 1M files, 200 layers (view: 385k files) |
+|---|---|---|
+| `layer-add` | 0.48 | 1.26 |
+| First check-out (`new main`) | 64.4 | 171.7 |
+| `status`, no edits | 0.10-0.45 | 1.8-2.1 |
+| `status` after an edit of 1 file | 1.61 | 6.16 |
+| `status` after an edit of 100 files | 1.45 | 7.77 |
+| `new main-` (another tree) | 2.02 | 9.36 |
+| `edit` between two commits | 1.0-1.3 | 6.7-8.7 |
+| Max RSS | 122 MB | 845 MB |
+
+- The first check-out is bound by file writes (0.4-1.5 ms per file on
+  this machine, the same rate as stock jj and plain `fs::write`).
+- A no-edit `status` is the stock jj stat of each view file.
+- A snapshot with edits, and each switch, walks the full repo tree and
+  builds the view tree from scratch. This adds 4-6 s at 1M. Fix: a view
+  tree cache per repo tree and an incremental view update
+  (`docs/jj.md` §7.4).
