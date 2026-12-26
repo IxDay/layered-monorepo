@@ -7,6 +7,8 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 use common::*;
 use layer::git::Git;
@@ -521,7 +523,6 @@ fn layer_override_and_whiteout_refusals() {
     assert!(err.contains("not a layer workspace"), "{err}");
 }
 
-
 const CONF: &str = "core/conf.d/20-product.conf";
 const CONF_TREE: &str = "product/.layer/tree/core/conf.d/20-product.conf";
 
@@ -925,7 +926,6 @@ fn state_file_without_remap_loads_as_no_remap() {
     ws.assert_disk_is_view("product");
 }
 
-
 const INCREMENTAL: &str = "view incremental";
 const SMALL_WRITE_BACK: &str = "write-back incremental";
 
@@ -1079,6 +1079,46 @@ fn layer_add_from_a_source_with_refused_edits_checks_out() {
     assert!(ws.summary().is_empty());
     assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
     ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn chmod_of_an_override_with_the_lower_content_keeps_the_override() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new("product");
+    let path = "core/conf.d/10-core.conf";
+    ws.ok(&ws.dir(), &["layer-override", path]);
+    // The override has the lower content. A mode change alone is not an
+    // edit back to the lower file: the override stays, with the new mode.
+    let p = ws.dir().join(path);
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/conf.d/10-core.conf"
+        ]
+    );
+    let mode = fs::metadata(&p).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0o111);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_add_from_keeps_the_sparse_patterns() {
+    // Clean source: a clone. Source with changes: a check-out. Both copy
+    // the sparse patterns of the source, as `jj workspace add` does.
+    for changes in [false, true] {
+        let ws = Ws::new("product");
+        ws.ok(&ws.dir(), &["sparse", "set", "--clear", "--add", "product"]);
+        if changes {
+            ws.write("product/main.txt", "v2");
+        }
+        let err = add_from(&ws);
+        assert_eq!(err.contains("(cloned "), !changes, "{err}");
+        assert_eq!(ws.ok(&ws.dir(), &["sparse", "list"]), "product\n");
+        let files: Vec<String> = ws.files().into_keys().collect();
+        assert_eq!(files, ["product/LAYER.toml", "product/main.txt"]);
+    }
 }
 
 const PARALLEL: &str = "checkout parallel: ";
@@ -1238,42 +1278,4 @@ fn one_thread_uses_the_jj_check_out() {
     assert!(logged(&ws, "checkout jj: 1 thread"));
     ws.assert_disk_is_view("product");
     assert!(ws.summary().is_empty());
-#[test]
-fn chmod_of_an_override_with_the_lower_content_keeps_the_override() {
-    use std::os::unix::fs::PermissionsExt;
-    let ws = Ws::new("product");
-    let path = "core/conf.d/10-core.conf";
-    ws.ok(&ws.dir(), &["layer-override", path]);
-    // The override has the lower content. A mode change alone is not an
-    // edit back to the lower file: the override stays, with the new mode.
-    let p = ws.dir().join(path);
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(
-        ws.summary(),
-        [
-            "M product/.layer/contrib.toml",
-            "A product/.layer/tree/core/conf.d/10-core.conf"
-        ]
-    );
-    let mode = fs::metadata(&p).unwrap().permissions().mode();
-    assert_eq!(mode & 0o111, 0o111);
-    ws.assert_disk_is_view("product");
-}
-
-#[test]
-fn layer_add_from_keeps_the_sparse_patterns() {
-    // Clean source: a clone. Source with changes: a check-out. Both copy
-    // the sparse patterns of the source, as `jj workspace add` does.
-    for changes in [false, true] {
-        let ws = Ws::new("product");
-        ws.ok(&ws.dir(), &["sparse", "set", "--clear", "--add", "product"]);
-        if changes {
-            ws.write("product/main.txt", "v2");
-        }
-        let err = add_from(&ws);
-        assert_eq!(err.contains("(cloned "), !changes, "{err}");
-        assert_eq!(ws.ok(&ws.dir(), &["sparse", "list"]), "product\n");
-        let files: Vec<String> = ws.files().into_keys().collect();
-        assert_eq!(files, ["product/LAYER.toml", "product/main.txt"]);
-    }
 }
