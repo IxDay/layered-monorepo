@@ -537,11 +537,14 @@ impl Case {
     /// The view paths that the working copy must refuse when the disk has
     /// `acts` (plus the pending refused edits): `write_back` on `@`, with
     /// the same split as the working copy (allowed edits land on their
-    /// own if they map cleanly without the refused ones).
+    /// own if they map cleanly without the refused ones). A pending edit
+    /// that `acts` does not touch stays refused, even if the rules allow
+    /// it now.
     fn predict(&self, st: &mut State, acts: &BTreeMap<String, Act>) -> BTreeSet<String> {
         let mut refused = BTreeSet::new();
         let mut changes = BTreeMap::new();
         let mut back = BTreeMap::new();
+        let mut sticky = BTreeSet::new();
         for (v, a) in self.pending.iter().chain(acts) {
             match st.map.to_repo(v) {
                 Ok(r) => {
@@ -550,6 +553,11 @@ impl Case {
                         None => Change::Delete,
                     };
                     changes.insert(r.clone(), change);
+                    if acts.contains_key(v) {
+                        sticky.remove(&r);
+                    } else {
+                        sticky.insert(r.clone());
+                    }
                     back.insert(r, v.clone());
                 }
                 Err(_) => {
@@ -560,6 +568,7 @@ impl Case {
         let layer = &self.layer;
         let plan = write_back(&st.repo, layer, &changes, &mut st.blobs).unwrap();
         let mut r: BTreeSet<String> = plan.refused.iter().map(|d| d.path.clone()).collect();
+        r.extend(sticky);
         if !r.is_empty() {
             let allowed: BTreeMap<String, Change> = changes
                 .iter()
@@ -704,8 +713,7 @@ impl Case {
         }
     }
 
-    /// Put back all refused edits, before a step that can make them
-    /// allowed (a `LAYER.toml` change).
+    /// Put back all refused edits (before a sparse change).
     fn restore_all(&mut self) {
         while !self.pending.is_empty() {
             self.restore();
@@ -870,12 +878,9 @@ impl Case {
         {
             return None;
         }
-        // A removed `LAYER.toml` changes the closure: refused edits on
-        // disk can become allowed.
+        // A removed `LAYER.toml` changes the closure. Refused edits on disk
+        // stay refused (`predict`).
         let metadata = acts.keys().any(|x| x.ends_with(LAYER_FILE));
-        if metadata {
-            self.restore_all();
-        }
         self.writes(&format!("rm-dir {d}"), st, acts, metadata)
     }
 
@@ -1077,7 +1082,6 @@ impl Case {
                 (format!("contrib.toml = {text:?}"), vec![(file, Some(text))])
             }
         };
-        self.restore_all();
         self.say(format!("contrib-full: {id}: {what} in mono at @"));
         self.mono(&["workspace", "update-stale"]);
         self.mono(&["edit", &st.commit]);
@@ -1125,7 +1129,6 @@ impl Case {
                 (what, toml_text(&c))
             }
         };
-        self.restore_all();
         let kind = format!("layer-toml-view ({what})");
         self.writes(&kind, st, BTreeMap::from([(v, Some(text))]), true)
     }
@@ -1139,7 +1142,6 @@ impl Case {
         let blob = st.repo.files.get(&file)?.clone();
         let mut c = LayerToml::parse(st.text(&blob).as_bytes()).ok()?;
         let what = self.change_toml(&id, &mut c, true)?;
-        self.restore_all();
         self.say(format!("layer-toml-full: {file} ({what}) in mono at @"));
         self.mono(&["workspace", "update-stale"]);
         self.mono(&["edit", &st.commit]);
@@ -1323,6 +1325,11 @@ impl Case {
         let mut got = BTreeMap::new();
         disk(&self.dir(), &self.dir(), &mut got);
         for (v, a) in std::mem::take(&mut self.pending) {
+            if got.get(&v) == a.as_ref() && want.get(&v) == got.get(&v) {
+                // The view now equals the edit (a refused delete of a file
+                // that left the view): no edit anymore.
+                continue;
+            }
             if got.get(&v) == a.as_ref() {
                 assert!(!out.checkout, "the check-out kept the refused edit at {v}");
                 want.remove(&v);
