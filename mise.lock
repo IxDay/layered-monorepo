@@ -18,6 +18,52 @@ specifiers = ["26.8.28"]
 [tools."cargo:josh-proxy".options]
 locked = "true"
 
+[[tools."github:meta/watchman"]]
+version = "2026.12.14.00"
+backend = "github:meta/watchman"
+specifiers = ["2026.12.14.00"]
+
+[tools."github:meta/watchman"."platforms.linux-arm64"]
+checksum = "sha256:99829dbb1c0d4d99880e2ca711f7c6aee653ec871c29b43f52f4fe4f11642ffd"
+checksum_source = "mise-versions"
+url = "https://github.com/meta/watchman/releases/download/v2026.12.14.00/watchman-v2026.12.14.00-linux-arm64.zip"
+url_api = "https://api.github.com/repos/meta/watchman/releases/assets/880597112"
+
+[tools."github:meta/watchman"."platforms.linux-arm64-musl"]
+checksum = "sha256:99829dbb1c0d4d99880e2ca711f7c6aee653ec871c29b43f52f4fe4f11642ffd"
+checksum_source = "mise-versions"
+url = "https://github.com/meta/watchman/releases/download/v2026.12.14.00/watchman-v2026.12.14.00-linux-arm64.zip"
+url_api = "https://api.github.com/repos/meta/watchman/releases/assets/880597112"
+
+[tools."github:meta/watchman"."platforms.linux-x64"]
+checksum = "sha256:89b75c77e8c4a9b1158644bd9c74ab4c2d2cdeb1c279bf02959b59c219542e16"
+checksum_source = "mise-versions"
+url = "https://github.com/meta/watchman/releases/download/v2026.12.14.00/watchman-v2026.12.14.00-linux.zip"
+url_api = "https://api.github.com/repos/meta/watchman/releases/assets/880597115"
+
+[tools."github:meta/watchman"."platforms.linux-x64-musl"]
+checksum = "sha256:89b75c77e8c4a9b1158644bd9c74ab4c2d2cdeb1c279bf02959b59c219542e16"
+checksum_source = "mise-versions"
+url = "https://github.com/meta/watchman/releases/download/v2026.12.14.00/watchman-v2026.12.14.00-linux.zip"
+url_api = "https://api.github.com/repos/meta/watchman/releases/assets/880597115"
+
+[tools."github:meta/watchman"."platforms.macos-arm64"]
+checksum = "sha256:5a2aab50118c3450f24a22ad392d6cd290ca5926a795373039ac758599a718af"
+url = "https://github.com/meta/watchman/releases/download/v2026.12.14.00/watchman-v2026.12.14.00-macos.zip"
+url_api = "https://api.github.com/repos/meta/watchman/releases/assets/880597116"
+
+[tools."github:meta/watchman"."platforms.macos-x64"]
+checksum = "sha256:5a2aab50118c3450f24a22ad392d6cd290ca5926a795373039ac758599a718af"
+checksum_source = "mise-versions"
+url = "https://github.com/meta/watchman/releases/download/v2026.12.14.00/watchman-v2026.12.14.00-macos.zip"
+url_api = "https://api.github.com/repos/meta/watchman/releases/assets/880597116"
+
+[tools."github:meta/watchman"."platforms.windows-x64"]
+checksum = "sha256:74751b8b4d8657e3c6a327a7066ace827b238ac01666814d1f5b1f49cf7b0573"
+checksum_source = "mise-versions"
+url = "https://github.com/meta/watchman/releases/download/v2026.12.14.00/watchman-v2026.12.14.00-windows.zip"
+url_api = "https://api.github.com/repos/meta/watchman/releases/assets/880597223"
+
 [[tools.nushell]]
 version = "0.117.0"
 backend = "aqua:nushell/nushell"

@@ -6,6 +6,8 @@ rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy"
 nushell = "0.117.0"
 "cargo:josh-cli" = { version = "26.8.28", locked = true }
 "cargo:josh-proxy" = { version = "26.8.28", locked = true }
+# Prebuilt release. mise.lock has the asset digests that GitHub publishes.
+"github:meta/watchman" = "2026.12.14.00"
 
 [settings]
 # Build cargo tools from source with their Cargo.lock, not prebuilt binaries.
