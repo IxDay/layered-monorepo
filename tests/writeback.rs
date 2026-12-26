@@ -541,3 +541,38 @@ fn sealed_file_of_writable_layer_is_edited_in_place() {
         );
     }
 }
+
+#[test]
+fn same_content_on_an_override_equal_to_the_lower_file_keeps_it() {
+    // Found by tests/properties.rs (no-edit identity). A fresh explicit
+    // override has the lower content. A put of that same content (a
+    // mode-only change in a live view) dropped the override.
+    let files: BTreeMap<String, String> = [
+        ("core/LAYER.toml", ""),
+        ("core/f", "own"),
+        ("top/LAYER.toml", "include = [\"core\"]"),
+        (
+            "top/.layer/contrib.toml",
+            "[[override]]\npath = \"core/f\"\nfrom = \"core\"\nbase = \"own\"\n",
+        ),
+        ("top/.layer/tree/core/f", "own"),
+    ]
+    .iter()
+    .map(|(p, c)| (p.to_string(), c.to_string()))
+    .collect();
+    let mut repo = Repo::load(files, &mut Mem).unwrap();
+    repo.load_contribs(&mut Mem).unwrap();
+    let changes = BTreeMap::from([("core/f".to_string(), Change::Put("own".into()))]);
+    let plan = write_back(&repo, "top", &changes, &mut Mem).unwrap();
+    assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+    assert_eq!(
+        plan.changes,
+        BTreeMap::from([(
+            "top/.layer/tree/core/f".to_string(),
+            RepoChange::Put {
+                oid: "own".into(),
+                from: "core/f".into(),
+            }
+        )])
+    );
+}

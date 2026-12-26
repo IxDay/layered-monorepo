@@ -46,7 +46,7 @@ S is allowed: spec §3.3 lets a commit change the own files and the
 | Path under `<owner>/.layer/` | Refused, E9. The view does not show it (same rule as `Repo::view`). A `.layer` directory deeper in a layer is a normal own file. |
 | Path outside the closure of L | Refused, E1. |
 | Edit of an own file of layer O | O writable: write the file in O (explicit copy-on-write). O read-only: refused, E9. |
-| Edit of an override of S back to the exact lower content (no other contribution) | Delete `<S>/.layer/tree/<p>` and its record, as for a delete. |
+| Edit of an override of S back to the exact lower content (no other contribution) | Delete `<S>/.layer/tree/<p>` and its record, as for a delete. A put of the content that the override already has (for example a mode change) is not such an edit: it keeps the override. |
 | Edit of an override, slot fill or drop-in of layer S | S writable: write `<S>/.layer/tree/<p>`. The `base` of an override does not change, so a stale override stays stale (W1). S read-only: refused, E9. |
 | Delete of an own file of a writable layer | Delete the file. |
 | Delete of an own file of a read-only layer | Refused, E9 (decision 2026-12-09). No implicit whiteout. |
