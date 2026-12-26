@@ -100,6 +100,25 @@ impl Git {
         Ok(lines(&out))
     }
 
+    /// Commits reachable from `tip` and not from `base`, parents first.
+    pub fn commits_between(&self, base: &str, tip: &str) -> Result<Vec<String>> {
+        let out = self.run(&["rev-list", "--topo-order", "--reverse", tip, "--not", base])?;
+        Ok(lines(&out))
+    }
+
+    /// All best common ancestors of two commits. None: unrelated histories.
+    pub fn merge_bases(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        let out = self.cmd().args(["merge-base", "--all", a, b]).output()?;
+        match out.status.code() {
+            Some(0) => Ok(lines(&out.stdout)),
+            Some(1) if out.stderr.is_empty() => Ok(Vec::new()),
+            _ => bail!(
+                "git merge-base {a} {b}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
         let out = self.run(&["rev-list", "--parents", "-n1", commit])?;
         Ok(lines(&out).first().map_or_else(Vec::new, |l| {
