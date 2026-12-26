@@ -444,6 +444,45 @@ fn layer_override_forks_a_read_only_file() {
 }
 
 #[test]
+fn layer_override_copies_the_content_of_a_middle_override() {
+    let ws = Ws::new("product");
+    // platform overrides core/config.yaml: the view shows its content.
+    let platform = ws.show("platform/.layer/tree/core/config.yaml");
+    assert_eq!(ws.read("core/config.yaml").unwrap(), platform);
+    ws.ok(&ws.dir(), &["layer-override", "core/config.yaml"]);
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/config.yaml",
+        ]
+    );
+    assert_eq!(ws.show("product/.layer/tree/core/config.yaml"), platform);
+    let (repo, _) = ws.repo();
+    let base = &repo.files["platform/.layer/tree/core/config.yaml"];
+    let contrib = ws.show("product/.layer/contrib.toml");
+    let rec = format!(
+        "[[override]]\npath = \"core/config.yaml\"\nfrom = \"platform\"\nbase = \"{base}\""
+    );
+    assert!(contrib.starts_with(&rec), "{contrib}");
+    // The change of core is below platform: only platform is stale.
+    assert_eq!(ws.check(), [W1]);
+    ws.write("core/config.yaml", "log: debug");
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/config.yaml",
+        ]
+    );
+    assert_eq!(
+        ws.show("product/.layer/tree/core/config.yaml"),
+        "log: debug"
+    );
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
 fn layer_whiteout_replaces_a_slot_fill_and_override_brings_it_back() {
     let ws = Ws::new("product");
     ws.ok(&ws.dir(), &["layer-whiteout", "core/branding/logo.txt"]);

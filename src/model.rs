@@ -56,11 +56,39 @@ impl ContribToml {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// An `[[override]]` or `[[whiteout]]` record (spec §4.1, §4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub path: String,
+    /// The layer whose content the view showed below the contributing
+    /// layer. `None`: an old record; `base` is then the file of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub base: Oid,
+}
+
+impl Record {
+    /// A record whose base is the lower content `lower` (spec §4.5).
+    pub fn new(path: &str, lower: &Lower) -> Option<Self> {
+        Some(Record {
+            path: path.to_string(),
+            from: Some(lower.source.clone()),
+            base: lower.oid.clone()?,
+        })
+    }
+}
+
+/// What the view of a layer shows at a path without the contribution of
+/// that layer (spec §4.5): the lower content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lower {
+    /// The owner, or the layer whose contribution wins below.
+    pub source: String,
+    /// `None`: `source` whites out the path, or the owner has no file.
+    pub oid: Option<Oid>,
+    /// Repo path of the content: the target, or `<source>/.layer/tree/<target>`.
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +119,8 @@ pub struct Contrib {
     pub kind: Kind,
     /// Content blob; `None` for a whiteout.
     pub oid: Option<Oid>,
+    /// The record of an override or whiteout.
+    pub record: Option<Record>,
     pub stale: bool,
 }
 
@@ -227,6 +257,31 @@ impl Repo {
         for id in ids {
             let contribs = self.layer_contribs(&id, blobs)?;
             self.layers.get_mut(&id).unwrap().contribs = contribs;
+        }
+        // Staleness needs the contributions of the lower layers (spec §4.4).
+        let mut stale = Vec::new();
+        let mut diags = Vec::new();
+        for layer in self.layers.values() {
+            for (i, c) in layer.contribs.iter().enumerate() {
+                let Some(rec) = &c.record else { continue };
+                match self.is_stale(&layer.id, rec) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        stale.push((layer.id.clone(), i));
+                        diags.push(Diag::new(
+                            "W1",
+                            &layer.id,
+                            &c.target,
+                            format!("stale {}", c.kind),
+                        ));
+                    }
+                    Err(d) => diags.push(d),
+                }
+            }
+        }
+        self.diags.extend(diags);
+        for (id, i) in stale {
+            self.layers.get_mut(&id).unwrap().contribs[i].stale = true;
         }
         self.diags.sort();
         self.diags.dedup();
@@ -449,10 +504,10 @@ impl Repo {
                 })
             }
         };
-        let overrides: BTreeMap<&str, &Oid> = records
+        let overrides: BTreeMap<&str, &Record> = records
             .overrides
             .iter()
-            .map(|r| (r.path.as_str(), &r.base))
+            .map(|r| (r.path.as_str(), r))
             .collect();
 
         let mut out = Vec::new();
@@ -472,11 +527,10 @@ impl Repo {
                     continue;
                 }
             };
-            let lower = self.files.get(&target);
-            let (kind, stale) = if let Some(k) = self.extension_kind(&owner, &target) {
-                (k, false)
-            } else if let Some(lower) = lower {
-                let Some(base) = overrides.get(target.as_str()) else {
+            let (kind, record) = if let Some(k) = self.extension_kind(&owner, &target) {
+                (k, None)
+            } else if self.files.contains_key(&target) {
+                let Some(rec) = overrides.get(target.as_str()) else {
                     diags.push(Diag::new("E3", id, &target, "override without a record"));
                     continue;
                 };
@@ -484,7 +538,7 @@ impl Repo {
                 if has_conflict_markers(&blobs.read(&oid)?) {
                     diags.push(Diag::new("E7", id, &target, "unresolved conflict"));
                 }
-                (Kind::Override, *base != lower)
+                (Kind::Override, Some((*rec).clone()))
             } else {
                 diags.push(Diag::new(
                     "E4",
@@ -494,14 +548,12 @@ impl Repo {
                 ));
                 continue;
             };
-            if stale {
-                diags.push(Diag::new("W1", id, &target, "stale override"));
-            }
             out.push(Contrib {
                 target,
                 kind,
                 oid: Some(oid),
-                stale,
+                record,
+                stale: false,
             });
         }
 
@@ -528,7 +580,7 @@ impl Repo {
                 diags.push(d);
                 continue;
             }
-            let Some(lower) = self.files.get(&rec.path) else {
+            if !self.files.contains_key(&rec.path) {
                 diags.push(Diag::new(
                     "E5",
                     id,
@@ -536,16 +588,13 @@ impl Repo {
                     "whiteout of a path that does not exist",
                 ));
                 continue;
-            };
-            let stale = rec.base != *lower;
-            if stale {
-                diags.push(Diag::new("W1", id, &rec.path, "stale whiteout"));
             }
             out.push(Contrib {
                 target: rec.path.clone(),
                 kind: Kind::Whiteout,
                 oid: None,
-                stale,
+                record: Some(rec.clone()),
+                stale: false,
             });
         }
 
@@ -617,6 +666,59 @@ impl Repo {
             out.insert(path, (*source, *c));
         }
         out
+    }
+
+    /// The lower content of `path` for `layer` (spec §4.5): the view of
+    /// `layer` without its own contribution. E6 when the winner below is
+    /// not unique.
+    pub fn lower(&self, layer: &str, path: &str) -> Result<Lower, Diag> {
+        let cands: Vec<(&str, &Contrib)> = self
+            .closure(layer)
+            .iter()
+            .filter(|l| *l != layer)
+            .flat_map(|l| {
+                let lay = &self.layers[l];
+                lay.contribs
+                    .iter()
+                    .filter(|c| c.target == path)
+                    .map(move |c| (lay.id.as_str(), c))
+            })
+            .collect();
+        let winner = cands
+            .iter()
+            .find(|(w, _)| cands.iter().all(|(x, _)| x == w || self.above(w, x)));
+        match winner {
+            Some((source, c)) => Ok(Lower {
+                source: source.to_string(),
+                oid: c.oid.clone(),
+                path: format!("{}.layer/tree/{path}", prefix(source)),
+            }),
+            None if cands.is_empty() => Ok(Lower {
+                source: self.owner(path).unwrap_or(ROOT).to_string(),
+                oid: self.files.get(path).cloned(),
+                path: path.to_string(),
+            }),
+            None => {
+                let names: Vec<&str> = cands.iter().map(|(l, _)| *l).collect();
+                Err(Diag::new(
+                    "E6",
+                    layer,
+                    path,
+                    format!("unordered lower contributions from {}", names.join(", ")),
+                ))
+            }
+        }
+    }
+
+    /// Spec §4.4: a record is stale when the lower content is not its
+    /// base. A record with `from` follows the view below `layer`; an old
+    /// record without `from` follows the file of the owner.
+    pub fn is_stale(&self, layer: &str, rec: &Record) -> Result<bool, Diag> {
+        let Some(from) = &rec.from else {
+            return Ok(self.files.get(&rec.path) != Some(&rec.base));
+        };
+        let lower = self.lower(layer, &rec.path)?;
+        Ok(lower.source != *from || lower.oid.as_ref() != Some(&rec.base))
     }
 
     /// All diagnostics: load-time ones plus E6 from the view of each layer.

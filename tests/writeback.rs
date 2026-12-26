@@ -167,9 +167,9 @@ fn shows(o: &Outcome, path: &str, source: &str, kind: &str, content: &str) {
 }
 
 /// The contrib.toml line of a whiteout or override with the blob of `content`.
-fn record(fx: &Fx, kind: &str, path: &str, content: &str) -> String {
+fn record(fx: &Fx, kind: &str, path: &str, from: &str, content: &str) -> String {
     let base = fx.hash(format!("{content}\n").as_bytes());
-    format!("[[{kind}]]\npath = \"{path}\"\nbase = \"{base}\"")
+    format!("[[{kind}]]\npath = \"{path}\"\nfrom = \"{from}\"\nbase = \"{base}\"")
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn b5_new_file_in_lower_dropin_dir_is_a_dropin_of_the_layer() {
 fn b6_recreate_whited_out_file_becomes_an_override() {
     let fx = fixture();
     let o = edit(&fx, "product", &[("core/legacy.txt", Some("new feature"))]);
-    let rec = record(&fx, "override", "core/legacy.txt", "old feature");
+    let rec = record(&fx, "override", "core/legacy.txt", "core", "old feature");
     assert_eq!(
         o.plan,
         [

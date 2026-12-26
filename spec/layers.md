@@ -77,16 +77,31 @@ versioned, reviewed by its owners and sparse-checked-out with it.
 ```toml
 [[override]]
 path = "core/config.yaml"
-base = "<git blob ID of the lower file when the override was made>"
+from = "platform"   # the layer that gave the lower content
+base = "<git blob ID of the lower content when the override was made>"
 
 [[whiteout]]
 path = "core/legacy.txt"
-base = "<git blob ID of the lower file when the whiteout was made>"
+from = "core"
+base = "<git blob ID of the lower content when the whiteout was made>"
 ```
+
+The **lower content** of `<p>` for layer U is what the view of U shows at
+`<p>` without the contribution of U: the winner of §4.3 among the other
+layers of the closure of U, or the file of the owner if no other layer
+contributes. `from` is the layer that gave it: the owner, or the layer
+whose contribution wins below U. `base` is its blob ID.
 
 The base is a blob ID, not a commit ID, so a history rewrite does not
 break it. The base blob stays reachable in history, so a 3-way merge can
 read it.
+
+**Old records.** A record without `from` is an old record (before
+2026-12-26). It still loads. Its `base` is the blob of the file of the
+owner, also when a layer between U and the owner contributes to `<p>`,
+and its staleness (§4.4) follows that file only. `layer rebase` keeps it
+an old record. A new `layer override` or `layer whiteout` always writes
+`from`.
 
 ### 4.2 Kinds
 
@@ -120,15 +135,35 @@ Build the view of L:
 
 ### 4.4 Stale contributions
 
-An override or whiteout is **stale** when the current blob of the lower
-file is not its `base`. A stale contribution still applies (the view does
+An override or whiteout of U is **stale** when the current lower content
+(§4.1) is not its record: its source is not `from`, or its blob is not
+`base`. An old record (no `from`) is stale when the current file of the
+owner is not `base`. A stale contribution still applies (the view does
 not change). `layer check` reports it as a warning W1.
 
+Example: core has `core/config.yaml` = A, platform overrides it with B,
+and product (above platform) overrides it with a record
+`from = "platform"`, `base = B`.
+
+| Change | product stale? | `layer rebase` in product |
+|---|---|---|
+| platform changes B to B' | yes | `merge(B, B', product)`, then `base = B'` |
+| platform removes its override: the lower content is A of core | yes | `merge(B, A, product)`, then `from = "core"`, `base = A` |
+| core changes A while platform still overrides it | no: product never saw A | nothing (platform is stale) |
+
+If two unordered layers below U contribute to `<p>`, the lower content is
+not defined: `layer check` reports E6 for U at `<p>`, and the record is
+not stale.
+
 `layer rebase` updates a stale override with a 3-way merge:
-`merge(base, current lower, override)`. On success, `base` becomes the
-current lower blob. On a conflict, the content keeps conflict markers and
-`layer check` reports error E7 until a user resolves it. Binary files
-always conflict.
+`merge(base, current lower content, override)`. On success, `base`
+becomes the current lower blob and `from` its source (an old record
+stays without `from`). If only the source changed, not the blob, only
+`from` changes. If a layer below whites out `<p>`, the rebase does not
+merge: it reports W1, and a user resolves it. On a conflict, the content
+keeps conflict markers and `layer check` reports error E7 until a user
+resolves it. Binary files always conflict. A stale whiteout is not
+rebased: review it, then update its record by hand.
 
 A slot fill is never stale: the lower file is only a default.
 
@@ -145,20 +180,32 @@ changes only the `.layer/` directory of U:
 2. O must have a file at `<p>` (the lower file). Else: override is E4,
    whiteout is E5. So a drop-in of another layer cannot be overridden or
    whited out.
-3. **Override:** copy the lower file of O to `.layer/tree/<p>`. If `<p>` is
+3. Let the lower content be what the view of U shows at `<p>` without
+   the contribution of U (§4.1). E6 if two unordered layers below U
+   contribute to `<p>`. Refused if a layer below U whites out `<p>`: the
+   view has no file to copy or hide.
+4. **Override:** copy the lower content to `.layer/tree/<p>`. If `<p>` is
    a slot of O, the result is a slot fill with no record. Else add an
-   `[[override]]` record with `base` = the blob ID of the lower file.
-4. **Whiteout:** add a `[[whiteout]]` record with `base` = the blob ID of
-   the lower file. A whiteout of a slot is allowed (§4.2: the whiteout row
-   comes first).
-5. The new contribution replaces an existing one of U at `<p>`: a whiteout
+   `[[override]]` record with `from` = the source of the lower content
+   and `base` = its blob ID.
+5. **Whiteout:** add a `[[whiteout]]` record with the same `from` and
+   `base`. A whiteout of a slot is allowed (§4.2: the whiteout row comes
+   first).
+6. The new contribution replaces an existing one of U at `<p>`: a whiteout
    deletes `.layer/tree/<p>` and its override record; an override deletes
    the whiteout record. A second override of the same path, or a second
    whiteout, is refused: edit the existing contribution instead.
-6. A `contrib.toml` with no record left is deleted.
+7. A `contrib.toml` with no record left is deleted.
 
-The lower file is the file of O, also when a layer between U and O
-contributes to `<p>`.
+The override copies what the view shows, not the file of O (decision
+2026-12-26). Example: core has `core/config.yaml` = A, platform overrides
+it with B, and the view of product shows B. `layer override
+core/config.yaml` in product copies B and writes `from = "platform"`,
+`base = B`. A copy of A would drop the change of platform without a
+warning. The staleness of the new record follows platform (§4.4).
+
+Slot fills and drop-ins keep their rules: they have no record and are
+never stale.
 
 ### 4.6 Remapped view (optional)
 
@@ -215,8 +262,8 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer check [<layer>]` | Validate all layer files and contributions. Exit code 1 on any E code. |
 | `layer view <layer> --out <dir>` | Write the resolved view to a directory (read-only export, for builds). |
 | `layer checkout <layer>` | Set Git sparse-checkout to the closure of the layer and record the layer in `.git/layer`. |
-| `layer override <path>` | Copy a lower file into `.layer/tree/` of the current layer and add its record (§4.5). |
-| `layer whiteout <path>` | Add a whiteout record for a lower file to the current layer (§4.5). |
+| `layer override <path>` | Copy the lower content (what the view shows) into `.layer/tree/` of the current layer and add its record (§4.5). |
+| `layer whiteout <path>` | Add a whiteout record for the lower content to the current layer (§4.5). |
 | `layer rebase` | 3-way merge each stale override (§4.4). |
 | `layer hook pre-commit` | Refuse a commit with E9. |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
