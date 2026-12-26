@@ -54,6 +54,6 @@ depends = ["release"]
 run = "nu scripts/josh-proxy-e2e.nu"
 
 [tasks.jj-scale]
-description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--keep]"
+description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--switch N,N] [--keep]"
 depends = ["release"]
 run = "nu scripts/jj-scale.nu"

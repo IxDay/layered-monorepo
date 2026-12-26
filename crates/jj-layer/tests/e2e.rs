@@ -70,6 +70,7 @@ impl Ws {
             .env("JJ_CONFIG", self.tmp.path().join("jj.toml"))
             // Check each incremental view and write-back against a full build.
             .env("JJ_LAYER_VERIFY_VIEW", "1")
+            .env("JJ_LAYER_VIEW_LOG", self.tmp.path().join("view.log"))
             .output()
             .unwrap()
     }
@@ -1138,5 +1139,114 @@ fn state_file_without_remap_loads_as_no_remap() {
     fs::write(&file, state.replace("remap false\n", "")).unwrap();
     ws.write("product/main.txt", "v2");
     assert_eq!(ws.summary(), ["M product/main.txt"]);
+    ws.assert_disk_is_view("product");
+}
+
+impl Ws {
+    /// Lines of `JJ_LAYER_VIEW_LOG` since the last call: how each view
+    /// update and write-back ran.
+    fn view_log(&self) -> Vec<String> {
+        let file = self.tmp.path().join("view.log");
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let _ = fs::remove_file(&file);
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// In the full workspace `mono`: a commit on `main` that writes
+    /// `files`. Returns its change ID.
+    fn commit_on_main(&self, msg: &str, files: &[(&str, &str)]) -> String {
+        let mono = self.mono();
+        self.ok(&mono, &["new", "main", "-m", msg]);
+        for (path, content) in files {
+            fs::write(mono.join(path), format!("{content}\n")).unwrap();
+        }
+        self.id(&mono, "@")
+    }
+}
+
+const INCREMENTAL: &str = "view incremental";
+const SMALL_WRITE_BACK: &str = "write-back incremental";
+
+#[test]
+fn layer_override_whiteout_and_removal_patch_the_view() {
+    let ws = Ws::new("product");
+    ws.view_log();
+    ws.ok(&ws.dir(), &["layer-override", "core/conf.d/10-core.conf"]);
+    assert_eq!(ws.view_log(), [INCREMENTAL]);
+    ws.assert_disk_is_view("product");
+    ws.ok(&ws.dir(), &["layer-whiteout", "platform/server.txt"]);
+    assert_eq!(ws.view_log(), [INCREMENTAL]);
+    assert_eq!(ws.read("platform/server.txt"), None);
+    ws.assert_disk_is_view("product");
+    // A delete of the override file removes the file and its record.
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    ws.summary();
+    ws.view_log();
+    ws.rm("core/conf.d/10-core.conf");
+    assert_eq!(ws.summary(), ["M product/.layer/contrib.toml"]);
+    assert_eq!(ws.view_log(), [SMALL_WRITE_BACK, INCREMENTAL]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    ws.assert_disk_is_view("product");
+    // Undo brings back the override: the check-out patches the view too.
+    ws.ok(&ws.dir(), &["undo"]);
+    assert_eq!(ws.view_log(), [INCREMENTAL]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=2");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_toml_change_of_owners_or_readonly_patches_the_view() {
+    let ws = Ws::new("product");
+    ws.view_log();
+    ws.write(
+        "product/LAYER.toml",
+        "include  = [\"platform/web\"]\nreadonly = [\"platform/web\"]\nowners   = [\"@product-team\", \"@other\"]",
+    );
+    assert_eq!(ws.summary(), ["M product/LAYER.toml"]);
+    assert_eq!(ws.view_log(), [SMALL_WRITE_BACK, INCREMENTAL]);
+    ws.assert_disk_is_view("product");
+    // `slots` decides which contributions are valid: a full build.
+    ws.write(
+        "product/LAYER.toml",
+        "include  = [\"platform/web\"]\nslots    = [\"product/main.txt\"]",
+    );
+    ws.summary();
+    assert_eq!(
+        ws.view_log(),
+        [
+            SMALL_WRITE_BACK,
+            "view full: a LAYER.toml field that the view reads changed"
+        ]
+    );
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn metadata_change_outside_the_closure_patches_the_view() {
+    let ws = Ws::new("platform");
+    let other = ws.commit_on_main(
+        "product metadata",
+        &[
+            ("product/LAYER.toml", "include = [\"platform\"]"),
+            ("product/.layer/contrib.toml", ""),
+        ],
+    );
+    ws.view_log();
+    ws.ok(&ws.dir(), &["new", &other]);
+    assert_eq!(ws.view_log(), [INCREMENTAL]);
+    ws.assert_disk_is_view("platform");
+}
+
+#[test]
+fn whiteout_record_of_a_directory_keeps_the_directory() {
+    let ws = Ws::new("product");
+    let contrib = "product/.layer/contrib.toml";
+    let old = ws.show(contrib);
+    let records = format!("{old}\n[[whiteout]]\npath = \"core/conf.d\"\nbase = \"x\"");
+    let other = ws.commit_on_main("directory record", &[(contrib, &records)]);
+    ws.view_log();
+    ws.ok(&ws.dir(), &["new", &other]);
+    assert_eq!(ws.view_log(), [INCREMENTAL]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
     ws.assert_disk_is_view("product");
 }
