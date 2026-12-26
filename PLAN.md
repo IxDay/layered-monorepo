@@ -183,6 +183,13 @@ pure map (`src/remap.rs`) serves the view, the write-back, the refusals
 and `jj layer-override`/`layer-whiteout`. Collisions and paths with no
 repo path are errors. See `docs/jj.md` §5, item 6.
 
+Status 2026-12-26: `jj layer-rebase [<path>...] [--accept]` rebases
+stale contributions from a layer workspace, in one transaction. One pure
+plan (`src/rebase.rs`) for it and `layer rebase`. A text conflict is a
+jj conflict in the commit, shown with markers in the view. A stale
+whiteout changes only with `--accept`: the rebase refreshes its record
+and the view stays the same (spec §4.4). See `docs/jj.md` §5, item 9.
+
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
 - Store the active layer set in the operation log, as the jj "Sparse

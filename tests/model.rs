@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use layer::explicit::{self, Op};
 use layer::model::{Blobs, Repo};
+use layer::rebase;
 
 struct Mem;
 
@@ -575,4 +576,197 @@ fn explicit_refuses_unordered_or_whited_out_lower_content() {
     );
     let got = refusal(&files_of(&r), "top", "core/a", Op::Override);
     assert!(got.starts_with("top\tcore/a\tmid whites out"), "{got}");
+}
+
+/// Plan a rebase of top (spec §4.4).
+fn rebase_plan(r: &Repo, paths: &[&str], accept: bool) -> Result<rebase::Plan> {
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    rebase::plan(r, "top", &paths, accept)
+}
+
+/// Apply a rebase plan; `merged` is the result of each 3-way merge.
+fn apply_rebase(r: &Repo, plan: &rebase::Plan, merged: &str) -> Repo {
+    let mut files = r.files.clone();
+    for s in &plan.steps {
+        if matches!(s.action, rebase::Action::Merge { .. }) {
+            files.insert(s.tree.clone(), merged.to_string());
+        }
+    }
+    let file = plan.contrib_file();
+    let new = plan.rewrite_contrib(files[&file].as_bytes()).unwrap();
+    files.insert(file, String::from_utf8(new).unwrap());
+    let mut out = Repo::load(files, &mut Mem).unwrap();
+    out.load_contribs(&mut Mem).unwrap();
+    out
+}
+
+/// `chain()` plus an override of top with content `mine`, from mid, base B.
+fn top_mine_then(change: &[(&str, Option<&str>)]) -> Repo {
+    let r = top_override_then(&[("top/.layer/tree/core/a", Some("mine"))]);
+    changed(&files_of(&r), change)
+}
+
+fn skipped(plan: &rebase::Plan) -> Vec<String> {
+    plan.skipped.iter().map(|d| d.to_string()).collect()
+}
+
+#[test]
+fn rebase_merges_a_middle_layer_change() {
+    let r = top_mine_then(&[("mid/.layer/tree/core/a", Some("B2"))]);
+    let plan = rebase_plan(&r, &[], false).unwrap();
+    assert!(plan.skipped.is_empty());
+    let [step] = &plan.steps[..] else {
+        panic!("{plan:?}")
+    };
+    assert_eq!(
+        step.action,
+        rebase::Action::Merge {
+            base: "B".into(),
+            lower: "B2".into(),
+            lower_path: "mid/.layer/tree/core/a".into(),
+            ours: "mine".into(),
+        }
+    );
+    assert_eq!(step.tree, "top/.layer/tree/core/a");
+    assert_eq!(step.report("top", false), "merged\tcore/a");
+    // A clean merge: the new record follows B2, nothing is stale.
+    let after = apply_rebase(&r, &plan, "mine2");
+    assert!(codes(&after).is_empty(), "{:?}", codes(&after));
+    assert_eq!(
+        after.files["top/.layer/contrib.toml"],
+        "[[override]]\npath = \"core/a\"\nfrom = \"mid\"\nbase = \"B2\"\n"
+    );
+}
+
+#[test]
+fn rebase_conflict_keeps_the_new_record_and_reports_e7() {
+    let r = top_mine_then(&[("mid/.layer/tree/core/a", Some("B2"))]);
+    let plan = rebase_plan(&r, &["core/a"], false).unwrap();
+    assert_eq!(
+        plan.steps[0].report("top", true),
+        "E7\ttop\tcore/a\tconflict"
+    );
+    // Content with markers: E7 until a user resolves it, no W1.
+    let markers = "<<<<<<< override\nmine\n=======\nB2\n>>>>>>> lower\n";
+    let after = apply_rebase(&r, &plan, markers);
+    assert_eq!(codes(&after), ["E7 top core/a"]);
+}
+
+#[test]
+fn rebase_follows_the_owner_when_the_middle_layer_drops_its_override() {
+    let r = top_mine_then(&[
+        ("mid/.layer/tree/core/a", None),
+        ("mid/.layer/contrib.toml", None),
+    ]);
+    let plan = rebase_plan(&r, &[], false).unwrap();
+    let step = &plan.steps[0];
+    assert!(
+        matches!(&step.action, rebase::Action::Merge { base, lower, lower_path, .. }
+            if base == "B" && lower == "A" && lower_path == "core/a"),
+        "{step:?}"
+    );
+    assert_eq!(step.new.from.as_deref(), Some("core"));
+    assert!(codes(&apply_rebase(&r, &plan, "mine")).is_empty());
+}
+
+#[test]
+fn rebase_of_a_source_change_only_changes_from() {
+    // mid drops its override, and core now has the same content B.
+    let r = top_mine_then(&[
+        ("mid/.layer/tree/core/a", None),
+        ("mid/.layer/contrib.toml", None),
+        ("core/a", Some("B")),
+    ]);
+    assert!(top_stale(&r));
+    let plan = rebase_plan(&r, &[], false).unwrap();
+    assert_eq!(plan.steps[0].action, rebase::Action::Source);
+    let after = apply_rebase(&r, &plan, "unused");
+    assert!(codes(&after).is_empty());
+    assert_eq!(after.files["top/.layer/tree/core/a"], "mine");
+    assert_eq!(
+        after.files["top/.layer/contrib.toml"],
+        "[[override]]\npath = \"core/a\"\nfrom = \"core\"\nbase = \"B\"\n"
+    );
+}
+
+#[test]
+fn rebase_of_a_stale_whiteout_needs_accept() {
+    let r = contribute(&chain(), "top", "core/a", Op::Whiteout).unwrap();
+    let r = changed(&files_of(&r), &[("mid/.layer/tree/core/a", Some("B2"))]);
+    assert_eq!(codes(&r), ["W1 top core/a"]);
+    // Without accept: no step, and a W1 that names the change.
+    let plan = rebase_plan(&r, &[], false).unwrap();
+    assert!(plan.steps.is_empty());
+    assert_eq!(
+        skipped(&plan),
+        [
+            "W1\ttop\tcore/a\tstale whiteout: the lower content changed from mid B to mid B2; \
+          review it, then rebase it with --accept"
+        ]
+    );
+    // With accept: only the record changes.
+    let plan = rebase_plan(&r, &["core/a"], true).unwrap();
+    assert!(plan.skipped.is_empty());
+    assert_eq!(plan.steps[0].action, rebase::Action::Accept);
+    assert_eq!(
+        plan.steps[0].report("top", false),
+        "accepted\tcore/a\twhiteout now hides mid B2"
+    );
+    let after = apply_rebase(&r, &plan, "unused");
+    assert!(codes(&after).is_empty(), "{:?}", codes(&after));
+    assert_eq!(kind_of(&after, "top", "core/a"), None);
+    assert_eq!(
+        after.files["top/.layer/contrib.toml"],
+        "[[whiteout]]\npath = \"core/a\"\nfrom = \"mid\"\nbase = \"B2\"\n"
+    );
+}
+
+#[test]
+fn rebase_of_an_old_whiteout_keeps_it_old() {
+    let mut files = chain();
+    files.push((
+        "top/.layer/contrib.toml",
+        "[[whiteout]]\npath = \"core/a\"\nbase = \"A\"\n",
+    ));
+    let r = changed(&files, &[("core/a", Some("A2"))]);
+    let plan = rebase_plan(&r, &[], true).unwrap();
+    assert_eq!(plan.steps[0].action, rebase::Action::Accept);
+    let after = apply_rebase(&r, &plan, "unused");
+    assert_eq!(
+        after.files["top/.layer/contrib.toml"],
+        "[[whiteout]]\npath = \"core/a\"\nbase = \"A2\"\n"
+    );
+    assert_eq!(codes(&after), ["W1 mid core/a"]);
+}
+
+#[test]
+fn rebase_skips_a_path_that_a_lower_layer_whites_out() {
+    let whiteout = "[[whiteout]]\npath = \"core/a\"\nfrom = \"core\"\nbase = \"A\"\n";
+    let r = top_mine_then(&[
+        ("mid/.layer/tree/core/a", None),
+        ("mid/.layer/contrib.toml", Some(whiteout)),
+    ]);
+    let plan = rebase_plan(&r, &[], true).unwrap();
+    assert!(plan.steps.is_empty());
+    assert_eq!(
+        skipped(&plan),
+        ["W1\ttop\tcore/a\tstale override: mid whites out the path below; review by hand"]
+    );
+}
+
+#[test]
+fn rebase_paths_select_targets() {
+    let r = top_mine_then(&[("mid/.layer/tree/core/a", Some("B2"))]);
+    // A directory above the target matches it.
+    assert_eq!(rebase_plan(&r, &["core"], false).unwrap().steps.len(), 1);
+    let err = rebase_plan(&r, &["core/b"], false).unwrap_err();
+    assert_eq!(err.to_string(), "top has no override or whiteout at core/b");
+    // A target that is not stale gives no step.
+    let r = top_mine_then(&[]);
+    assert!(
+        rebase_plan(&r, &["core/a"], false)
+            .unwrap()
+            .steps
+            .is_empty()
+    );
 }

@@ -16,10 +16,10 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap]`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap]`, `layer-override`, `layer-whiteout`, `layer-rebase`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. Remap: `layer::remap::Remap` (`src/remap.rs`), also pure. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
-| Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 35 tests). All run in `mise run ci`. |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 42 tests). All run in `mise run ci`. |
 
 To repeat:
 
@@ -169,6 +169,7 @@ jj API surface used:
 | `workspace::Workspace::init_workspace_with_existing_repo` | `jj layer-add`. |
 | `jj_cli::cli_util::CliRunner` (`add_working_copy_factories`, `add_subcommand`) | The binary. |
 | `WorkspaceCommandHelper` (`parse_file_path`, `check_rewritable`, `start_transaction`), `MutableRepo::rewrite_commit`, `dyn WorkingCopy::downcast_ref` | `jj layer-override` and `jj layer-whiteout` (`crates/jj-layer/src/cmd.rs`). |
+| `MergedTree::merge` (3-way merge of three trees, with labels), `MergedTree::path_value` | `jj layer-rebase`: the text merge, and a conflict as a first-class value. |
 | `WorkspaceCommandHelper` (`parse_file_patterns`, `start_working_copy_mutation`, `maybe_snapshot`), `LockedWorkspace::finish`, `CommandHelper::string_args` | `jj layer-restore` and `jj layer-log`. |
 
 ## 5. Limits found
@@ -365,6 +366,47 @@ jj API surface used:
    (`layer_log_shows_only_commits_of_the_closure`: a commit in `core` and
    one in `platform/.layer/` show; a commit in `product` and one in the
    nested `platform/web` do not).
+9. **Rebase of a stale contribution from the view: DONE (2026-12-26).**
+   Before, a stale override (W1) could be rebased only with `layer
+   rebase` in a Git working tree. `jj layer-rebase [<path>...]
+   [--accept]` does it in a layer workspace (spec §4.4). The paths are
+   view paths, relative to the current directory; in a remapped
+   workspace they map to repo paths as for `layer-override`. No path
+   means all stale contributions of the layer. The command snapshots,
+   then rewrites `@` in one transaction (`jj undo` reverts it), and the
+   working copy shows the new view.
+   - **One plan.** `layer::rebase::plan` (`src/rebase.rs`) is pure and
+     shared with `layer rebase`. For each stale contribution it gives one
+     action and the new record: `Source` (same blob from another layer:
+     only `from` changes), `Merge` (base, lower and override blobs) or
+     `Accept` (a whiteout with `--accept`: only the record changes). A
+     stale whiteout without `--accept`, and an override when a layer
+     below whites out the path, give W1 and no change. Each client does
+     the merge itself.
+   - **Merge.** `layer rebase` keeps `git merge-file` and writes the
+     markers into the file. `jj layer-rebase` merges three trees with
+     `MergedTree::merge`: `@` with the new records (label `override`),
+     `@` with the base blob at the override path (`base`), and `@` with
+     the lower content there (`lower content`). Only the override paths
+     differ, so jj merges only them. A text merge that resolves gives a
+     normal file. A merge that does not resolve stays a jj conflict in
+     the commit, not a file with markers. The view shows it with markers
+     (item 2), `jj resolve --list` lists it, and an edit of the view file
+     resolves it at the repo path. The record already follows the new
+     lower content, so the resolved override is not stale.
+   - **Refusals.** User errors (exit 1), with no change: a path that is
+     not an override or whiteout of the layer, a conflicted override or
+     lower file, a conflicted `contrib.toml` in the closure
+     (`check_metadata`), and a commit that cannot be rewritten. W1 for a
+     skipped contribution is a jj warning (exit 0), as jj does for a
+     rebase with conflicts.
+   Tests: `tests/model.rs` (`rebase_*`), `tests/cli.rs`
+   (`rebase_refreshes_a_stale_whiteout_only_with_accept`), and
+   `crates/jj-layer/tests/e2e.rs`
+   (`layer_rebase_merges_a_middle_layer_change`,
+   `layer_rebase_conflict_is_a_jj_conflict_and_resolves_in_the_view`,
+   `remap_layer_rebase_takes_view_paths`,
+   `layer_rebase_refreshes_a_stale_whiteout_only_with_accept`).
 
 ## 6. Recommendation for the rest of Phase 3
 
@@ -375,7 +417,7 @@ jj API surface used:
   (limit 3)~~, ~~`jj layer-restore` (limit 1)~~, ~~conflicted trees
   (limit 2)~~ and ~~a timing on the large synthetic repo (limit 5)~~
   done 2026-12-26, and ~~the incremental view (limit 5, §7.5)~~ done
-  2026-12-26.
+  2026-12-26, and ~~`jj layer-rebase` (limit 9)~~ done 2026-12-26.
 - Ask jj maintainers for a "refused path" reason in `UntrackedReason`
   with a message, so jj-cli prints the warning itself (limit 1). This is
   a nice-to-have: the current warning works with jj 0.48.
