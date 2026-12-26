@@ -124,9 +124,12 @@ fn remap_refuses_an_own_path_that_collides_with_an_include() {
     }
     // A sibling of a nested include is fine.
     both_ways(&map, "top/lib/y", "lib/y");
-    // A view path whose repo path collides has no repo path.
-    let e = map.to_repo("core").unwrap_err().to_string();
-    assert!(e.contains("core has no repo path"), "{e}");
+    // A view path whose repo path collides has no repo path: `lib` holds
+    // own files of top and the included lib/x.
+    let e = map.to_repo("lib").unwrap_err().to_string();
+    assert!(e.contains("lib has no repo path"), "{e}");
+    // The directory of an included layer is its own repo path.
+    both_ways(&map, "core", "core");
 }
 
 #[test]
@@ -135,4 +138,20 @@ fn remap_refuses_a_path_outside_the_closure() {
     let map = Remap::new(&r, "platform").unwrap();
     let e = map.to_view("product/main").unwrap_err().to_string();
     assert!(e.contains("outside the closure of layer platform"), "{e}");
+}
+
+#[test]
+fn remap_maps_directories() {
+    let r = layers();
+    let map = Remap::new(&r, "product").unwrap();
+    both_ways(&map, "core", "core");
+    both_ways(&map, "platform", "platform");
+    both_ways(&map, "platform/web", "platform/web");
+    both_ways(&map, "product/sub", "sub");
+    both_ways(&map, "product", "");
+    // In a remapped platform/web, its real directory is no view path.
+    let map = Remap::new(&r, "platform/web").unwrap();
+    both_ways(&map, "platform", "platform");
+    assert_eq!(map.to_view("platform/web").unwrap(), "");
+    assert!(map.to_repo("platform/web").is_err());
 }

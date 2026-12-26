@@ -272,10 +272,20 @@ impl WriteBack<'_> {
         }
         self.put(tree_path(src, path), oid, path);
         if self.repo.extension_kind(owner, path) != Some(Kind::Slot) {
-            self.contrib(src, blobs)?.overrides.push(Record {
-                path: path.to_string(),
-                base: lower,
-            });
+            // Spec §4.5: the base is the content the view shows below
+            // `src`. Without one (E6, or a whiteout below), the old
+            // owner-based record.
+            let rec = self
+                .repo
+                .lower(src, path)
+                .ok()
+                .and_then(|l| Record::new(path, &l))
+                .unwrap_or(Record {
+                    path: path.to_string(),
+                    from: None,
+                    base: lower,
+                });
+            self.contrib(src, blobs)?.overrides.push(rec);
         }
         Ok(())
     }

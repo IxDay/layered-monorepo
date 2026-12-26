@@ -444,6 +444,45 @@ fn layer_override_forks_a_read_only_file() {
 }
 
 #[test]
+fn layer_override_copies_the_content_of_a_middle_override() {
+    let ws = Ws::new("product");
+    // platform overrides core/config.yaml: the view shows its content.
+    let platform = ws.show("platform/.layer/tree/core/config.yaml");
+    assert_eq!(ws.read("core/config.yaml").unwrap(), platform);
+    ws.ok(&ws.dir(), &["layer-override", "core/config.yaml"]);
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/config.yaml",
+        ]
+    );
+    assert_eq!(ws.show("product/.layer/tree/core/config.yaml"), platform);
+    let (repo, _) = ws.repo();
+    let base = &repo.files["platform/.layer/tree/core/config.yaml"];
+    let contrib = ws.show("product/.layer/contrib.toml");
+    let rec = format!(
+        "[[override]]\npath = \"core/config.yaml\"\nfrom = \"platform\"\nbase = \"{base}\""
+    );
+    assert!(contrib.starts_with(&rec), "{contrib}");
+    // The change of core is below platform: only platform is stale.
+    assert_eq!(ws.check(), [W1]);
+    ws.write("core/config.yaml", "log: debug");
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/config.yaml",
+        ]
+    );
+    assert_eq!(
+        ws.show("product/.layer/tree/core/config.yaml"),
+        "log: debug"
+    );
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
 fn layer_whiteout_replaces_a_slot_fill_and_override_brings_it_back() {
     let ws = Ws::new("product");
     ws.ok(&ws.dir(), &["layer-whiteout", "core/branding/logo.txt"]);
@@ -703,7 +742,7 @@ fn layer_log_shows_only_commits_of_the_closure() {
         ws.ok(&ws.dir(), &args),
         "core: change port\nfixture: initial layers\n"
     );
-    // Paths after `--` go to `jj log`.
+    // Paths after `--` are view paths.
     let args = [&["layer-log"][..], template, &["--", "core/LICENSE"]].concat();
     assert_eq!(
         ws.ok(&ws.dir(), &args),
@@ -1277,4 +1316,458 @@ fn one_thread_uses_the_jj_check_out() {
     assert!(logged(&ws, "checkout jj: 1 thread"));
     ws.assert_disk_is_view("product");
     assert!(ws.summary().is_empty());
+}
+
+const CONFIG: &str = "core/config.yaml";
+const CONFIG_TREE: &str = "product/.layer/tree/core/config.yaml";
+const PRODUCT_CONFIG: &str = "log: debug\nworkers: 4\nport: 8080";
+const W1_PRODUCT: &str = "W1 product core/config.yaml";
+
+/// product overrides `core/config.yaml` (`log: debug`) in a commit. Then
+/// a commit of the full workspace sets the platform override (the
+/// middle layer) to `platform`, and `@` of the layer workspace moves on
+/// top. The override of product is then stale.
+fn stale_product_override(ws: &Ws, platform: &str) {
+    ws.ok(&ws.dir(), &["layer-override", CONFIG]);
+    ws.write(CONFIG, PRODUCT_CONFIG);
+    ws.ok(&ws.dir(), &["commit", "-m", "product override"]);
+    let product = ws.id(&ws.dir(), "@-");
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", &product, "-m", "platform change"]);
+    fs::write(
+        mono.join("platform/.layer/tree/core/config.yaml"),
+        format!("{platform}\n"),
+    )
+    .unwrap();
+    let mid = ws.id(&mono, "@");
+    ws.ok(&mono, &["new"]);
+    ws.ok(&ws.dir(), &["new", &mid]);
+    assert_eq!(ws.check(), [W1, W1_PRODUCT]);
+}
+
+/// The record of product follows the platform override of `@`.
+fn assert_product_record_is_fresh(ws: &Ws) {
+    let (repo, _) = ws.repo();
+    let base = &repo.files["platform/.layer/tree/core/config.yaml"];
+    let contrib = ws.show("product/.layer/contrib.toml");
+    let rec = format!("[[override]]\npath = \"{CONFIG}\"\nfrom = \"platform\"\nbase = \"{base}\"");
+    assert!(contrib.starts_with(&rec), "{contrib}");
+}
+
+#[test]
+fn layer_rebase_merges_a_middle_layer_change() {
+    let ws = Ws::new("product");
+    stale_product_override(&ws, "log: json\nworkers: 4\nport: 7070");
+    let out = ws.jj(&ws.dir(), &["layer-rebase"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("merged\tcore/config.yaml"), "{status}");
+    assert_eq!(
+        ws.summary(),
+        ["M product/.layer/contrib.toml", &format!("M {CONFIG_TREE}"),]
+    );
+    assert_eq!(ws.show(CONFIG_TREE), "log: debug\nworkers: 4\nport: 7070");
+    assert_product_record_is_fresh(&ws);
+    // Only the old record of platform stays stale.
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+    // One operation: `jj undo` brings back the stale override.
+    ws.ok(&ws.dir(), &["undo"]);
+    assert_eq!(ws.check(), [W1, W1_PRODUCT]);
+    assert_eq!(ws.read(CONFIG).unwrap(), PRODUCT_CONFIG);
+}
+
+#[test]
+fn layer_rebase_conflict_is_a_jj_conflict_and_resolves_in_the_view() {
+    let ws = Ws::new("product");
+    stale_product_override(&ws, "log: warn\nworkers: 4\nport: 8080");
+    let out = ws.jj(&ws.dir(), &["layer-rebase", CONFIG]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(
+        status.contains(
+            "E7\tproduct\tcore/config.yaml\tconflict: resolve the conflict at core/config.yaml"
+        ),
+        "{status}"
+    );
+    // The commit has a jj conflict, not a file with markers.
+    assert_eq!(ws.conflicts(), [CONFIG_TREE]);
+    let text = ws.read(CONFIG).unwrap();
+    assert!(text.contains("<<<<<<<"), "{text}");
+    assert!(
+        text.contains("log: debug") && text.contains("log: warn"),
+        "{text}"
+    );
+    // The record follows platform already; the resolution lands as an
+    // edit of the override.
+    assert_product_record_is_fresh(&ws);
+    ws.write(CONFIG, "log: warn+debug\nworkers: 4\nport: 8080");
+    ws.summary();
+    assert!(ws.conflicts().is_empty());
+    assert_eq!(
+        ws.show(CONFIG_TREE),
+        "log: warn+debug\nworkers: 4\nport: 8080"
+    );
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn remap_layer_rebase_takes_view_paths() {
+    let ws = Ws::remapped("product");
+    stale_product_override(&ws, "log: json\nworkers: 4\nport: 7070");
+    // An own file of product maps to `product/main.txt`: no record there.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "main.txt"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("product has no override or whiteout at product/main.txt"),
+        "{err}"
+    );
+    let cwd = ws.dir().join("core");
+    let out = ws.jj(&cwd, &["layer-rebase", "config.yaml"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("merged\tcore/config.yaml"), "{status}");
+    assert_eq!(ws.show(CONFIG_TREE), "log: debug\nworkers: 4\nport: 7070");
+    assert_eq!(ws.check(), [W1]);
+    ws.assert_disk_is_remapped_view("product");
+}
+
+#[test]
+fn layer_rebase_refreshes_a_stale_whiteout_only_with_accept() {
+    let ws = Ws::new("product");
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", "main", "-m", "core change"]);
+    fs::write(mono.join("core/legacy.txt"), "old feature v2\n").unwrap();
+    let core = ws.id(&mono, "@");
+    ws.ok(&mono, &["new"]);
+    ws.ok(&ws.dir(), &["new", &core]);
+    let stale = "W1 product core/legacy.txt";
+    assert_eq!(ws.check(), [W1, stale]);
+    // Without --accept: a warning that names the change, no rewrite.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "core/legacy.txt"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(
+        status.contains(
+            "W1\tproduct\tcore/legacy.txt\tstale whiteout: the lower content changed from core "
+        ),
+        "{status}"
+    );
+    assert!(status.contains("Nothing to rebase."), "{status}");
+    assert!(ws.summary().is_empty());
+    // With --accept: only the record changes; the file stays hidden.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "--accept", "core/legacy.txt"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("accepted\tcore/legacy.txt"), "{status}");
+    assert_eq!(ws.summary(), ["M product/.layer/contrib.toml"]);
+    assert_eq!(ws.check(), [W1]);
+    assert_eq!(ws.read("core/legacy.txt"), None);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_diff_and_status_show_view_paths() {
+    let ws = Ws::new("product");
+    ws.write(CONF, "product=2");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    // The stock commands show the repo path of the drop-in.
+    assert_eq!(ws.summary(), [format!("M {CONF_TREE}")]);
+    let want = format!("M {CONF}\n");
+    assert_eq!(ws.ok(&ws.dir(), &["layer-diff", "--summary"]), want);
+    let git = ws.ok(&ws.dir(), &["layer-diff", "--git"]);
+    assert!(
+        git.contains(&format!("diff --git a/{CONF} b/{CONF}\n")) && git.contains("+product=2"),
+        "{git}"
+    );
+    let stat = ws.ok(&ws.dir(), &["layer-diff", "--stat"]);
+    assert!(
+        stat.contains(CONF) && stat.contains("1 file changed"),
+        "{stat}"
+    );
+    // A view path argument filters, relative to the current directory.
+    let cwd = ws.dir().join("core");
+    assert_eq!(
+        ws.ok(&cwd, &["layer-diff", "--summary", "conf.d/20-product.conf"]),
+        "M conf.d/20-product.conf\n"
+    );
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "product"]),
+        ""
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(status.starts_with("Layer view: product\n"), "{status}");
+    assert!(
+        status.contains(&format!("Working copy changes (view paths):\n{want}")),
+        "{status}"
+    );
+    assert!(
+        status.contains("Refused edits, not in @") && status.contains("M core/conf.d/10-core.conf"),
+        "{status}"
+    );
+    // After `jj commit`, `-r` and `--from`/`--to` name the commits.
+    ws.ok(&ws.dir(), &["layer-restore"]);
+    ws.ok(&ws.dir(), &["commit", "-m", "drop-in"]);
+    assert_eq!(ws.ok(&ws.dir(), &["layer-diff", "--summary"]), "");
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "-r", "@-", "--summary"]),
+        want
+    );
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--from", "@--", "--summary"]),
+        want
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(status.contains("The view has no changes."), "{status}");
+}
+
+#[test]
+fn remap_layer_diff_shows_own_files_at_the_root() {
+    let ws = Ws::remapped("product");
+    ws.write("main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary"]),
+        "M main.txt\n"
+    );
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "main.txt"]),
+        "M main.txt\n"
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(
+        status.starts_with("Layer view: product, remapped\n"),
+        "{status}"
+    );
+    assert!(status.contains("\nM main.txt\n"), "{status}");
+}
+
+#[test]
+fn layer_status_labels_a_conflicted_file() {
+    let ws = Ws::new("product");
+    let b = ws.conflict(&[(CONF_TREE, "product=A", "product=B")]);
+    ws.ok(&ws.dir(), &["new", &b]);
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(
+        status.contains(&format!(
+            "There are unresolved conflicts at these view paths:\n{CONF}"
+        )),
+        "{status}"
+    );
+    assert!(status.contains("2-sided conflict"), "{status}");
+    assert!(!status.contains(CONF_TREE), "{status}");
+    // The diff of the conflicted commit shows the view path too.
+    let diff = ws.ok(&ws.dir(), &["layer-diff", "-r", &b, "--summary"]);
+    assert_eq!(diff, format!("M {CONF}\n"));
+}
+
+#[test]
+fn remap_layer_commands_take_directory_paths() {
+    let ws = Ws::remapped("product");
+    stale_product_override(&ws, "log: json\nworkers: 4\nport: 7070");
+    // The directory of an included layer maps to itself.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "core"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("merged\tcore/config.yaml"), "{status}");
+    assert_eq!(ws.check(), [W1]);
+    // The root of the view means all contributions.
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "."]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("Nothing to rebase."), "{status}");
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "core"]),
+        format!("M {CONFIG}\n")
+    );
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let err = stderr_of(&ws, &["layer-restore", "core"]);
+    assert!(err.contains("Restored core/conf.d/10-core.conf"), "{err}");
+    // A directory is no file to override, but the remap maps it.
+    for op in ["layer-override", "layer-whiteout"] {
+        let out = ws.jj(&ws.dir(), &[op, "platform"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(!err.contains("no repo path"), "{op}: {err}");
+    }
+    ws.assert_disk_is_remapped_view("product");
+}
+
+/// Stderr of a command that fails with a user error.
+fn error_of(ws: &Ws, args: &[&str]) -> String {
+    let out = ws.jj(&ws.dir(), args);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "jj {args:?}: {err}");
+    err
+}
+
+const PLATFORM_CONFIG: &str = "log: json\nworkers: 4\nport: 8080\n";
+
+#[test]
+fn layer_file_show_prints_the_view() {
+    let ws = Ws::new("product");
+    let show = |cwd: &Path, args: &[&str]| ws.ok(cwd, &[&["layer-file-show"][..], args].concat());
+    // The override of platform, the slot fill and the drop-in of product.
+    assert_eq!(show(&ws.dir(), &[CONFIG]), PLATFORM_CONFIG);
+    assert_eq!(
+        show(&ws.dir(), &["core/branding/logo.txt"]),
+        "product logo\n"
+    );
+    assert_eq!(
+        show(&ws.dir().join("core"), &["config.yaml"]),
+        PLATFORM_CONFIG
+    );
+    // A directory prints each file of the view in it.
+    assert_eq!(show(&ws.dir(), &["core/conf.d"]), "core=1\nproduct=1\n");
+    // A whited-out file is not in the view.
+    let err = error_of(&ws, &["layer-file-show", "core/legacy.txt"]);
+    assert!(
+        err.contains(
+            "core/legacy.txt is not in the view of layer product: layer product whites it out"
+        ),
+        "{err}"
+    );
+    let err = error_of(&ws, &["layer-file-show", "nope.txt"]);
+    assert!(
+        err.contains("No such path in the view of layer product: nope.txt"),
+        "{err}"
+    );
+    // An override of product shows its content; `-r` names the commit.
+    ws.ok(&ws.dir(), &["layer-override", CONFIG]);
+    ws.write(CONFIG, PRODUCT_CONFIG);
+    ws.ok(&ws.dir(), &["commit", "-m", "product override"]);
+    assert_eq!(
+        show(&ws.dir(), &["-r", "@-", CONFIG]),
+        format!("{PRODUCT_CONFIG}\n")
+    );
+    assert_eq!(show(&ws.dir(), &["-r", "@--", CONFIG]), PLATFORM_CONFIG);
+}
+
+#[test]
+fn remap_layer_file_show_takes_view_paths() {
+    let ws = Ws::remapped("product");
+    let show = |p: &str| ws.ok(&ws.dir(), &["layer-file-show", p]);
+    assert_eq!(show("main.txt"), "product main\n");
+    assert_eq!(show(CONFIG), PLATFORM_CONFIG);
+    let err = error_of(&ws, &["layer-file-show", "product/main.txt"]);
+    assert!(
+        err.contains("No such path in the view of layer product: product/main.txt"),
+        "{err}"
+    );
+    let err = error_of(&ws, &["layer-file-show", "core/legacy.txt"]);
+    assert!(err.contains("layer product whites it out"), "{err}");
+}
+
+#[test]
+fn layer_file_show_materializes_a_conflict() {
+    let ws = Ws::new("product");
+    let b = ws.conflict(&[(CONF_TREE, "product=A", "product=B")]);
+    // No check-out: the view of another commit.
+    let text = ws.ok(&ws.dir(), &["layer-file-show", "-r", &b, CONF]);
+    assert!(text.contains("<<<<<<<"), "{text}");
+    assert!(
+        text.contains("product=A") && text.contains("product=B"),
+        "{text}"
+    );
+    assert!(!text.contains(CONF_TREE), "{text}");
+}
+
+/// Commits in the full workspace, one after the other.
+fn commit_in_mono(ws: &Ws, commits: &[(&str, &str)]) {
+    let mono = ws.mono();
+    for (path, msg) in commits {
+        let p = mono.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "changed\n").unwrap();
+        ws.ok(&mono, &["commit", "-m", msg]);
+    }
+}
+
+const LOG_TEMPLATE: [&str; 3] = ["--no-graph", "-T", "description.first_line() ++ \"\\n\""];
+
+#[test]
+fn layer_log_takes_view_paths() {
+    let ws = Ws::new("product");
+    commit_in_mono(
+        &ws,
+        &[
+            ("product/main.txt", "touch main"),
+            (
+                "platform/.layer/tree/core/config.yaml",
+                "touch platform override",
+            ),
+            ("product/.layer/tree/core/config.yaml", "product override"),
+        ],
+    );
+    let log = |cwd: &Path, paths: &[&str]| {
+        let args = [&["layer-log"][..], &LOG_TEMPLATE, &["--"], paths].concat();
+        ws.ok(cwd, &args)
+    };
+    // The owner's file and each contribution of the closure for the path.
+    let config =
+        "product override\ntouch platform override\ncore: change port\nfixture: initial layers\n";
+    assert_eq!(log(&ws.dir(), &[CONFIG]), config);
+    assert_eq!(log(&ws.dir().join("core"), &["config.yaml"]), config);
+    assert_eq!(
+        log(&ws.dir(), &["product/main.txt"]),
+        "touch main\nfixture: initial layers\n"
+    );
+    let revset = ws.ok(&ws.dir(), &["layer-log", "--print-revset", "--", CONFIG]);
+    assert!(
+        revset.contains(&format!("root:\"{CONFIG}\""))
+            && revset.contains("root:\"platform/.layer/tree/core/config.yaml\"")
+            && revset.contains(&format!("root:\"{CONFIG_TREE}\"")),
+        "{revset}"
+    );
+}
+
+#[test]
+fn remap_layer_log_takes_view_paths() {
+    let ws = Ws::remapped("product");
+    commit_in_mono(&ws, &[("product/main.txt", "touch main")]);
+    let args = [&["layer-log"][..], &LOG_TEMPLATE, &["--", "main.txt"]].concat();
+    assert_eq!(
+        ws.ok(&ws.dir(), &args),
+        "touch main\nfixture: initial layers\n"
+    );
+    // An included layer keeps its paths.
+    let args = [&["layer-log"][..], &LOG_TEMPLATE, &["--", CONFIG]].concat();
+    assert_eq!(
+        ws.ok(&ws.dir(), &args),
+        "core: change port\nfixture: initial layers\n"
+    );
+}
+
+#[test]
+fn layer_diff_shows_renames_at_view_paths() {
+    let ws = Ws::new("product");
+    // A drop-in of product moves: the repo path is under `.layer/tree/`.
+    fs::rename(
+        ws.dir().join(CONF),
+        ws.dir().join("core/conf.d/30-product.conf"),
+    )
+    .unwrap();
+    let want = "R core/conf.d/{20-product.conf => 30-product.conf}\n";
+    assert_eq!(ws.ok(&ws.dir(), &["layer-diff", "--summary"]), want);
+    let git = ws.ok(&ws.dir(), &["layer-diff", "--git"]);
+    assert!(
+        git.contains(
+            "rename from core/conf.d/20-product.conf\nrename to core/conf.d/30-product.conf"
+        ),
+        "{git}"
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(status.contains(want), "{status}");
+}
+
+#[test]
+fn remap_layer_diff_shows_renames_at_view_paths() {
+    let ws = Ws::remapped("product");
+    fs::rename(ws.dir().join("main.txt"), ws.dir().join("main2.txt")).unwrap();
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary"]),
+        "R {main.txt => main2.txt}\n"
+    );
 }

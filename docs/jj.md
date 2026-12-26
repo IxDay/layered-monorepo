@@ -16,10 +16,10 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap] [--from <workspace>]`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap] [--from <workspace>]`, `layer-override`, `layer-whiteout`, `layer-rebase`, `layer-restore`, `layer-diff`, `layer-status`, `layer-file-show` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. Remap: `layer::remap::Remap` (`src/remap.rs`), also pure. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
-| Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 35 tests), `crates/jj-layer/tests/sequences.rs` (random command sequences against a layer workspace, checked after each step; `JJ_LAYER_SEQ_SEED=<n>` replays a case, `JJ_LAYER_SEQ_CASES=<n>` runs more). All run in `mise run ci`. |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 68 tests), `crates/jj-layer/tests/sequences.rs` (random command sequences against a layer workspace, checked after each step; `JJ_LAYER_SEQ_SEED=<n>` replays a case, `JJ_LAYER_SEQ_CASES=<n>` runs more). All run in `mise run ci`. |
 
 To repeat:
 
@@ -169,6 +169,7 @@ jj API surface used:
 | `workspace::Workspace::init_workspace_with_existing_repo` | `jj layer-add`. |
 | `jj_cli::cli_util::CliRunner` (`add_working_copy_factories`, `add_subcommand`) | The binary. |
 | `WorkspaceCommandHelper` (`parse_file_path`, `check_rewritable`, `start_transaction`), `MutableRepo::rewrite_commit`, `dyn WorkingCopy::downcast_ref` | `jj layer-override` and `jj layer-whiteout` (`crates/jj-layer/src/cmd.rs`). |
+| `MergedTree::merge` (3-way merge of three trees, with labels), `MergedTree::path_value` | `jj layer-rebase`: the text merge, and a conflict as a first-class value. |
 | `WorkspaceCommandHelper` (`parse_file_patterns`, `start_working_copy_mutation`, `maybe_snapshot`), `LockedWorkspace::finish`, `CommandHelper::string_args` | `jj layer-restore` and `jj layer-log`. |
 
 ## 5. Limits found
@@ -274,11 +275,17 @@ jj API surface used:
    (E1, E2, E4, E5, a second contribution of the same kind) are jj user
    errors (exit 1) and change nothing. Tests: `tests/model.rs`
    (`explicit_*`), `tests/cli.rs` (`whiteout_*`), and `crates/jj-layer/tests/e2e.rs`
-   (`layer_override_*`, `layer_whiteout_*`). The override copies the file
-   of the owner, not the file that the view shows: when a middle layer
-   overrides the path (for example `core/config.yaml`, overridden by
-   `platform`), the new override of `product` starts from the `core`
-   content.
+   (`layer_override_*`, `layer_whiteout_*`). Changed 2026-12-26: the
+   override copies what the view shows, not the file of the owner. When a
+   middle layer overrides the path (for example `core/config.yaml`,
+   overridden by `platform`), the new override of `product` starts from
+   the `platform` content, and its record has `from = "platform"` and the
+   blob of that content as `base`. Staleness follows `platform`, not
+   `core` (spec §4.4). The B6 write-back (a new file at a whited-out
+   path) writes the same kind of record. Records without `from` are old
+   records and keep their meaning. Tests:
+   `layer_override_copies_the_content_of_a_middle_override` (jj),
+   `override_of_a_middle_override_follows_the_middle_layer` (Git).
 4. **The layer is not in the operation log.** It is in `layer_state`, so a
    layer switch is not undoable. Sparse patterns v2 (patterns in the View)
    is not in jj 0.48.0. The `WorkingCopy` trait has no hook to store data
@@ -323,12 +330,55 @@ jj API surface used:
      `platform`) is refused as E1, with the same warning as other
      refusals; the file stays on disk and `jj layer-restore` removes it.
      A closure with the root layer `.` refuses the remap.
-   - **Limits.** jj commands that show commits (`jj diff`, `jj status`,
-     `jj file show`, `jj log <path>`, `jj layer-log`) use repo paths: the
-     commit is the full repo. A path argument of such a command is a repo
-     path (use `root-file:product/main.txt`), not a view path. The remap
-     cannot change after `layer-add`; make a new workspace instead.
-   Tests: `tests/remap.rs` (7 tests), `tests/model.rs`
+   - **View paths for changes: DONE (2026-12-26).** `jj layer-diff
+     [-r REV | --from A --to B] [<path>...]` diffs the view trees of two
+     commits (default: the parents of `@` against `@`). It takes the
+     format options of `jj diff` and renders with jj's own
+     `DiffRenderer`, so `--summary`, `--stat`, `--git`, `--color-words`
+     and diff tools work. An override edit shows at `core/config.yaml`,
+     not at `product/.layer/tree/core/config.yaml`; in a remapped
+     workspace an own file shows at `main.txt`. `jj layer-status` shows
+     the same summary for `@`, then the refused edits (disk differs from
+     the view of `@`) and the conflicts of the view, each under its own
+     heading. Path arguments are view paths. The view of `@` comes from
+     the working copy; other commits build their view from the closure
+     of the layer only (`read_tree`).
+   - **Directory paths.** A view path argument can be a directory. In a
+     remapped workspace, the directory of an included layer (`core`)
+     maps to itself, and the root maps to the own directory of the
+     layer. `jj layer-rebase .` rebases all contributions. A directory
+     that holds own files and an included layer (`lib` for an included
+     `lib/x`) has no repo path and stays an error.
+   - **File content at view paths: DONE (2026-12-26).** `jj
+     layer-file-show [-r REV] <path>...` prints the content of view paths
+     in the view of REV (default `@`), as `jj file show` does. An
+     override or slot fill shows its content. A whited-out file is an
+     error that names the layer of the whiteout. A conflict shows with
+     the conflict markers of `jj file show`. A directory prints each file
+     of the view in it. The command builds the view of REV with the same
+     code as `layer-diff`, so a remapped workspace takes remapped paths.
+   - **Renames in `layer-diff`: DONE (2026-12-26).** The jj-cli 0.48
+     `DiffRenderer` takes copy records for a diff of any two trees. The
+     records come only from the backend: `Store::get_copy_records` diffs
+     two commits (Git rename detection) and gives repo paths. So
+     `layer-diff` and `layer-status` get the records of the commits, as
+     `jj diff` does, and map each source and target to its view path:
+     the view of each commit maps the repo path of each visible file
+     (the owner's file or a `.layer/tree/` file) to its view path. A
+     record whose source or target is not visible in its view is
+     dropped. A moved drop-in shows as
+     `R core/conf.d/{20-product.conf => 30-product.conf}`. There is no
+     rename detection of our own: a move in the view that Git does not
+     detect as a rename in the repo (for example a contribution that
+     replaces an own file with a similar content) shows as a delete and
+     an add.
+   - **Limits.** The stock commands that show commits (`jj diff`, `jj
+     status`, `jj file show`, `jj log <path>`) still use repo paths: the
+     commit is the full repo. A path argument of such a command is a
+     repo path (use `root-file:product/main.txt`). Use the `layer-*`
+     commands for view paths. The remap cannot change after `layer-add`;
+     make a new workspace instead.
+   Tests: `tests/remap.rs` (8 tests), `tests/model.rs`
    (`josh_filter_remap_*`), `crates/jj-layer/tests/e2e.rs`
    (`remap_add_shows_own_files_at_the_root`,
    `remap_edits_land_at_repo_paths`,
@@ -336,7 +386,16 @@ jj API surface used:
    `remap_refuses_a_path_with_no_repo_path`,
    `remap_layer_override_and_whiteout_take_view_paths`,
    `remap_add_refuses_a_colliding_own_path`,
-   `state_file_without_remap_loads_as_no_remap`). The other e2e tests
+   `state_file_without_remap_loads_as_no_remap`,
+   `layer_diff_and_status_show_view_paths`,
+   `remap_layer_diff_shows_own_files_at_the_root`,
+   `layer_status_labels_a_conflicted_file`,
+   `remap_layer_commands_take_directory_paths`,
+   `layer_file_show_prints_the_view`,
+   `remap_layer_file_show_takes_view_paths`,
+   `layer_file_show_materializes_a_conflict`,
+   `layer_diff_shows_renames_at_view_paths`,
+   `remap_layer_diff_shows_renames_at_view_paths`). The other e2e tests
    run without remap and do not change.
 7. **Commits from other clients are not checked.** The working copy
    refuses E9 only for edits made through it. A push from a full checkout
@@ -352,8 +411,30 @@ jj API surface used:
    has no public API to run its log command (`commands::log` is
    private, and `CommandHelper` cannot take new arguments). So
    `layer-log` runs the same binary again as `jj log -r <revset>` with
-   the other arguments unchanged: templates, graph, paths and pager work
-   as in `jj log`. Alternative without the wrapper:
+   the other arguments unchanged: templates, graph and pager work as in
+   `jj log`.
+   - **View paths (2026-12-26).** `jj layer-log [jj log args...] --
+     <path>...` limits the log to the commits that change the content
+     of those view paths. The paths go after `--`, relative to the
+     current directory; `layer-log` does not pass them to `jj log`.
+     Each view path maps to its repo view path `T` with the map of the
+     workspace (identity, or the remap of §5 item 6). The content of
+     `T` in the view can come from the owner's file `T`, or from a
+     contribution file `<L>/.layer/tree/T` of any layer `L` in the
+     closure (an override, a slot fill or a drop-in). `Repo::
+     target_fileset` (`src/model.rs`) gives the union of these repo
+     paths; the revset is `files((<closure fileset>) & (<target
+     fileset>))`. For `core/config.yaml` in `product`:
+     `root:"core/config.yaml" | root:"core/.layer/tree/core/config.yaml"
+     | root:"platform/.layer/tree/core/config.yaml" | ...`. A directory
+     path matches the files under it. The map uses the tree of `@`: a
+     layer that a past commit had in the closure but `@` does not is
+     not in the set. A whiteout lives in `contrib.toml` only, so the
+     set does not have it. To see whiteout changes, give the
+     `contrib.toml` path: `jj layer-log -- product/.layer/contrib.toml`
+     (in a remapped `product` view: `.layer/contrib.toml`). The view
+     does not show that file, but the map still gives its repo path.
+   Alternative without the wrapper:
    `jj layer-log --print-revset` prints the revset; put it in a
    `revset-aliases` entry (for example `'layer()'`) and run
    `jj log -r 'layer()'`. The alias does not follow later changes of an
@@ -361,7 +442,52 @@ jj API surface used:
    (`closure_fileset_cuts_nested_layers`), `crates/jj-layer/tests/e2e.rs`
    (`layer_log_shows_only_commits_of_the_closure`: a commit in `core` and
    one in `platform/.layer/` show; a commit in `product` and one in the
-   nested `platform/web` do not).
+   nested `platform/web` do not; `layer_log_takes_view_paths`: the
+   commits that change an override of `platform` or `product` show for
+   `core/config.yaml`; `remap_layer_log_takes_view_paths`), and
+   `tests/model.rs`
+   (`target_fileset_adds_the_contribution_path_of_each_closure_layer`).
+9. **Rebase of a stale contribution from the view: DONE (2026-12-26).**
+   Before, a stale override (W1) could be rebased only with `layer
+   rebase` in a Git working tree. `jj layer-rebase [<path>...]
+   [--accept]` does it in a layer workspace (spec §4.4). The paths are
+   view paths, relative to the current directory; in a remapped
+   workspace they map to repo paths as for `layer-override`. No path
+   means all stale contributions of the layer. The command snapshots,
+   then rewrites `@` in one transaction (`jj undo` reverts it), and the
+   working copy shows the new view.
+   - **One plan.** `layer::rebase::plan` (`src/rebase.rs`) is pure and
+     shared with `layer rebase`. For each stale contribution it gives one
+     action and the new record: `Source` (same blob from another layer:
+     only `from` changes), `Merge` (base, lower and override blobs) or
+     `Accept` (a whiteout with `--accept`: only the record changes). A
+     stale whiteout without `--accept`, and an override when a layer
+     below whites out the path, give W1 and no change. Each client does
+     the merge itself.
+   - **Merge.** `layer rebase` keeps `git merge-file` and writes the
+     markers into the file. `jj layer-rebase` merges three trees with
+     `MergedTree::merge`: `@` with the new records (label `override`),
+     `@` with the base blob at the override path (`base`), and `@` with
+     the lower content there (`lower content`). Only the override paths
+     differ, so jj merges only them. A text merge that resolves gives a
+     normal file. A merge that does not resolve stays a jj conflict in
+     the commit, not a file with markers. The view shows it with markers
+     (item 2), `jj resolve --list` lists it, and an edit of the view file
+     resolves it at the repo path. The record already follows the new
+     lower content, so the resolved override is not stale.
+   - **Refusals.** User errors (exit 1), with no change: a path that is
+     not an override or whiteout of the layer, a conflicted override or
+     lower file, a conflicted `contrib.toml` in the closure
+     (`check_metadata`), and a commit that cannot be rewritten. W1 for a
+     skipped contribution is a jj warning (exit 0), as jj does for a
+     rebase with conflicts.
+   Tests: `tests/model.rs` (`rebase_*`), `tests/cli.rs`
+   (`rebase_refreshes_a_stale_whiteout_only_with_accept`), and
+   `crates/jj-layer/tests/e2e.rs`
+   (`layer_rebase_merges_a_middle_layer_change`,
+   `layer_rebase_conflict_is_a_jj_conflict_and_resolves_in_the_view`,
+   `remap_layer_rebase_takes_view_paths`,
+   `layer_rebase_refreshes_a_stale_whiteout_only_with_accept`).
 
 ## 6. Recommendation for the rest of Phase 3
 
@@ -372,7 +498,7 @@ jj API surface used:
   (limit 3)~~, ~~`jj layer-restore` (limit 1)~~, ~~conflicted trees
   (limit 2)~~ and ~~a timing on the large synthetic repo (limit 5)~~
   done 2026-12-26, and ~~the incremental view (limit 5, §7.5)~~ done
-  2026-12-26.
+  2026-12-26, and ~~`jj layer-rebase` (limit 9)~~ done 2026-12-26.
 - Ask jj maintainers for a "refused path" reason in `UntrackedReason`
   with a message, so jj-cli prints the warning itself (limit 1). This is
   a nice-to-have: the current warning works with jj 0.48.

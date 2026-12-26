@@ -3,8 +3,11 @@
 //! - `layer-override`, `layer-whiteout`: rewrite `@` with the plan of
 //!   `layer::explicit` (spec §4.5), as `layer override` and `layer
 //!   whiteout` do in a Git working tree.
+//! - `layer-rebase`: rewrite `@` with the plan of `layer::rebase` (spec
+//!   §4.4); a text conflict stays a jj conflict.
 //! - `layer-restore`: write the view over refused edits.
-//! - `layer-log`: `jj log` limited to the closure of the layer.
+//! - `layer-log`: `jj log` limited to the closure of the layer, or to
+//!   view paths.
 
 use std::fs;
 use std::io::Write as _;
@@ -15,7 +18,9 @@ use futures::{AsyncReadExt as _, StreamExt as _};
 use jj_cli::cli_util::{CommandHelper, WorkspaceCommandHelper};
 use jj_cli::command_error::{CommandError, user_error};
 use jj_cli::ui::Ui;
-use jj_lib::backend::{CopyId, TreeValue};
+use jj_lib::backend::{CopyId, FileId, TreeValue};
+use jj_lib::merge::Merge;
+use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
@@ -23,15 +28,16 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::store::Store;
 use layer::explicit::{self, Op};
 use layer::model::Blobs as _;
+use layer::rebase;
 
 use crate::wc::{LayerWorkingCopy, check_metadata, load_repo, path_map, read_tree, repo_path};
 
-fn user(e: impl ToString) -> CommandError {
+pub(crate) fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
 }
 
 /// The layer working copy of the workspace.
-fn layer_wc(ws: &WorkspaceCommandHelper) -> Result<&LayerWorkingCopy, CommandError> {
+pub(crate) fn layer_wc(ws: &WorkspaceCommandHelper) -> Result<&LayerWorkingCopy, CommandError> {
     ws.working_copy()
         .downcast_ref::<LayerWorkingCopy>()
         .ok_or_else(|| user("not a layer workspace: create one with `jj layer-add`"))
@@ -141,7 +147,8 @@ async fn write_disk(
 pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandError> {
     // No snapshot here: the `jj log` child takes it.
     let ws = command.workspace_helper_no_snapshot(ui).await?;
-    let layer = layer_wc(&ws)?.layer().to_string();
+    let wc = layer_wc(&ws)?;
+    let (layer, remap) = (wc.layer().to_string(), wc.remap());
     let commit = ws
         .get_wc_commit()
         .await?
@@ -151,9 +158,22 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
     }
-    let files = format!("files({})", repo.closure_fileset(&layer));
+    let (mut args, at, revs, paths, print) = split_log_args(command.string_args())?;
+    let closure = repo.closure_fileset(&layer);
+    let files = if paths.is_empty() {
+        format!("files({closure})")
+    } else {
+        // View paths: their repo view paths in the tree of `@`.
+        let map = path_map(&repo, &layer, remap).map_err(user)?;
+        let mut targets = Vec::new();
+        for p in &paths {
+            let view = ws.parse_file_path(p)?;
+            targets.push(map.to_repo(view.as_internal_file_string()).map_err(user)?);
+        }
+        let fileset = repo.target_fileset(&layer, &targets);
+        format!("files(({closure}) & ({fileset}))")
+    };
 
-    let (mut args, at, revs, print) = split_log_args(command.string_args())?;
     let revset = if revs.is_empty() {
         files
     } else {
@@ -163,7 +183,6 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
         writeln!(ui.stdout(), "{revset}")?;
         return Ok(());
     }
-    // Right after `log`: a `--` later makes the rest file paths.
     args.splice(at + 1..at + 1, ["-r".to_string(), revset]);
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(args)
@@ -175,14 +194,16 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
     Ok(())
 }
 
-/// `jj log` arguments, index of `log` in them, `-r` revsets, `--print-revset`.
-type LogArgs = (Vec<String>, usize, Vec<String>, bool);
+/// `jj log` arguments, index of `log` in them, `-r` revsets, view paths
+/// (after `--`), `--print-revset`.
+type LogArgs = (Vec<String>, usize, Vec<String>, Vec<String>, bool);
 
 /// Split the full command line (after alias expansion). Global arguments
 /// stay where they are; `layer-log` becomes `log`.
 fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
     let mut args = Vec::new();
     let mut revs = Vec::new();
+    let mut paths = Vec::new();
     let mut print = false;
     let mut at = None;
     let mut it = argv.iter().skip(1);
@@ -195,8 +216,7 @@ fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
                 args.push(a.clone());
             }
         } else if a == "--" {
-            args.push(a.clone());
-            args.extend(it.by_ref().cloned());
+            paths.extend(it.by_ref().cloned());
         } else if a == "--print-revset" {
             print = true;
         } else if a == "-r" || a == "--revisions" {
@@ -213,7 +233,7 @@ fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
         }
     }
     let at = at.ok_or_else(|| user("no layer-log in the command line"))?;
-    Ok((args, at, revs, print))
+    Ok((args, at, revs, paths, print))
 }
 
 /// `path` is a view path (relative to the current directory) of the
@@ -250,9 +270,9 @@ pub async fn explicit(
     let plan = explicit::plan(&repo, &layer, &target, op).map_err(user)?;
 
     let mut builder = MergedTreeBuilder::new(tree.clone());
-    // Same tree value as the lower file: blob and executable bit.
+    // Same tree value as the lower content: blob and executable bit.
     let content = match &plan.content {
-        Some(_) => Some(rt.values.get(&target).cloned().ok_or_else(|| {
+        Some(_) => Some(rt.values.get(&plan.lower.path).cloned().ok_or_else(|| {
             user(format!(
                 "{target} has a conflict: resolve the conflict first, then override it"
             ))
@@ -299,5 +319,153 @@ pub async fn explicit(
         &file
     };
     writeln!(ui.status(), "{}\t{target}\t{shown}", plan.kind)?;
+    Ok(())
+}
+
+/// Conflict labels of the trees that `layer-rebase` merges.
+const REBASE_LABELS: [&str; 3] = ["override", "base", "lower content"];
+
+/// `jj layer-rebase [<path>...]`: rebase the stale overrides (and, with
+/// `accept`, whiteouts) of the layer in `@`, in one transaction, with the
+/// plan of `layer::rebase` (spec §4.4). Paths are view paths. A text
+/// merge that does not resolve stays a jj conflict in the commit.
+pub async fn rebase(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    paths: &[String],
+    accept: bool,
+) -> Result<(), CommandError> {
+    let mut ws = command.workspace_helper(ui).await?;
+    let wc = layer_wc(&ws)?;
+    let (layer, remap) = (wc.layer().to_string(), wc.remap());
+    let commit = ws
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user("this workspace has no working-copy commit"))?;
+    ws.check_rewritable([commit.id()]).await?;
+
+    let tree = commit.tree();
+    let mut rt = read_tree(&tree, &layer).await.map_err(user)?;
+    let repo = load_repo(&mut rt).map_err(user)?;
+    if !repo.layers.contains_key(&layer) {
+        return Err(user(format!("@ has no layer {layer}")));
+    }
+    check_metadata(&repo, &rt, &layer).map_err(user)?;
+    let map = path_map(&repo, &layer, remap).map_err(user)?;
+    let mut targets = Vec::new();
+    for p in paths {
+        let view = ws.parse_file_path(p)?;
+        // The root of the view holds all contributions.
+        if view.is_root() {
+            targets.clear();
+            break;
+        }
+        targets.push(map.to_repo(view.as_internal_file_string()).map_err(user)?);
+    }
+    let plan = rebase::plan(&repo, &layer, &targets, accept).map_err(user)?;
+    for d in &plan.skipped {
+        writeln!(ui.warning_default(), "{d}")?;
+    }
+    if plan.steps.is_empty() {
+        writeln!(ui.status(), "Nothing to rebase.")?;
+        return Ok(());
+    }
+
+    // `ours`: `@` with the new records. For each merge, `base` and
+    // `lower` put the base and the lower content at the override path.
+    let store = tree.store().clone();
+    let file = plan.contrib_file();
+    let old = match rt.values.get(&file) {
+        Some(TreeValue::File { id, .. }) => rt.read(&id.hex()).map_err(user)?,
+        _ => return Err(user(format!("{file} is missing"))),
+    };
+    let rp = repo_path(&file).map_err(user)?;
+    let bytes = plan.rewrite_contrib(&old).map_err(user)?;
+    let id = store.write_file(&rp, &mut bytes.as_slice()).await?;
+    let mut ours = MergedTreeBuilder::new(tree.clone());
+    ours.set_or_remove(
+        rp,
+        Some(TreeValue::File {
+            id,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        }),
+    );
+    let ours = ours.write_tree().await?;
+    let mut base = MergedTreeBuilder::new(tree.clone());
+    let mut lower = MergedTreeBuilder::new(tree.clone());
+    let mut merges = 0;
+    for step in &plan.steps {
+        let rebase::Action::Merge {
+            base: base_id,
+            lower_path,
+            ..
+        } = &step.action
+        else {
+            continue;
+        };
+        let conflicted =
+            |p: &str| user(format!("{p} has a conflict: resolve it first, then rebase"));
+        let Some(TreeValue::File { executable, .. }) = rt.values.get(&step.tree) else {
+            return Err(conflicted(&step.target));
+        };
+        let lower_value = rt
+            .values
+            .get(lower_path)
+            .cloned()
+            .ok_or_else(|| conflicted(lower_path))?;
+        let base_value = TreeValue::File {
+            id: FileId::try_from_hex(base_id)
+                .ok_or_else(|| user(format!("{file}: bad base {base_id}")))?,
+            executable: *executable,
+            copy_id: CopyId::placeholder(),
+        };
+        let p = repo_path(&step.tree).map_err(user)?;
+        base.set_or_remove(p.clone(), Some(base_value));
+        lower.set_or_remove(p, Some(lower_value));
+        merges += 1;
+    }
+    let new_tree = if merges == 0 {
+        ours
+    } else {
+        let [o, b, l] = REBASE_LABELS.map(String::from);
+        MergedTree::merge(Merge::from_vec(vec![
+            (ours, o),
+            (base.write_tree().await?, b),
+            (lower.write_tree().await?, l),
+        ]))
+        .await?
+    };
+
+    let mut tx = ws.start_transaction();
+    tx.repo_mut()
+        .rewrite_commit(&commit)
+        .await
+        .set_tree(new_tree.clone())
+        .write()
+        .await?;
+    tx.repo_mut().rebase_descendants().await?;
+    let what = if targets.is_empty() {
+        layer.clone()
+    } else {
+        targets.join(" ")
+    };
+    tx.finish(ui, format!("layer-rebase {what}")).await?;
+    for step in &plan.steps {
+        let conflict = match step.action {
+            rebase::Action::Merge { .. } => {
+                let p = repo_path(&step.tree).map_err(user)?;
+                !new_tree.path_value(&p).await?.is_resolved()
+            }
+            _ => false,
+        };
+        let line = step.report(&layer, conflict);
+        if conflict {
+            let view = map.to_view(&step.target).map_err(user)?;
+            writeln!(ui.status(), "{line}: resolve the conflict at {view}")?;
+        } else {
+            writeln!(ui.status(), "{line}")?;
+        }
+    }
     Ok(())
 }

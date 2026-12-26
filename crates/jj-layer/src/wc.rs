@@ -423,14 +423,10 @@ pub(crate) async fn view_tree(
     layer: &str,
     remap: bool,
 ) -> Result<MergedTree, BoxError> {
-    let mut rt = read_tree(tree, layer).await?;
-    let repo = load_repo(&mut rt)?;
-    check_metadata(&repo, &rt, layer)?;
-    let map = path_map(&repo, layer, remap)?;
-    let view = repo.view(layer, &mut Vec::new());
+    let (rt, sources) = view_sources(tree, layer, remap).await?;
     let store = tree.store();
     // A commit without the layer (`jj new root()`) has an empty view.
-    if view.is_empty() {
+    if sources.is_empty() {
         return Ok(store.empty_merged_tree());
     }
     // The base has the terms and labels of the repo tree, so that its
@@ -438,19 +434,38 @@ pub(crate) async fn view_tree(
     let empty = Merge::repeated(store.empty_tree_id().clone(), tree.tree_ids().num_sides());
     let base = MergedTree::new(store.clone(), empty, tree.labels().clone());
     let mut builder = MergedTreeBuilder::new(base);
-    for (path, e) in view {
-        let src = match e.kind {
-            Kind::Own => path.clone(),
-            _ => tree_path(&e.source, &path),
-        };
+    for (src, shown) in sources {
         let value = match rt.conflicts.get(&src) {
             Some(conflict) => conflict.clone(),
             None => Merge::resolved(Some(rt.values[&src].clone())),
         };
-        let shown = map.to_view(&path).map_err(|e| other(e.to_string()))?;
         set_value(&mut builder, repo_path(&shown)?, value)?;
     }
     Ok(builder.write_tree().await?)
+}
+
+/// The view of `layer` for a repo tree, as a map from the repo path of
+/// each visible file (the owner's file or a `.layer/tree/` file) to its
+/// view path. With `remap`, each view path is mapped; a collision fails.
+pub(crate) async fn view_sources(
+    tree: &MergedTree,
+    layer: &str,
+    remap: bool,
+) -> Result<(RepoTree, BTreeMap<String, String>), BoxError> {
+    let mut rt = read_tree(tree, layer).await?;
+    let repo = load_repo(&mut rt)?;
+    check_metadata(&repo, &rt, layer)?;
+    let map = path_map(&repo, layer, remap)?;
+    let mut sources = BTreeMap::new();
+    for (path, e) in repo.view(layer, &mut Vec::new()) {
+        let src = match e.kind {
+            Kind::Own => path.clone(),
+            _ => tree_path(&e.source, &path),
+        };
+        let shown = map.to_view(&path).map_err(|e| other(e.to_string()))?;
+        sources.insert(src, shown);
+    }
+    Ok((rt, sources))
 }
 
 /// Whether the repo tree has a layer with this ID.
@@ -823,6 +838,12 @@ impl LayerWorkingCopy {
     /// Tree on disk at the last snapshot.
     pub(crate) fn disk(&self) -> &MergedTree {
         self.tree_state.current_tree()
+    }
+
+    /// The view of `tree` if `tree` is the repo tree of the last check-out
+    /// or snapshot. Saves a rebuild of the view.
+    pub(crate) fn view_of(&self, tree: &MergedTree) -> Option<&MergedTree> {
+        self.exact_view().filter(|_| same(&self.repo_tree, tree))
     }
 
     /// The view if it is exact: a state file from before the `view` field

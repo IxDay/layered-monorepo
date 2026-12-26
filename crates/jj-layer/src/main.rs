@@ -4,11 +4,13 @@
 mod clone;
 mod cmd;
 mod par_checkout;
+mod view;
 mod wc;
 
 use jj_cli::cli_util::CliRunner;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::{CommandError, user_error};
+use jj_cli::diff_util::DiffFormatArgs;
 use jj_cli::ui::Ui;
 use jj_lib::workspace::{WorkingCopyFactories, Workspace};
 use layer::explicit::Op;
@@ -50,6 +52,20 @@ enum LayerCommand {
         /// View path of the file
         path: String,
     },
+    /// 3-way merge each stale override of the current layer, in the
+    /// working-copy commit (spec §4.4)
+    ///
+    /// A text merge that does not resolve becomes a jj conflict in the
+    /// commit; the view shows it with conflict markers. A stale whiteout
+    /// changes only with --accept.
+    LayerRebase {
+        /// View paths of the contributions to rebase. Default: all
+        paths: Vec<String>,
+        /// Also refresh the record of each stale whiteout. Review the
+        /// change of the lower content first
+        #[arg(long)]
+        accept: bool,
+    },
     /// Write the view of the working-copy commit over refused edits
     ///
     /// `jj restore` does nothing at a refused edit: the commit has no
@@ -59,10 +75,55 @@ enum LayerCommand {
         /// View paths to restore. Default: all refused edits
         paths: Vec<String>,
     },
+    /// Show the diff between the views of two commits, at view paths
+    ///
+    /// `jj diff` shows repo paths: a commit is the full repo. This command
+    /// diffs the layer views of the commits instead. Default: the view of
+    /// `@-` against the view of `@`.
+    LayerDiff {
+        /// Show the changes of this revision against its parents
+        #[arg(long, short, conflicts_with_all = ["from", "to"])]
+        revision: Option<String>,
+        /// Show the changes from this revision (default: `@`)
+        #[arg(long)]
+        from: Option<String>,
+        /// Show the changes to this revision (default: `@`)
+        #[arg(long)]
+        to: Option<String>,
+        /// View paths to diff
+        paths: Vec<String>,
+        #[command(flatten)]
+        format: DiffFormatArgs,
+    },
+    /// Show the changes of the working-copy commit in the view, at view
+    /// paths
+    ///
+    /// Also shows refused edits (on disk, not in `@`) and the conflicts of
+    /// the view.
+    LayerStatus {
+        /// View paths to show
+        paths: Vec<String>,
+    },
+    /// Print the content of view paths in the view of a revision
+    ///
+    /// `jj file show` takes repo paths: a commit is the full repo. This
+    /// command shows the view of the layer: an override shows its content,
+    /// a whited-out file is not in the view, and a conflict shows with
+    /// markers.
+    LayerFileShow {
+        /// The revision to show the view of (default: `@`)
+        #[arg(long, short)]
+        revision: Option<String>,
+        /// View paths to print
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
     /// Show `jj log` for the commits that touch the closure of the layer
     ///
     /// The revset is `files(<closure>)`, intersected with `-r` if given.
-    /// Other arguments go to `jj log`.
+    /// View paths after `--` limit the log to the commits that change
+    /// them: the owner's file and each contribution file of the closure
+    /// for that path. Other arguments go to `jj log`.
     LayerLog {
         /// Print the revset and exit, for example for a `revset-aliases`
         /// entry
@@ -91,7 +152,21 @@ async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<
         LayerCommand::LayerWhiteout { path } => {
             cmd::explicit(ui, command, &path, Op::Whiteout).await
         }
+        LayerCommand::LayerRebase { paths, accept } => {
+            cmd::rebase(ui, command, &paths, accept).await
+        }
         LayerCommand::LayerRestore { paths } => cmd::restore(ui, command, &paths).await,
+        LayerCommand::LayerDiff {
+            revision,
+            from,
+            to,
+            paths,
+            format,
+        } => view::diff(ui, command, revision, from, to, &paths, &format).await,
+        LayerCommand::LayerStatus { paths } => view::status(ui, command, &paths).await,
+        LayerCommand::LayerFileShow { revision, paths } => {
+            view::file_show(ui, command, revision, &paths).await
+        }
         // `cmd::log` reads the raw arguments, so `jj log` gets them as typed.
         LayerCommand::LayerLog { .. } => cmd::log(ui, command).await,
     }

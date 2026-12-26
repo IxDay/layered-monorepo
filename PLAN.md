@@ -156,6 +156,12 @@ Status 2026-12-26: explicit override and whiteout everywhere (spec §4.5):
 `jj layer-whiteout <path>` in a layer workspace. One shared plan
 (`src/explicit.rs`) for all four commands. See `docs/jj.md` §5, item 3.
 
+Status 2026-12-26: an explicit override copies what the view shows, not
+the file of the owner (spec §4.5). The record names the layer that gave
+the content (`from`) and its blob (`base`), so staleness and
+`layer rebase` follow the visible chain (spec §4.4). Old records
+without `from` keep their meaning.
+
 Status 2026-12-26: conflicted commits work in a layer workspace. A
 conflicted file or contribution shows at its view path as a jj conflict
 with markers; its resolution goes back to the repo path. A conflicted
@@ -176,6 +182,29 @@ layer at the root, and each included layer at its layer ID.
 pure map (`src/remap.rs`) serves the view, the write-back, the refusals
 and `jj layer-override`/`layer-whiteout`. Collisions and paths with no
 repo path are errors. See `docs/jj.md` §5, item 6.
+
+Status 2026-12-26: `jj layer-rebase [<path>...] [--accept]` rebases
+stale contributions from a layer workspace, in one transaction. One pure
+plan (`src/rebase.rs`) for it and `layer rebase`. A text conflict is a
+jj conflict in the commit, shown with markers in the view. A stale
+whiteout changes only with `--accept`: the rebase refreshes its record
+and the view stays the same (spec §4.4). See `docs/jj.md` §5, item 9.
+
+Status 2026-12-26: `jj layer-diff` and `jj layer-status` show the
+changes of commits at view paths. They diff the view trees of the
+commits with the stock jj diff renderer (`--summary`, `--stat`, `--git`,
+`--color-words`, tools). `jj layer-status` also lists refused edits and
+the conflicts of the view. In a remapped workspace, the directory of an
+included layer (for example `core`) is now a valid path argument. See
+`docs/jj.md` §5, item 6.
+
+Status 2026-12-26: `jj layer-file-show [-r REV] <path>...` prints the
+content of view paths in the view of a commit (overrides, whiteouts,
+conflicts with markers, remap). `jj layer-log -- <path>...` takes view
+paths: each maps to the owner's file and the `.layer/tree/` file of each
+closure layer for that path. `jj layer-diff` and `jj layer-status` show
+renames: the Git copy records of the commits, mapped to view paths. See
+`docs/jj.md` §5, items 6 and 8.
 
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
