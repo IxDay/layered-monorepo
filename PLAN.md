@@ -221,6 +221,13 @@ switches.
    plain Git checkout need it (it cannot remap)?
 3. Must some layers be secret? A secret layer needs server-side read ACLs,
    and a Phase-1 sparse checkout does not hide anything.
+   Design (2026-12-26): `docs/secret-layers.md`. One history cannot hide
+   names from a user who has the real commits. Proposal: a gate with an
+   exact-filter allowlist in front of josh-proxy, a pre-receive rule that
+   a restricted push keeps hidden content, and no public layer may
+   include a secret layer. Known leak: messages of cross-layer commits.
+   Next: a prototype with go/no-go tests (§7.3 there). Open: questions
+   in §8 there.
 4. Target scale: number of files, commits per day, developers. This decides
    whether Phase 4 is ever needed.
 5. Git compatibility: must GitHub and plain `git` keep working? If yes,
