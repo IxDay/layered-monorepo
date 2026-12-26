@@ -16,10 +16,10 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and one command. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add`, `layer-override` and `layer-whiteout`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
-| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 12 tests). Both run in `mise run ci`. |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 16 tests). Both run in `mise run ci`. |
 
 To repeat:
 
@@ -60,11 +60,11 @@ S is allowed: spec §3.3 lets a commit change the own files and the
 Decision on explicit copy-on-write (spec §2): an edit never creates an
 override. An edit of a writable lower file goes to that file, as the spec
 says. An edit of a read-only file is refused. To fork a read-only file,
-use `layer override` (§5, item 3). Decision (Max, 2026-12-09): a delete of
-a read-only file is refused (E9), the same as an edit. A delete never
-creates a whiteout. To hide a lower file on purpose, use a future
-`layer whiteout <path>` or `jj layer-whiteout` command (§5, item 3). A
-delete of a file of a writable lower layer deletes that file.
+use `jj layer-override <path>` (§5, item 3). Decision (Max, 2026-12-09): a
+delete of a read-only file is refused (E9), the same as an edit. A delete
+never creates a whiteout. To hide a lower file on purpose, use
+`jj layer-whiteout <path>` (§5, item 3). A delete of a file of a writable
+lower layer deletes that file.
 
 `sealed` limits contributions only (spec §2). The owner, or a layer for
 which the owner is writable, edits or deletes a sealed file in place
@@ -161,6 +161,7 @@ jj API surface used:
 | `lock::FileLock` | Working-copy lock, as in `LocalWorkingCopy`. |
 | `workspace::Workspace::init_workspace_with_existing_repo` | `jj layer-add`. |
 | `jj_cli::cli_util::CliRunner` (`add_working_copy_factories`, `add_subcommand`) | The binary. |
+| `WorkspaceCommandHelper` (`parse_file_path`, `check_rewritable`, `start_transaction`), `MutableRepo::rewrite_commit`, `dyn WorkingCopy::downcast_ref` | `jj layer-override` and `jj layer-whiteout` (`crates/jj-layer/src/cmd.rs`). |
 
 ## 5. Limits found
 
@@ -178,12 +179,23 @@ jj API surface used:
    tree values. The API does not block this: `MergedTree` gives per-path
    merge values, so the view of a conflicted tree can map each term. The
    `layer` model must then work on merge values, not on blob IDs.
-3. **No explicit override or whiteout from the view.** The view hides
-   `.layer/`, so a user cannot fork or hide a read-only file there. Next
-   step: `jj layer-override <path>` and `jj layer-whiteout <path>` (and
-   `layer whiteout <path>` for plain Git), commands that rewrite `@` in a
-   transaction. The API allows them (`add_subcommand`, as `layer-add`
-   does). Not built in this spike.
+3. **Explicit override and whiteout from the view: DONE (2026-12-26).**
+   The view hides `.layer/`, so a user cannot fork or hide a read-only
+   file with an edit. `jj layer-override <path>` and
+   `jj layer-whiteout <path>` do it on purpose (spec §4.5). The path is a
+   view path, relative to the current directory. Each command snapshots,
+   rewrites `@` in one transaction (undoable with `jj undo`), and the
+   working copy then shows the new view. `layer override` and
+   `layer whiteout` do the same in a plain Git working tree. All four use
+   one pure plan, `layer::explicit::plan` (`src/explicit.rs`). Refusals
+   (E1, E2, E4, E5, a second contribution of the same kind) are jj user
+   errors (exit 1) and change nothing. Tests: `tests/model.rs`
+   (`explicit_*`), `tests/cli.rs` (`whiteout_*`), and `crates/jj-layer/tests/e2e.rs`
+   (`layer_override_*`, `layer_whiteout_*`). The override copies the file
+   of the owner, not the file that the view shows: when a middle layer
+   overrides the path (for example `core/config.yaml`, overridden by
+   `platform`), the new override of `product` starts from the `core`
+   content.
 4. **The layer is not in the operation log.** It is in `layer_state`, so a
    layer switch is not undoable. Sparse patterns v2 (patterns in the View)
    is not in jj 0.48.0. The `WorkingCopy` trait has no hook to store data
@@ -206,8 +218,8 @@ jj API surface used:
 - Keep this design: full-repo commits, a view-only working copy, and the
   pure `write_back` shared by all clients (a future VFS, or a `layer`
   command for plain Git).
-- Next, in this order: `jj layer-override` and `jj layer-whiteout` (limit 3), a user-facing
-  refusal (limit 1, ask jj maintainers for a `SnapshotError` user variant
+- Next, in this order: ~~`jj layer-override` and `jj layer-whiteout`
+  (limit 3)~~ done 2026-12-26, a user-facing refusal (limit 1, ask jj maintainers for a `SnapshotError` user variant
   or a "refused path" stat), conflicted trees (limit 2), and a timing on
   the large synthetic repo (limit 5).
 - Talk to jj maintainers about sparse patterns v2 (limit 4). A layer

@@ -42,6 +42,12 @@ pub struct ContribToml {
     pub whiteouts: Vec<Record>,
 }
 
+impl ContribToml {
+    pub fn is_empty(&self) -> bool {
+        self.overrides.is_empty() && self.whiteouts.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {

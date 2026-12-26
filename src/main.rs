@@ -8,8 +8,9 @@ use std::rc::Rc;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+use layer::explicit::{self, Op};
 use layer::git::Git;
-use layer::model::{Blobs, ContribToml, Kind, Record, Repo, is_reserved, layer_file_id, prefix};
+use layer::model::{Blobs, ContribToml, Kind, Repo, is_reserved, layer_file_id, prefix};
 
 /// Layered monorepo tool. Spec: spec/layers.md.
 #[derive(Parser)]
@@ -43,6 +44,12 @@ enum Cmd {
     Setup { layer: String },
     /// Copy a lower file into the current layer as an override.
     Override {
+        path: String,
+        #[arg(long)]
+        layer: Option<String>,
+    },
+    /// Hide a lower file in the view of the current layer (spec §4.5).
+    Whiteout {
         path: String,
         #[arg(long)]
         layer: Option<String>,
@@ -156,13 +163,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{layer}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Override { path, layer } => {
-            let layer = current(&git, layer)?;
-            let (repo, mut blobs) = load(&git, &cli.rev, true)?;
-            known(&repo, &layer)?;
-            override_path(&git, &repo, &mut blobs, &layer, &path)?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::Override { path, layer } => contribute(&git, &cli.rev, layer, &path, Op::Override),
+        Cmd::Whiteout { path, layer } => contribute(&git, &cli.rev, layer, &path, Op::Whiteout),
         Cmd::Rebase { layer } => {
             let layer = current(&git, layer)?;
             let (repo, mut blobs) = load(&git, &cli.rev, true)?;
@@ -583,42 +585,39 @@ fn write_contrib(path: &Path, contrib: &ContribToml) -> Result<()> {
     Ok(())
 }
 
-fn override_path(
-    git: &Git,
-    repo: &Repo,
-    blobs: &mut impl Blobs,
-    layer: &str,
-    path: &str,
-) -> Result<()> {
-    let owner = repo
-        .target_owner(layer, path)
-        .map_err(|d| anyhow::anyhow!("{d}"))?;
-    let Some(lower) = repo.files.get(path) else {
-        bail!("{path} does not exist at {owner}; to add a file use a drop-in directory");
+/// `layer override` and `layer whiteout`: apply the shared plan to the
+/// working tree. The base comes from `rev`; `contrib.toml` from the disk.
+fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -> Result<ExitCode> {
+    let layer = current(git, layer)?;
+    let (repo, mut blobs) = load(git, rev, true)?;
+    known(&repo, &layer)?;
+    let plan = explicit::plan(&repo, &layer, path, op)?;
+    let dest = git.dir().join(&plan.tree);
+    match &plan.content {
+        Some(oid) => {
+            fs::create_dir_all(dest.parent().unwrap())?;
+            fs::write(&dest, blobs.read(oid)?)?;
+        }
+        None if dest.exists() => fs::remove_file(&dest)?,
+        None => {}
+    }
+    let file = git.dir().join(plan.contrib_file());
+    let old = match fs::read(&file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
     };
-    if repo.layers[layer].contribs.iter().any(|c| c.target == path) {
-        bail!("{layer} already contributes {path}");
+    match plan.rewrite_contrib(old.as_deref())? {
+        Some(bytes) => {
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(&file, bytes)?;
+        }
+        None if old.is_some() => fs::remove_file(&file)?,
+        None => {}
     }
-    let dest = git
-        .dir()
-        .join(format!("{}.layer/tree/{path}", prefix(layer)));
-    fs::create_dir_all(dest.parent().unwrap())?;
-    fs::write(&dest, blobs.read(lower)?)?;
-
-    if repo.layers[&owner].cfg.slots.iter().any(|s| s == path) {
-        println!("slot\t{path}\t{}", dest.display());
-        return Ok(());
-    }
-    let file = contrib_path(git, layer);
-    let mut contrib = read_contrib(&file)?;
-    contrib.overrides.retain(|r| r.path != path);
-    contrib.overrides.push(Record {
-        path: path.to_string(),
-        base: lower.clone(),
-    });
-    write_contrib(&file, &contrib)?;
-    println!("override\t{path}\t{}", dest.display());
-    Ok(())
+    let shown = if plan.content.is_some() { &dest } else { &file };
+    println!("{}\t{path}\t{}", plan.kind, shown.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn rebase(git: &Git, repo: &Repo, blobs: &mut impl Blobs, layer: &str) -> Result<ExitCode> {

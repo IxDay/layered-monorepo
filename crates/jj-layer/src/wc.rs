@@ -33,7 +33,7 @@ use jj_lib::working_copy::{
 use layer::model::{Blobs, Kind, Repo};
 use layer::writeback::{Change, RepoChange, tree_path, write_back};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn err(message: impl Into<String>, e: impl Into<BoxError>) -> WorkingCopyStateError {
     WorkingCopyStateError {
@@ -94,8 +94,8 @@ impl LayerState {
 
 /// Repo paths and values of a resolved repo tree, plus the blobs that the
 /// layer model reads.
-struct RepoTree {
-    values: BTreeMap<String, TreeValue>,
+pub(crate) struct RepoTree {
+    pub(crate) values: BTreeMap<String, TreeValue>,
     blobs: HashMap<String, Vec<u8>>,
 }
 
@@ -125,7 +125,7 @@ fn model_reads(path: &str) -> bool {
         || path.contains("/.layer/tree/")
 }
 
-async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
+pub(crate) async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
     let store = tree.store();
     let mut values = BTreeMap::new();
     let mut blobs = HashMap::new();
@@ -155,7 +155,7 @@ async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
     Ok(RepoTree { values, blobs })
 }
 
-fn load_repo(rt: &mut RepoTree) -> Result<Repo, BoxError> {
+pub(crate) fn load_repo(rt: &mut RepoTree) -> Result<Repo, BoxError> {
     let files = rt
         .values
         .iter()
@@ -188,7 +188,7 @@ pub async fn has_layer(tree: &MergedTree, layer: &str) -> Result<bool, BoxError>
     Ok(load_repo(&mut rt)?.layers.contains_key(layer))
 }
 
-fn repo_path(p: &str) -> Result<RepoPathBuf, BoxError> {
+pub(crate) fn repo_path(p: &str) -> Result<RepoPathBuf, BoxError> {
     Ok(RepoPathBuf::from_internal_string(p)?)
 }
 
@@ -208,6 +208,10 @@ pub struct LayerWorkingCopy {
 
 impl LayerWorkingCopy {
     pub const NAME: &str = "layer";
+
+    pub fn layer(&self) -> &str {
+        &self.state.layer
+    }
 
     fn settings(s: &UserSettings) -> Result<TreeStateSettings, WorkingCopyStateError> {
         TreeStateSettings::try_from_user_settings(s).map_err(|e| err("tree state settings", e))
