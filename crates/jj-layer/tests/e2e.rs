@@ -763,3 +763,101 @@ fn conflict_outside_the_closure_does_not_change_the_view() {
     );
     assert_eq!(ws.read("platform/server.txt").unwrap(), "v2");
 }
+
+/// Snapshot; return stderr. Fails if the command fails.
+fn stderr_of(ws: &Ws, args: &[&str]) -> String {
+    let out = ws.jj(&ws.dir(), args);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "jj {args:?}: {err}");
+    err
+}
+
+#[test]
+fn layer_restore_clears_a_refused_edit() {
+    let ws = Ws::new("product");
+    ws.write("product/main.txt", "v2");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let err = stderr_of(&ws, &["layer-restore", "core/conf.d/10-core.conf"]);
+    assert!(err.contains("replaced refused edits"), "{err}");
+    assert!(err.contains("Restored core/conf.d/10-core.conf"), "{err}");
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    let copy = ws
+        .dir()
+        .join(".jj/working_copy/refused/core/conf.d/10-core.conf");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "core=2\n");
+    // The refusal is gone; the allowed edit stays.
+    assert_eq!(stderr_of(&ws, &["diff", "--summary"]), "");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "v2");
+    ws.assert_disk_is_view("product");
+    let err = stderr_of(&ws, &["layer-restore"]);
+    assert!(err.contains("Nothing to restore."), "{err}");
+}
+
+#[test]
+fn layer_restore_brings_back_a_deleted_file() {
+    let ws = Ws::new("product");
+    ws.rm("core/conf.d/10-core.conf");
+    // E4: a new file in a read-only layer, outside a drop-in directory.
+    ws.write("core/new.txt", "new");
+    let err = stderr_of(&ws, &["layer-restore"]);
+    assert!(err.contains("Restored core/conf.d/10-core.conf"), "{err}");
+    assert!(err.contains("Restored core/new.txt"), "{err}");
+    assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
+    assert_eq!(ws.read("core/new.txt"), None);
+    let copy = ws.dir().join(".jj/working_copy/refused/core/new.txt");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "new\n");
+    assert_eq!(stderr_of(&ws, &["diff", "--summary"]), "");
+    assert!(ws.summary().is_empty());
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn layer_log_shows_only_commits_of_the_closure() {
+    // Closure of `platform`: platform and core, not the nested platform/web.
+    let ws = Ws::new("platform");
+    let mono = ws.tmp.path().join("mono");
+    for (path, msg) in [
+        ("product/main.txt", "touch product"),
+        ("platform/web/app.txt", "touch web"),
+        ("core/LICENSE", "touch core"),
+        (
+            "platform/.layer/tree/core/config.yaml",
+            "touch platform meta",
+        ),
+    ] {
+        fs::write(mono.join(path), "changed\n").unwrap();
+        ws.ok(&mono, &["commit", "-m", msg]);
+    }
+    let template = &["--no-graph", "-T", "description.first_line() ++ \"\\n\""];
+    let log = ws.ok(&ws.dir(), &[&["layer-log"][..], template].concat());
+    assert_eq!(
+        log,
+        "touch platform meta\ntouch core\ncore: change port\nfixture: initial layers\n"
+    );
+    // `-r` limits the revisions before the layer filter.
+    let args = [&["layer-log", "-r", "::@"][..], template].concat();
+    assert_eq!(
+        ws.ok(&ws.dir(), &args),
+        "core: change port\nfixture: initial layers\n"
+    );
+    // Paths after `--` go to `jj log`.
+    let args = [&["layer-log"][..], template, &["--", "core/LICENSE"]].concat();
+    assert_eq!(
+        ws.ok(&ws.dir(), &args),
+        "touch core\nfixture: initial layers\n"
+    );
+    let revset = ws.ok(&ws.dir(), &["layer-log", "--print-revset", "-r", "all()"]);
+    assert_eq!(
+        revset,
+        "(all()) & files(root:\"core\" | (root:\"platform\" ~ (root:\"platform/web\")))\n"
+    );
+    // The printed revset works as a `revset-aliases` entry in stock `jj log`.
+    let files = ws.ok(&ws.dir(), &["layer-log", "--print-revset"]);
+    let alias = format!("revset-aliases.'layer()'='{}'", files.trim_end());
+    let args = [&["log", "--config", &alias, "-r", "layer()"][..], template].concat();
+    assert_eq!(ws.ok(&ws.dir(), &args), log);
+    // The full workspace is not a layer workspace.
+    let out = ws.jj(&mono, &["layer-log"]);
+    assert!(!out.status.success());
+}

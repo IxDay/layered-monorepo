@@ -1,13 +1,26 @@
-//! `jj layer-override` and `jj layer-whiteout`: rewrite `@` with the plan
-//! of `layer::explicit` (spec §4.5), as `layer override` and `layer
-//! whiteout` do in a Git working tree.
+//! The `layer-*` commands of a layer workspace.
+//!
+//! - `layer-override`, `layer-whiteout`: rewrite `@` with the plan of
+//!   `layer::explicit` (spec §4.5), as `layer override` and `layer
+//!   whiteout` do in a Git working tree.
+//! - `layer-restore`: write the view over refused edits.
+//! - `layer-log`: `jj log` limited to the closure of the layer.
 
-use jj_cli::cli_util::CommandHelper;
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+
+use futures::{AsyncReadExt as _, StreamExt as _};
+use jj_cli::cli_util::{CommandHelper, WorkspaceCommandHelper};
 use jj_cli::command_error::{CommandError, user_error};
 use jj_cli::ui::Ui;
 use jj_lib::backend::{CopyId, TreeValue};
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
+use jj_lib::store::Store;
 use layer::explicit::{self, Op};
 use layer::model::Blobs as _;
 
@@ -15,6 +28,185 @@ use crate::wc::{LayerWorkingCopy, load_repo, read_tree, repo_path};
 
 fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
+}
+
+/// The layer working copy of the workspace.
+fn layer_wc(ws: &WorkspaceCommandHelper) -> Result<&LayerWorkingCopy, CommandError> {
+    ws.working_copy()
+        .downcast_ref::<LayerWorkingCopy>()
+        .ok_or_else(|| user("not a layer workspace: create one with `jj layer-add`"))
+}
+
+/// `jj layer-restore`: write the view of `@` over refused edits at
+/// `paths` (all refused edits if empty), so the next snapshot is clean.
+/// `jj restore` cannot: `@` equals its parent at a refused path.
+pub async fn restore(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    paths: &[String],
+) -> Result<(), CommandError> {
+    // After the snapshot, the disk differs from the view only at refused
+    // edits.
+    let mut ws = command.workspace_helper(ui).await?;
+    let matcher = ws.parse_file_patterns(ui, paths)?.to_matcher();
+    let wc = layer_wc(&ws)?;
+    let mut todo = Vec::new();
+    {
+        let mut diff = wc.view().diff(wc.disk(), matcher.as_ref());
+        while let Some(entry) = diff.next().await {
+            let view = entry.values?.before;
+            let value = view.as_resolved().cloned().ok_or_else(|| {
+                user(format!(
+                    "{} has a conflict in the view: layer-restore cannot write it",
+                    entry.path.as_internal_file_string()
+                ))
+            })?;
+            todo.push((entry.path, value));
+        }
+    }
+    if todo.is_empty() {
+        writeln!(ui.status(), "Nothing to restore.")?;
+        return Ok(());
+    }
+    wc.save_refused(matcher.as_ref()).await.map_err(user)?;
+    let root = ws.workspace_root().to_owned();
+    let store = ws.repo().store().clone();
+    let op = ws.repo().op_id().clone();
+    let shown: Vec<String> = todo.iter().map(|(p, _)| ws.format_file_path(p)).collect();
+    let (locked, _) = ws.start_working_copy_mutation().await?;
+    for (path, value) in &todo {
+        write_disk(&store, &root, path, value.as_ref()).await?;
+    }
+    locked.finish(op).await?;
+    for p in shown {
+        writeln!(ui.status(), "Restored {p}")?;
+    }
+    // Record the clean disk now, so no refusal shows again.
+    ws.maybe_snapshot(ui).await?;
+    Ok(())
+}
+
+/// Replace the file at `path` with `value` (`None`: remove it).
+async fn write_disk(
+    store: &Store,
+    root: &Path,
+    path: &RepoPath,
+    value: Option<&TreeValue>,
+) -> Result<(), CommandError> {
+    let file = path.to_fs_path(root).map_err(user)?;
+    match fs::symlink_metadata(&file) {
+        Ok(m) if m.is_dir() => {
+            return Err(user(format!("{}: is a directory", file.display())));
+        }
+        Ok(_) => fs::remove_file(&file)?,
+        Err(_) => {}
+    }
+    let Some(value) = value else {
+        return Ok(());
+    };
+    fs::create_dir_all(file.parent().unwrap())?;
+    match value {
+        TreeValue::File { id, executable, .. } => {
+            let mut buf = Vec::new();
+            store
+                .read_file(path, id)
+                .await?
+                .read_to_end(&mut buf)
+                .await?;
+            fs::write(&file, buf)?;
+            if *executable {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        TreeValue::Symlink(id) => {
+            let target = store.read_symlink(path, id).await?;
+            std::os::unix::fs::symlink(target, &file)?;
+        }
+        _ => return Err(user(format!("{}: unsupported file type", file.display()))),
+    }
+    Ok(())
+}
+
+/// `jj layer-log`: `jj log` of the commits that touch the closure of the
+/// workspace's layer. It runs this binary again as `jj log -r <revset>`,
+/// so all of `jj log` (templates, graph, pager) works as usual. jj-cli
+/// 0.48 has no public API to call its log command.
+pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandError> {
+    // No snapshot here: the `jj log` child takes it.
+    let ws = command.workspace_helper_no_snapshot(ui).await?;
+    let layer = layer_wc(&ws)?.layer().to_string();
+    let commit = ws
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user("this workspace has no working-copy commit"))?;
+    let mut rt = read_tree(&commit.tree()).await.map_err(user)?;
+    let repo = load_repo(&mut rt).map_err(user)?;
+    if !repo.layers.contains_key(&layer) {
+        return Err(user(format!("@ has no layer {layer}")));
+    }
+    let files = format!("files({})", repo.closure_fileset(&layer));
+
+    let (mut args, at, revs, print) = split_log_args(command.string_args())?;
+    let revset = if revs.is_empty() {
+        files
+    } else {
+        format!("({}) & {files}", revs.join(") | ("))
+    };
+    if print {
+        writeln!(ui.stdout(), "{revset}")?;
+        return Ok(());
+    }
+    // Right after `log`: a `--` later makes the rest file paths.
+    args.splice(at + 1..at + 1, ["-r".to_string(), revset]);
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(args)
+        .status()?;
+    if !status.success() {
+        // The child printed the error.
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+/// `jj log` arguments, index of `log` in them, `-r` revsets, `--print-revset`.
+type LogArgs = (Vec<String>, usize, Vec<String>, bool);
+
+/// Split the full command line (after alias expansion). Global arguments
+/// stay where they are; `layer-log` becomes `log`.
+fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
+    let mut args = Vec::new();
+    let mut revs = Vec::new();
+    let mut print = false;
+    let mut at = None;
+    let mut it = argv.iter().skip(1);
+    while let Some(a) = it.next() {
+        if at.is_none() {
+            if a == "layer-log" {
+                at = Some(args.len());
+                args.push("log".to_string());
+            } else {
+                args.push(a.clone());
+            }
+        } else if a == "--" {
+            args.push(a.clone());
+            args.extend(it.by_ref().cloned());
+        } else if a == "--print-revset" {
+            print = true;
+        } else if a == "-r" || a == "--revisions" {
+            let v = it
+                .next()
+                .ok_or_else(|| user(format!("{a} needs a value")))?;
+            revs.push(v.clone());
+        } else if let Some(v) = a.strip_prefix("--revisions=") {
+            revs.push(v.to_string());
+        } else if let Some(v) = a.strip_prefix("-r").filter(|v| !v.is_empty()) {
+            revs.push(v.strip_prefix('=').unwrap_or(v).to_string());
+        } else {
+            args.push(a.clone());
+        }
+    }
+    let at = at.ok_or_else(|| user("no layer-log in the command line"))?;
+    Ok((args, at, revs, print))
 }
 
 /// `path` is a view path (relative to the current directory) of the
@@ -26,12 +218,7 @@ pub async fn explicit(
     op: Op,
 ) -> Result<(), CommandError> {
     let mut ws = command.workspace_helper(ui).await?;
-    let layer = ws
-        .working_copy()
-        .downcast_ref::<LayerWorkingCopy>()
-        .ok_or_else(|| user("not a layer workspace: create one with `jj layer-add`"))?
-        .layer()
-        .to_string();
+    let layer = layer_wc(&ws)?.layer().to_string();
     let target = ws.parse_file_path(path)?;
     let target = target.as_internal_file_string().to_string();
     let commit = ws

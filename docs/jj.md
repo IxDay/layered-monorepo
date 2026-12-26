@@ -16,10 +16,10 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add`, `layer-override` and `layer-whiteout`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add`, `layer-override`, `layer-whiteout`, `layer-restore` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
-| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 23 tests). Both run in `mise run ci`. |
+| Tests | `tests/writeback.rs` (mapping, 25 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 26 tests). Both run in `mise run ci`. |
 
 To repeat:
 
@@ -168,6 +168,7 @@ jj API surface used:
 | `workspace::Workspace::init_workspace_with_existing_repo` | `jj layer-add`. |
 | `jj_cli::cli_util::CliRunner` (`add_working_copy_factories`, `add_subcommand`) | The binary. |
 | `WorkspaceCommandHelper` (`parse_file_path`, `check_rewritable`, `start_transaction`), `MutableRepo::rewrite_commit`, `dyn WorkingCopy::downcast_ref` | `jj layer-override` and `jj layer-whiteout` (`crates/jj-layer/src/cmd.rs`). |
+| `WorkspaceCommandHelper` (`parse_file_patterns`, `start_working_copy_mutation`, `maybe_snapshot`), `LockedWorkspace::finish`, `CommandHelper::string_args` | `jj layer-restore` and `jj layer-log`. |
 
 ## 5. Limits found
 
@@ -189,13 +190,22 @@ jj API surface used:
      so nothing is lost.
    - `jj restore <path>` alone does not put back the lower content: `@`
      equals its parent at that path, so jj prints "Nothing changed." and
-     does not check out. A fix needs a jj change, or a `jj layer-restore
-     <path>` command (`add_subcommand`).
+     does not check out. **Fixed (2026-12-26):** `jj layer-restore
+     [<path>...]` writes the view of `@` over the refused edits at the
+     given paths (all refused edits when no path is given). It first
+     copies each user file to `.jj/working_copy/refused/` (the same
+     helper as the check-out), then takes the working-copy lock, writes
+     the view files (or removes a file that the view does not have), and
+     snapshots again. A deleted read-only file comes back. Allowed edits
+     stay as they are. The paths are jj filesets, relative to the current
+     directory.
    Tests: `b4_edit_of_read_only_lower_file_is_refused`,
    `refused_edit_warns_on_each_command_and_exits_zero`,
    `refused_edit_is_put_back_by_a_check_out`,
    `restore_puts_back_refused_edit_with_other_changes`,
-   `allowed_edit_lands_next_to_a_refused_one`.
+   `allowed_edit_lands_next_to_a_refused_one`,
+   `layer_restore_clears_a_refused_edit`,
+   `layer_restore_brings_back_a_deleted_file`.
 2. **Conflicted commits: DONE (2026-12-26).** Before, the working copy
    read only resolved tree values, so a check-out of a conflicted commit
    (for example after `jj rebase`) failed. Now a conflict is a
@@ -275,8 +285,27 @@ jj API surface used:
 7. **Commits from other clients are not checked.** The working copy
    refuses E9 only for edits made through it. A push from a full checkout
    needs `layer check` and the pre-commit rules on the server or in CI.
-8. **Per-layer history:** `jj log` shows the whole repo. A revset alias
-   with `files()` over the closure can give a per-layer log. Not tested.
+8. **Per-layer history: DONE (2026-12-26).** `jj log` shows the whole
+   repo. `jj layer-log [jj log args...]` shows only the commits that touch
+   the closure of the workspace's layer. The revset is
+   `files(<closure fileset>)`; a `-r` argument is intersected with it.
+   `Repo::closure_fileset` (`src/model.rs`) builds the fileset from the
+   tree of `@`: each closure layer directory (with its `LAYER.toml` and
+   `.layer/`) minus its nested layers, for example
+   `root:"core" | (root:"platform" ~ (root:"platform/web"))`. jj-cli 0.48
+   has no public API to run its log command (`commands::log` is
+   private, and `CommandHelper` cannot take new arguments). So
+   `layer-log` runs the same binary again as `jj log -r <revset>` with
+   the other arguments unchanged: templates, graph, paths and pager work
+   as in `jj log`. Alternative without the wrapper:
+   `jj layer-log --print-revset` prints the revset; put it in a
+   `revset-aliases` entry (for example `'layer()'`) and run
+   `jj log -r 'layer()'`. The alias does not follow later changes of an
+   `include` list. Tests: `tests/model.rs`
+   (`closure_fileset_cuts_nested_layers`), `crates/jj-layer/tests/e2e.rs`
+   (`layer_log_shows_only_commits_of_the_closure`: a commit in `core` and
+   one in `platform/.layer/` show; a commit in `product` and one in the
+   nested `platform/web` do not).
 
 ## 6. Recommendation for the rest of Phase 3
 
@@ -284,9 +313,9 @@ jj API surface used:
   pure `write_back` shared by all clients (a future VFS, or a `layer`
   command for plain Git).
 - Next, in this order: ~~`jj layer-override` and `jj layer-whiteout`
-  (limit 3)~~ done 2026-12-26, `jj layer-restore <path>` (limit 1),
-  ~~conflicted trees (limit 2)~~ done 2026-12-26, and a timing on the
-  large synthetic repo (limit 5).
+  (limit 3)~~, ~~`jj layer-restore` (limit 1)~~ and ~~conflicted trees
+  (limit 2)~~ done 2026-12-26, and a timing on the large synthetic repo
+  (limit 5).
 - Ask jj maintainers for a "refused path" reason in `UntrackedReason`
   with a message, so jj-cli prints the warning itself (limit 1). This is
   a nice-to-have: the current warning works with jj 0.48.

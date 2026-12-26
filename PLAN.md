@@ -163,6 +163,12 @@ with markers; its resolution goes back to the repo path. A conflicted
 error that names the file; resolve it in a full workspace. Conflicts
 outside the closure do not change the view. See `docs/jj.md` §5, item 2.
 
+Status 2026-12-26: `jj layer-restore [<path>...]` writes the view over
+refused edits (also a deleted file), so `jj restore` is no longer the
+only way out. `jj layer-log` is `jj log` limited to the closure of the
+layer, with `files()` over `Repo::closure_fileset`. See `docs/jj.md` §5,
+items 1 and 8.
+
 - Write a custom jj `WorkingCopy` (see `cli/examples` in jj) that reads
   `LAYER.toml` and builds the checkout set, with path remapping.
 - Store the active layer set in the operation log, as the jj "Sparse
