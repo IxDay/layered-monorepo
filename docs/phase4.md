@@ -306,8 +306,9 @@ migrations (jj-server README).
 2. **Stage 2, next: measure cheap check-out paths (2.b).** Clone from a
    template first (agent workspaces of one layer are the main case), then
    parallel writes upstream. Progressive fill only if a build can live
-   with it. Status: the clone is built (`jj layer-add --from`, §3.2); a
-   parallel write is worth an upstream proposal (§3.3).
+   with it. Status: the clone is built (`jj layer-add --from`, §3.2); the
+   first check-out writes in parallel (§3.4, 5.8-8x less wall time); a
+   parallel switch is worth an upstream proposal (§3.3).
 3. **Stage 3, only if PLAN.md §5 question 4 gives a scale above about
    1M files or many workspaces per developer: a VFS.** Do not start our
    own NFS server first. Evaluate jj-vfs and jj-server, and offer the
@@ -571,7 +572,127 @@ Verdict: an upstream change is worth a proposal. A parallel `update`
 every first check-out by an estimated 2-5x, for stock jj too. CPU time
 stays. It does not compete with the clone (§3.2): the clone is faster
 for our main case, and the parallel write helps the fallback path and
-every switch with many changed files. We do not patch jj.
+every switch with many changed files. We do not patch jj. §3.4 builds
+the parallel write for the first check-out in `jj-layer`.
+
+### 3.4 Parallel first check-out, 2026-12-26
+
+Goal: a faster first check-out on every platform, without a patch of
+jj. `layer-add --from` (§3.2) shows that jj adopts files that are
+already on disk if its tree state records their mtime and size. The
+layer working copy now writes the files of a first check-out itself,
+with a pool of threads, and then gives jj such a tree state.
+
+#### Built: `crates/jj-layer/src/par_checkout.rs`
+
+`LockedLayerWorkingCopy::check_out` uses the parallel path only for a
+first check-out, and only if all of these conditions hold. Else jj's own
+`TreeState::check_out` runs, and `JJ_LAYER_VIEW_LOG` gets the reason
+(`checkout jj: <reason>`):
+
+- jj's tree state has the empty tree and no file states (a new
+  workspace).
+- The workspace directory has no entry but `.jj`. So no user file can
+  be in the way, also no ignored file.
+- The platform is Unix (macOS, Linux). Windows uses jj's path.
+- The sparse patterns are the default (all), and the EOL conversion is
+  off (the default).
+- The view tree has no conflict. A conflict needs jj's marker
+  materialization.
+- Each view entry is a file or a symlink (no submodule), and no path
+  component is `.git` or `.jj` in any case.
+- At least 2 threads (`JJ_LAYER_CHECKOUT_THREADS`; default: the CPU
+  count, at most 8).
+
+Steps, under the working-copy lock of the check-out:
+
+1. Plan. A temporary `TreeState` in `.jj/working_copy/parallel_checkout/`
+   runs jj's `reset` to the view and saves. Its file states give the
+   type of each file with jj's own exec policy (`Normal`, `Executable`,
+   `Symlink`); the mtimes are 0.
+2. Write. The parent directories first, one depth level at a time, with
+   `create_dir`. Then the files with `std::thread::scope` workers that
+   take the next entry from an atomic index. A file is opened with
+   `create_new` (`O_EXCL`), written, set to mode 644 or 755 with
+   `fchmod` (as jj: no umask effect), and read back with `fstat`. A
+   symlink gets `symlink(2)` and `lstat`. All directories exist before
+   the first file, and each create fails on a name that exists. So no
+   write goes through a symlink, and no write replaces a file, also on a
+   file system that ignores case (two names that differ only in case
+   fail with "File exists"). No new crate: std threads, and the
+   tree state proto from `jj-local-working-copy` and `prost`, which jj
+   uses already (same versions in `Cargo.lock`).
+3. Adopt. The code sets the mtime and size of each entry in the saved
+   proto, writes it back, and loads it as a `TreeState`. It checks that
+   each file has a recorded state and that the tree is the view; else
+   the command fails. `finish` saves this tree state and moves it to
+   `.jj/working_copy/tree_state` after jj commits the operation, as jj
+   saves its own.
+4. Fall back. An error in step 2 removes the top-level entries that this
+   call made (the directory was empty) and runs jj's check-out.
+
+Verification: with `JJ_LAYER_VERIFY_VIEW=1` (all e2e tests), jj's own
+`snapshot` of the disk runs right after the adoption and must give the
+view tree. Each existing e2e test does its first check-out through the
+parallel path. New tests: the first check-out is clean, equal to `layer
+view`, and tracks edits; an executable file and a symlink keep their
+mode and target; a conflicted view uses jj's path; an ignored file in
+the directory is never overwritten (jj's path, the file stays); two
+names that differ only in case fail the parallel write, which cleans up
+and falls back; `JJ_LAYER_CHECKOUT_THREADS=1` uses jj's path.
+
+#### Measured
+
+`mise run jj-scale --first-checkout 1,4,8 --checkout-only`: after the
+usual first check-out in `ws`, a new layer workspace per thread count
+runs `new main` (1 thread is jj's own path), then `status`. The script
+fails if a `status` shows changes or if the disk of the workspaces gives
+different Git trees (`git add -A` of the disk into a temporary index:
+content, modes and symlinks). Release build, without watchman, load
+average 50-58. At 100k each count ran twice. Wall s / CPU s:
+
+| Step | 100k, view 42,085 | 1M, view 385,312 |
+|---|---|---|
+| jj's first check-out (1 thread) | 43.7-48.7 / 10.6-10.8 | 591 / 107 |
+| parallel, 4 threads | 7.9-11.0 / 5.8-6.0 | 114 / 57 |
+| parallel, 8 threads | 5.9-6.9 / 6.2-6.5 | 101 / 61 |
+| Gain, 8 threads vs jj | 6.3-8.3x wall, 1.7x CPU | 5.8x wall, 1.8x CPU |
+| first `status` after it (clean) | 0.1-0.2 / 0.3 | 2.3-5.8 / 4.7-6.0 |
+| Disk tree (all counts) | `57a5fc3` | `cd1651f` |
+
+- The gain is above the 2x bar at both sizes, so the change stays.
+- CPU also drops: jj spends more system calls per file (a test file in
+  `can_create_new_file`, checks of `.git` and `.jj` per parent, `chmod`
+  by path). Our path needs `open`, `write`, `fchmod`, `fstat` per file
+  and one `mkdir` per directory.
+- 8 threads are only 10% faster than 4 at 1M. jj's Git backend reads
+  each blob under one mutex, so the blob reads run one at a time.
+- The first `status` after the parallel check-out costs the same as
+  after jj's check-out (same CPU), so the recorded states are clean by
+  stat.
+- The clone (§3.2) stays faster when a clean template workspace exists
+  (1M: 11.8 s). The parallel check-out is the path for the first
+  workspace of a layer, for Linux, and for the fallback of
+  `layer-add --from`.
+
+#### Not built: a parallel switch
+
+A switch (`jj new`/`edit` to a far commit) changes, adds and removes
+files in a directory that has user files. The same writer would have to
+redo most of `TreeState::update`: remove old files and empty parents,
+keep an untracked file in the way (a skipped file with a placeholder
+state), take the exec bit from the old file state, and merge the changed
+states into the existing map (`FileStatesMap::merge_in` is private). The
+adoption would patch only the changed entries of the proto. That is a
+copy of jj's update logic with its safety checks, not a small change.
+With watchman, a 20,000-file switch at 1M costs 5-13 s wall (`docs/jj.md`
+§7.7). So the switch stays with jj; the upstream proposal of §3.3
+(a parallel `update`) is the right fix for it.
+
+Limits: the blob reads go through one mutex in jj's Git backend (see
+above). A command that fails after the parallel write and before
+`finish` leaves the files without a saved tree state, as jj's own
+check-out does; the next snapshot sees them as new files.
 
 ## 4. Open questions for the owner
 

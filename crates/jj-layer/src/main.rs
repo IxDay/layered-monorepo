@@ -3,6 +3,7 @@
 
 mod clone;
 mod cmd;
+mod par_checkout;
 mod wc;
 
 use jj_cli::cli_util::CliRunner;
