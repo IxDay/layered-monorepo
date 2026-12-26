@@ -24,7 +24,7 @@ use jj_lib::store::Store;
 use layer::explicit::{self, Op};
 use layer::model::Blobs as _;
 
-use crate::wc::{LayerWorkingCopy, load_repo, read_tree, repo_path};
+use crate::wc::{LayerWorkingCopy, check_metadata, load_repo, read_tree, repo_path};
 
 fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
@@ -50,6 +50,13 @@ pub async fn restore(
     let mut ws = command.workspace_helper(ui).await?;
     let matcher = ws.parse_file_patterns(ui, paths)?.to_matcher();
     let wc = layer_wc(&ws)?;
+    let commit = ws
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user("this workspace has no working-copy commit"))?;
+    let mut rt = read_tree(&commit.tree()).await.map_err(user)?;
+    let repo = load_repo(&mut rt).map_err(user)?;
+    check_metadata(&repo, &rt, wc.layer()).map_err(user)?;
     let mut todo = Vec::new();
     {
         let mut diff = wc.view().diff(wc.disk(), matcher.as_ref());
@@ -233,11 +240,20 @@ pub async fn explicit(
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
     }
+    // A rewrite of a conflicted `contrib.toml` would drop the other sides.
+    check_metadata(&repo, &rt, &layer).map_err(user)?;
     let plan = explicit::plan(&repo, &layer, &target, op).map_err(user)?;
 
     let mut builder = MergedTreeBuilder::new(tree.clone());
     // Same tree value as the lower file: blob and executable bit.
-    let content = plan.content.as_ref().map(|_| rt.values[&target].clone());
+    let content = match &plan.content {
+        Some(_) => Some(rt.values.get(&target).cloned().ok_or_else(|| {
+            user(format!(
+                "{target} has a conflict: resolve the conflict first, then override it"
+            ))
+        })?),
+        None => None,
+    };
     builder.set_or_remove(repo_path(&plan.tree).map_err(user)?, content);
     let file = plan.contrib_file();
     let old = match rt.values.get(&file) {

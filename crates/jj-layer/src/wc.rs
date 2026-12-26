@@ -296,7 +296,7 @@ fn metadata_of(path: &str) -> Option<String> {
 /// single answer for it, and a write-back of a rewritten `contrib.toml`
 /// would drop the records of the other sides. Metadata of a layer outside
 /// the closure does not change the view, so it can stay conflicted.
-fn check_metadata(repo: &Repo, rt: &RepoTree, layer: &str) -> Result<(), BoxError> {
+pub(crate) fn check_metadata(repo: &Repo, rt: &RepoTree, layer: &str) -> Result<(), BoxError> {
     let closure = repo.closure(layer);
     for (path, value) in &rt.conflicts {
         let Some(id) = metadata_of(path) else {
