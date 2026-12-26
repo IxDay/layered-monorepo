@@ -526,7 +526,9 @@ from containing layers; no per-layer push rights.
 
 1. The host must map the pusher to owner names. Spec `owners` are names
    like `@core-team`, with no membership list in the repo. Which system is
-   the source of truth (the Git host's teams)?
+   the source of truth (the Git host's teams)? For the CI check (§8.5),
+   the example workflow passes the login of the PR author; teams need an
+   extra step with an org token.
 2. A non-owner cannot push a new branch that starts from an old commit
    when `main` has since changed a protected path (§8.2). Is that
    acceptable, or should the base of a new ref be the merge base with the
@@ -534,3 +536,75 @@ from containing layers; no per-layer push rights.
 3. Model B (overlay clones): the server sees B5 (a new file in a drop-in
    directory lands in the lower layer) as a normal own-file change, and B6
    and P7 send nothing. Only the client hook can catch these.
+
+### 8.5 CI check without a pre-receive hook: `layer hook ci`
+
+Most teams cannot install a pre-receive hook (GitHub, GitLab SaaS). They
+can run a required check on each pull request. `layer hook ci` runs the
+§8.2 rules on a pull request, with the same code as the pre-receive hook
+(`server_check` in `src/main.rs`):
+
+```sh
+layer hook ci --base <target tip> --head <PR tip> \
+  [--author-owners <names> | --owners-from-env <VAR>] [--format github]
+```
+
+**What it checks.**
+
+- S1: each commit of `base..head` (`git rev-list head --not base`) adds
+  no E1-E8 that none of its parents has.
+- S2: E10 on the net change of the pull request. The paths are the diff
+  from each merge base of base and head to head (all paths of head if
+  the histories are unrelated). This is the change that the merge brings:
+  a path where head equals the merge base keeps the content of base. So a
+  pull request that is behind base does not show the later changes of
+  base as its own (unlike a new ref in the pre-receive hook, §8.2).
+
+**Trust model.**
+
+1. Layers and owners come from **base only**, never from head. A commit
+   in the pull request that adds its author to `owners` does not count
+   for the same pull request: an owner must merge that change first
+   (`ci_reads_owners_from_base_not_head`). A layer that is not at base is
+   checked at head with its owners at head, but its new `LAYER.toml`
+   needs an owner at base of the layer that contains it.
+2. The owner names of the author come from the CI system, never from the
+   repo. The pusher is not known as in a pre-receive hook. The example
+   workflow (`docs/examples/layer-check.yml`) passes
+   `@<login of the PR author>` from the GitHub event. GitHub sets it, the
+   pull request cannot change it. So an `owners` entry `@alice` matches
+   the login `alice`. A team entry (`@org/team`) matches only if the
+   workflow also passes the teams of the author; reading team membership
+   needs a token with org read access (`GITHUB_TOKEN` cannot). Without
+   owner names (no flag, or the env var is not set), the author owns
+   nothing (fail closed).
+3. The PR author, not `GITHUB_ACTOR`. The actor is whoever triggered the
+   run (the last pusher, or the user who re-runs it). The author is fixed
+   for the life of the pull request and is accountable for its content.
+4. The check itself must come from base. With the `pull_request` event,
+   the workflow file comes from the pull request, so a pull request can
+   remove its own check. The example uses `pull_request_target`: the
+   workflow, `mise.toml` and the `layer` binary come from base. The job
+   checks out base, fetches the pull request commits as objects only
+   (`refs/pull/<N>/head`), and never runs code from them. `layer` reads
+   Git objects only. The job has `contents: read` and no secrets.
+5. Make the job a required status check. The result is valid for the
+   base it ran on. If base later changes owners, re-run the check: use
+   "require branches to be up to date" or a merge queue.
+
+**Output.** One line per error on stdout, exit 1 on any error (exit 2 on
+a usage or Git error):
+
+- plain (default): `code<TAB>layer<TAB>path<TAB>commit<TAB>message`.
+  `commit` is the full ID for S1 and empty for E10 (net change).
+- `--format github`: a workflow annotation per error,
+  `::error file=<path>,title=<code> <layer>::<message>`, escaped as GitHub
+  needs. There is no `line=`: the rules give a path, not a line.
+
+`LAYER_MAX_CHECKS` limits the full checks, as in the pre-receive hook.
+
+Tests (`tests/cli.rs`): `ci_passes_a_clean_range`,
+`ci_refuses_a_commit_that_adds_a_check_error`,
+`ci_refuses_a_non_owner_change_to_a_layer_file`,
+`ci_reads_owners_from_base_not_head`, `ci_compares_with_the_merge_base`,
+`ci_github_format`, `ci_github_format_escapes`.
