@@ -1080,3 +1080,25 @@ fn layer_add_from_a_source_with_refused_edits_checks_out() {
     assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
     ws.assert_disk_is_view("product");
 }
+
+#[test]
+fn chmod_of_an_override_with_the_lower_content_keeps_the_override() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new("product");
+    let path = "core/conf.d/10-core.conf";
+    ws.ok(&ws.dir(), &["layer-override", path]);
+    // The override has the lower content. A mode change alone is not an
+    // edit back to the lower file: the override stays, with the new mode.
+    let p = ws.dir().join(path);
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/contrib.toml",
+            "A product/.layer/tree/core/conf.d/10-core.conf"
+        ]
+    );
+    let mode = fs::metadata(&p).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0o111);
+    ws.assert_disk_is_view("product");
+}
