@@ -10,8 +10,9 @@ use clap::{Parser, Subcommand};
 
 use layer::explicit::{self, Op};
 use layer::git::Git;
-use layer::model::{Blobs, Repo, is_reserved, layer_file_id};
+use layer::model::{Blobs, LAYER_FILE, ROOT, Repo, is_reserved, layer_file_id, prefix};
 use layer::rebase;
+use layer::remap::Remap;
 
 /// Layered monorepo tool. Spec: spec/layers.md.
 #[derive(Parser)]
@@ -42,7 +43,12 @@ enum Cmd {
     Checkout { layer: String },
     /// Record the layer of a per-layer (Josh) clone and install the
     /// pre-commit hook. No sparse-checkout.
-    Setup { layer: String },
+    Setup {
+        layer: String,
+        /// The clone was made with `layer josh-filter --remap` (spec §4.6).
+        #[arg(long)]
+        remap: bool,
+    },
     /// Copy a lower file into the current layer as an override.
     Override {
         path: String,
@@ -106,21 +112,64 @@ fn main() -> ExitCode {
 }
 
 /// Load layers; with `contribs`, also their contributions (spec §4).
-fn load(git: &Git, rev: &str, contribs: bool) -> Result<(Repo, impl Blobs)> {
-    let files = git.ls_tree(rev)?;
+fn load(git: &Git, rev: &str, contribs: bool) -> Result<(Repo, impl Blobs + use<>)> {
+    let (repo, blobs, _) = load_mapped(git, rev, contribs, None)?;
+    Ok((repo, blobs))
+}
+
+/// `load` in a clone that shows the remapped view of `remap` (spec §4.6):
+/// the tree at `rev` has clone paths, so map them to repo paths first.
+/// Also returns the map (identity without `remap`).
+fn load_mapped(
+    git: &Git,
+    rev: &str,
+    contribs: bool,
+    remap: Option<&str>,
+) -> Result<(Repo, impl Blobs + use<>, Remap)> {
+    let mut files = git.ls_tree(rev)?;
     let mut blobs = git.cat_file()?;
+    let map = match remap {
+        Some(layer) => Remap::from_clone(layer, &files, &mut blobs)?,
+        None => Remap::identity(),
+    };
+    if !map.is_identity() {
+        files = files
+            .into_iter()
+            .map(|(p, oid)| Ok((map.to_repo(&p)?, oid)))
+            .collect::<Result<_>>()?;
+    }
     let mut repo = Repo::load(files, &mut blobs)?;
     if contribs {
         repo.load_contribs(&mut blobs)?;
     }
-    Ok((repo, blobs))
+    Ok((repo, blobs, map))
+}
+
+/// Records the layer of a clone that `layer setup --remap` prepared.
+const REMAP_FILE: &str = "layer-remap";
+
+/// The layer of a remapped clone, or `None` for repo paths.
+fn remapped(git: &Git) -> Result<Option<String>> {
+    match fs::read_to_string(git.git_path(REMAP_FILE)?) {
+        Ok(text) => Ok(Some(text.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Refuse a command that only knows repo paths in a remapped clone.
+fn refuse_remapped(git: &Git, cmd: &str, why: &str) -> Result<()> {
+    if let Some(l) = remapped(git)? {
+        bail!("layer {cmd} does not work in a remapped clone of {l}: {why}");
+    }
+    Ok(())
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let git = Git::new(&cli.repo);
     match cli.cmd {
         Cmd::Check => {
-            let (repo, _) = load(&git, &cli.rev, true)?;
+            let (repo, _, _) = load_mapped(&git, &cli.rev, true, remapped(&git)?.as_deref())?;
             let diags = repo.check();
             for d in &diags {
                 println!("{d}");
@@ -128,10 +177,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(exit(diags.iter().any(|d| d.is_error())))
         }
         Cmd::View { layer, out } => {
-            let (repo, mut blobs) = load(&git, &cli.rev, true)?;
+            let (repo, mut blobs, map) =
+                load_mapped(&git, &cli.rev, true, remapped(&git)?.as_deref())?;
             known(&repo, &layer)?;
             let mut diags = repo.diags.clone();
-            let view = repo.view(&layer, &mut diags);
+            // Paths as the clone shows them (spec §4.6 rule 6).
+            let view = repo
+                .view(&layer, &mut diags)
+                .into_iter()
+                .map(|(p, e)| Ok((map.to_view(&p)?, e)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
             for (path, e) in &view {
                 let stale = if e.stale { "\tstale" } else { "" };
                 println!("{path}\t{}\t{}{stale}", e.source, e.kind);
@@ -152,6 +207,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(exit(diags.iter().any(|d| d.is_error())))
         }
         Cmd::Checkout { layer } => {
+            refuse_remapped(
+                &git,
+                "checkout",
+                "it sets sparse-checkout in a monorepo checkout",
+            )?;
             let (repo, _) = load(&git, &cli.rev, false)?;
             known(&repo, &layer)?;
             let patterns = repo.sparse_patterns(&layer).join("\n") + "\n";
@@ -164,14 +224,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if unborn {
                 git.run(&["checkout", "-q"])?;
             }
-            setup(&git, &layer)?;
+            setup(&git, &layer, false)?;
             print!("{patterns}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Setup { layer } => {
-            let (repo, _) = load(&git, &cli.rev, false)?;
+        Cmd::Setup { layer, remap } => {
+            // The remap of the root layer changes nothing (spec §4.6 rule 5).
+            let remap = remap && layer != ROOT;
+            clone_layout(&git, &cli.rev, &layer, remap)?;
+            let (repo, _, _) = load_mapped(&git, &cli.rev, false, remap.then_some(&*layer))?;
             known(&repo, &layer)?;
-            setup(&git, &layer)?;
+            setup(&git, &layer, remap)?;
             println!("{layer}");
             Ok(ExitCode::SUCCESS)
         }
@@ -183,17 +246,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             layer,
         } => {
             let layer = current(&git, layer)?;
-            let (repo, mut blobs) = load(&git, &cli.rev, true)?;
+            let remap = own_remap(&git, &layer)?;
+            let (repo, mut blobs, map) = load_mapped(&git, &cli.rev, true, remap.as_deref())?;
             known(&repo, &layer)?;
+            let paths = paths
+                .iter()
+                .map(|p| map.dir_to_repo(p))
+                .collect::<Result<Vec<_>>>()?;
             let plan = rebase::plan(&repo, &layer, &paths, accept)?;
-            rebase(&git, &plan, &mut blobs)
+            rebase(&git, &cli.rev, &plan, &mut blobs, &map)
         }
         Cmd::JoshFilter {
             layer,
             overlay,
             remap,
         } => {
-            let (repo, _) = load(&git, &cli.rev, overlay)?;
+            let (repo, _, _) = load_mapped(&git, &cli.rev, overlay, remapped(&git)?.as_deref())?;
             known(&repo, &layer)?;
             let mut diags = repo.diags.clone();
             println!("{}", repo.josh_filter(&layer, overlay, remap, &mut diags)?);
@@ -239,8 +307,16 @@ fn current(git: &Git, layer: Option<String>) -> Result<String> {
 /// Record the current layer and install the pre-commit hook. In a Josh
 /// clone, also record the directories the filter of `origin` excludes:
 /// josh-proxy drops a pushed file under them without an error.
-fn setup(git: &Git, layer: &str) -> Result<()> {
+/// With `remap`, also record that the clone shows the remapped view of
+/// `layer` (spec §4.6), so commands map clone paths to repo paths.
+fn setup(git: &Git, layer: &str, remap: bool) -> Result<()> {
     fs::write(git.git_path("layer")?, format!("{layer}\n"))?;
+    let file = git.git_path(REMAP_FILE)?;
+    if remap {
+        fs::write(&file, format!("{layer}\n"))?;
+    } else if file.exists() {
+        fs::remove_file(&file)?;
+    }
     let url = git
         .run(&["config", "--get", "remote.origin.url"])
         .map(|o| String::from_utf8_lossy(&o).trim().to_string())
@@ -253,19 +329,50 @@ fn setup(git: &Git, layer: &str) -> Result<()> {
     install_hook(git)
 }
 
+/// Check that the tree at `rev` has the layout that `--remap` claims. A
+/// remapped clone of L has L's `LAYER.toml` at the root and no
+/// `<L>/LAYER.toml`; a clone with repo paths has `<L>/LAYER.toml`.
+fn clone_layout(git: &Git, rev: &str, layer: &str, remap: bool) -> Result<()> {
+    if layer == ROOT {
+        return Ok(());
+    }
+    let files = git.ls_tree(rev)?;
+    let own = format!("{}{LAYER_FILE}", prefix(layer));
+    let at_root = files.contains_key(LAYER_FILE) && !files.contains_key(&own);
+    if remap && !at_root {
+        bail!(
+            "this clone has repo paths, not the remapped view of {layer}: \
+             run `layer setup {layer}` without --remap"
+        );
+    }
+    if !remap && at_root {
+        bail!(
+            "this clone has {LAYER_FILE} at the root and no {own}: if it was made with \
+             `layer josh-filter --remap {layer}`, run `layer setup {layer} --remap`"
+        );
+    }
+    Ok(())
+}
+
 /// Directories that the Josh filter in a URL includes (`+dir`) or excludes
-/// (`-dir`). The longest matching entry decides for a path.
+/// (`-dir`), as clone paths. The longest matching entry decides for a path.
+/// `:/` (the root layer) and `:/<dir>` (the remapped layer) put files at the
+/// root of the clone; the excludes after `:/<dir>` are relative to it.
 fn josh_excludes(url: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if url.contains(".git:/:") {
-        out.push("+".to_string());
-    }
+    // The filter starts after the first `.git` of the URL.
+    let Some(start) = url.find(".git:") else {
+        return out;
+    };
     let mut stack = Vec::new();
-    let mut rest = url;
+    let mut rest = &url[start + 4..];
     while let Some(c) = rest.chars().next() {
         if let Some(r) = rest.strip_prefix(":exclude[") {
             stack.push(true);
             rest = r;
+        } else if let Some(r) = rest.strip_prefix(":/") {
+            out.push("+".to_string());
+            rest = &r[r.find([',', '[', ']', ':']).unwrap_or(r.len())..];
         } else if let Some(r) = rest.strip_prefix("::") {
             let end = r.find([',', '[', ']', ':']).unwrap_or(r.len());
             let dir = &r[..end];
@@ -331,22 +438,34 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
         .lines()
         .map(str::to_string)
         .collect();
-    let (repo, _) = load(git, rev, false)?;
+    let (repo, _, map) = load_mapped(git, rev, false, remapped(git)?.as_deref())?;
     known(&repo, layer)?;
     let writable = repo.writable(layer);
     const SHOWN: usize = 20;
     let mut refused = 0;
+    // Staged and excluded paths are clone paths; the rules use repo paths.
     for path in git.staged_paths()? {
-        let owner = repo.owner(&path);
         let why = if let Some(d) = excluded_dir(&excluded, &path) {
             format!("in {d}, which the filter of this clone drops")
-        } else if !owner.is_some_and(|o| writable.contains(o)) {
-            format!(
-                "not writable from {layer} (owned by {})",
-                owner.unwrap_or("no layer")
-            )
         } else {
-            continue;
+            match map.to_repo(&path) {
+                Err(e) => format!("{e:#}"),
+                Ok(rp) => {
+                    let owner = repo.owner(&rp);
+                    if owner.is_some_and(|o| writable.contains(o)) {
+                        continue;
+                    }
+                    let at = if rp == path {
+                        String::new()
+                    } else {
+                        format!("; repo path {rp}")
+                    };
+                    format!(
+                        "not writable from {layer} (owned by {}{at})",
+                        owner.unwrap_or("no layer")
+                    )
+                }
+            }
         };
         if refused < SHOWN {
             eprintln!("E9\t{layer}\t{path}\t{why}");
@@ -587,14 +706,31 @@ fn protected(
     Ok(refused)
 }
 
+/// The remapped layer of the clone, if any. A remapped clone can change
+/// only the contributions of its own layer: the filter drops the `.layer/`
+/// of the other layers.
+fn own_remap(git: &Git, layer: &str) -> Result<Option<String>> {
+    let remap = remapped(git)?;
+    if let Some(r) = &remap
+        && r != layer
+    {
+        bail!(
+            "this clone shows the remapped view of {r}: it cannot change the contributions of {layer}"
+        );
+    }
+    Ok(remap)
+}
+
 /// `layer override` and `layer whiteout`: apply the shared plan to the
 /// working tree. The base comes from `rev`; `contrib.toml` from the disk.
+/// In a remapped clone, `path` and the written files are clone paths.
 fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -> Result<ExitCode> {
     let layer = current(git, layer)?;
-    let (repo, mut blobs) = load(git, rev, true)?;
+    let remap = own_remap(git, &layer)?;
+    let (repo, mut blobs, map) = load_mapped(git, rev, true, remap.as_deref())?;
     known(&repo, &layer)?;
-    let plan = explicit::plan(&repo, &layer, path, op)?;
-    let dest = git.dir().join(&plan.tree);
+    let plan = explicit::plan(&repo, &layer, &map.to_repo(path)?, op)?;
+    let dest = git.dir().join(map.to_view(&plan.tree)?);
     match &plan.content {
         Some(oid) => {
             fs::create_dir_all(dest.parent().unwrap())?;
@@ -603,7 +739,7 @@ fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -
         None if dest.exists() => fs::remove_file(&dest)?,
         None => {}
     }
-    let file = git.dir().join(plan.contrib_file());
+    let file = git.dir().join(map.to_view(&plan.contrib_file())?);
     let old = match fs::read(&file) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -624,19 +760,44 @@ fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -
 
 /// `layer rebase`: apply the shared plan (spec §4.4) to the working tree.
 /// The merge uses `git merge-file`; a conflict keeps markers in the file.
-fn rebase(git: &Git, plan: &rebase::Plan, blobs: &mut impl Blobs) -> Result<ExitCode> {
+/// The plan comes from `rev`, so the files it changes must match `rev`:
+/// else stop before any write. `map` gives the clone path of each file.
+fn rebase(
+    git: &Git,
+    rev: &str,
+    plan: &rebase::Plan,
+    blobs: &mut impl Blobs,
+    map: &Remap,
+) -> Result<ExitCode> {
     for d in &plan.skipped {
         println!("{d}");
     }
     if plan.steps.is_empty() {
         return Ok(exit(!plan.skipped.is_empty()));
     }
+    let differs = |file: &std::path::Path| {
+        format!(
+            "{} does not match {rev}: commit or restore it, then run `layer rebase` again",
+            file.display()
+        )
+    };
+    let file = git.dir().join(map.to_view(&plan.contrib_file())?);
+    let old = fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    let new = plan.rewrite_contrib(&old).with_context(|| differs(&file))?;
+    for step in &plan.steps {
+        if let rebase::Action::Merge { ours, .. } = &step.action {
+            let path = git.dir().join(map.to_view(&step.tree)?);
+            if fs::read(&path).ok() != Some(blobs.read(ours)?) {
+                bail!("{}", differs(&path));
+            }
+        }
+    }
     let tmp = tempdir()?;
     let mut conflicts = false;
     for step in &plan.steps {
         let conflict = match &step.action {
             rebase::Action::Merge { base, lower, .. } => {
-                let ours = git.dir().join(&step.tree);
+                let ours = git.dir().join(map.to_view(&step.tree)?);
                 let (b, l) = (tmp.join("base"), tmp.join("lower"));
                 fs::write(&b, blobs.read(base)?)?;
                 fs::write(&l, blobs.read(lower)?)?;
@@ -660,16 +821,14 @@ fn rebase(git: &Git, plan: &rebase::Plan, blobs: &mut impl Blobs) -> Result<Exit
         };
         let line = step.report(&plan.layer, conflict);
         if conflict {
-            let file = git.dir().join(&step.tree);
+            let file = git.dir().join(map.to_view(&step.tree)?);
             println!("{line}: resolve the markers in {}", file.display());
         } else {
             println!("{line}");
         }
         conflicts |= conflict;
     }
-    let file = git.dir().join(plan.contrib_file());
-    let old = fs::read(&file).with_context(|| format!("read {}", file.display()))?;
-    fs::write(&file, plan.rewrite_contrib(&old)?)?;
+    fs::write(&file, new)?;
     fs::remove_dir_all(&tmp)?;
     Ok(exit(conflicts || !plan.skipped.is_empty()))
 }

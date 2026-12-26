@@ -129,6 +129,15 @@ commit, and changes to `LAYER.toml`, `.layer/` and sealed paths by non-owners
 (read-only) stays a client rule: the server does not know the view. See
 `docs/josh.md` §7-8.
 
+Status 2026-12-26: a remapped Josh clone (`layer josh-filter --remap`,
+spec §4.6) is a full client. `layer setup <layer> --remap` checks the
+layout of the clone and records the remap. The pre-commit hook maps clone
+paths to repo paths before the E9 rules, and reports clone paths. `layer
+view`, `override`, `whiteout`, `rebase`, `check` and `josh-filter` use the
+same map; only `layer checkout` refuses in a remapped clone. `layer rebase`
+stops before any write when `contrib.toml` or an override it merges has an
+uncommitted change (all checkouts). See `docs/josh.md` §8.3.
+
 - ~~Run `josh-proxy` in front of the fixture repo.~~ Done (Phase 2b).
 - Generate one `workspace.josh` (or filter `:/path`) per layer from the
   `LAYER.toml` files.

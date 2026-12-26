@@ -447,7 +447,7 @@ fn checkout_fills_a_no_checkout_clone() {
     assert!(out.status.success());
     assert!(layer(&clone, &["checkout", "platform"]).status.success());
     assert!(clone.join("platform/server.txt").exists());
-    assert!(!clone.join("product").exists());
+    assert!(!clone.join("product/.layer").exists());
     let staged = git(&clone, &["diff", "--cached", "--name-only"]);
     assert_eq!(stdout(&staged), "", "nothing staged after checkout");
 }
@@ -1134,4 +1134,357 @@ fn setup_refuses_layer_dir_the_josh_filter_drops() {
         "{}",
         stderr(&out)
     );
+}
+
+/// A clone with the tree that `josh-filter --remap product` gives (checked
+/// with josh-filter 26.8.28): product's own files at the root, the other
+/// layers at their layer IDs without their `.layer/`. Its origin URL has the
+/// remap filter, as a josh-proxy clone would.
+fn remapped_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (tmp, repo) = fixture();
+    let clone = tmp.path().join("clone");
+    assert!(
+        git(
+            tmp.path(),
+            &["clone", "-q", repo.to_str().unwrap(), "clone"]
+        )
+        .status
+        .success()
+    );
+    git(&clone, &["config", "user.name", "t"]);
+    git(&clone, &["config", "user.email", "t@example.invalid"]);
+    git(&clone, &["config", "commit.gpgsign", "false"]);
+    assert!(
+        git(&clone, &["rm", "-rq", "platform/.layer"])
+            .status
+            .success()
+    );
+    let mv = git(
+        &clone,
+        &[
+            "mv",
+            "product/LAYER.toml",
+            "product/main.txt",
+            "product/.layer",
+            ".",
+        ],
+    );
+    assert!(mv.status.success(), "{}", stderr(&mv));
+    assert!(git(&clone, &["commit", "-qm", "remap"]).status.success());
+    let filter = stdout(&layer(&repo, &["josh-filter", "--remap", "product"]));
+    let url = format!("http://127.0.0.1:1/mono.git{}.git", filter.trim());
+    assert!(
+        git(&clone, &["remote", "set-url", "origin", &url])
+            .status
+            .success()
+    );
+    (tmp, repo, clone)
+}
+
+#[test]
+fn setup_checks_the_remapped_layout() {
+    let (_tmp, repo, clone) = remapped_clone();
+    let out = layer(&clone, &["setup", "product"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--remap"), "{}", stderr(&out));
+    let out = layer(&repo, &["setup", "--remap", "product"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("has repo paths"), "{}", stderr(&out));
+
+    let out = layer(&clone, &["setup", "--remap", "product"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/layer-remap")).unwrap(),
+        "product\n"
+    );
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/layer-excluded")).unwrap(),
+        "+core/\n-core/.layer/\n+platform/\n-platform/.layer/\n-platform/web/\n\
+         +platform/web/\n-platform/web/.layer/\n+\n"
+    );
+}
+
+#[test]
+fn pre_commit_maps_remapped_clone_paths() {
+    let (_tmp, _repo, clone) = remapped_clone();
+    assert!(
+        layer(&clone, &["setup", "--remap", "product"])
+            .status
+            .success()
+    );
+    // Own files at the root and a writable included layer.
+    fs::write(clone.join("main.txt"), "v2\n").unwrap();
+    fs::write(clone.join("platform/server.txt"), "v2\n").unwrap();
+    fs::write(clone.join(".layer/tree/core/branding/logo.txt"), "v2\n").unwrap();
+    let out = git(&clone, &["commit", "-qam", "product+platform"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Read-only core: refused, reported with the clone path.
+    fs::write(clone.join("core/LICENSE"), "changed\n").unwrap();
+    let out = git(&clone, &["commit", "-qam", "edit core"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out)
+            .contains("E9\tproduct\tcore/LICENSE\tnot writable from product (owned by core)"),
+        "{}",
+        stderr(&out)
+    );
+    git(&clone, &["checkout", "-q", "core/LICENSE"]);
+
+    // The `.layer/` of an included layer: the filter drops it.
+    fs::create_dir_all(clone.join("platform/.layer")).unwrap();
+    fs::write(clone.join("platform/.layer/contrib.toml"), "").unwrap();
+    git(&clone, &["add", "-A"]);
+    let out = git(&clone, &["commit", "-qm", "platform .layer"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("E9\tproduct\tplatform/.layer/contrib.toml\tin platform/.layer/"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn view_and_override_use_remapped_clone_paths() {
+    let (_tmp, _repo, clone) = remapped_clone();
+    assert!(
+        layer(&clone, &["setup", "--remap", "product"])
+            .status
+            .success()
+    );
+    // A model A filter drops `platform/.layer/`, so the clone has no
+    // platform override of core/config.yaml.
+    let view = stdout(&layer(&clone, &["view", "product"]));
+    let expected = fs::read_to_string(root().join("fixtures/expected/views/product.tsv"))
+        .unwrap()
+        .replace(
+            "core/config.yaml\tplatform\toverride\tstale",
+            "core/config.yaml\tcore\town",
+        )
+        .replace("product/LAYER.toml", "LAYER.toml")
+        .replace("product/main.txt", "main.txt");
+    let sorted = |s: &str| {
+        let mut l: Vec<String> = s.lines().map(str::to_string).collect();
+        l.sort();
+        l
+    };
+    assert_eq!(sorted(&view), sorted(&expected));
+
+    let out = layer(&clone, &["override", "core/conf.d/10-core.conf"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(clone.join(".layer/tree/core/conf.d/10-core.conf")).unwrap(),
+        "core=1\n"
+    );
+    let contrib = fs::read_to_string(clone.join(".layer/contrib.toml")).unwrap();
+    assert!(
+        contrib.contains("path = \"core/conf.d/10-core.conf\""),
+        "{contrib}"
+    );
+    assert!(!clone.join("product/.layer").exists());
+    git(&clone, &["add", "-A"]);
+    let out = git(&clone, &["commit", "-qm", "override"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let view = stdout(&layer(&clone, &["view", "product"]));
+    assert!(
+        view.contains("core/conf.d/10-core.conf\tproduct\toverride\n"),
+        "{view}"
+    );
+
+    let out = layer(&clone, &["override", "--layer", "platform", "core/LICENSE"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("remapped view of product"),
+        "{}",
+        stderr(&out)
+    );
+    let out = layer(&clone, &["checkout", "product"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("does not work in a remapped clone of product"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// A commit of core that reaches the clone (read-only for product, so
+/// without the hook, as a pull would bring it).
+fn commit_core(clone: &Path, path: &str, text: &str) {
+    fs::write(clone.join(path), text).unwrap();
+    let out = git(clone, &["commit", "-qam", "core", "--no-verify"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// A remapped clone of product with an override of
+/// core/conf.d/10-core.conf (line `a` changed to `A`), made stale by a
+/// change of core to `then`.
+fn remapped_stale_override(then: &str) -> (tempfile::TempDir, PathBuf) {
+    let (tmp, _repo, clone) = remapped_clone();
+    assert!(
+        layer(&clone, &["setup", "--remap", "product"])
+            .status
+            .success()
+    );
+    let conf = "core/conf.d/10-core.conf";
+    commit_core(&clone, conf, "a\nb\nc\nd\n");
+    let out = layer(&clone, &["override", conf]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::write(clone.join(".layer/tree").join(conf), "A\nb\nc\nd\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    let out = git(&clone, &["commit", "-qm", "override"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    commit_core(&clone, conf, then);
+    let check = stdout(&layer(&clone, &["check"]));
+    assert!(
+        check.contains(&format!("W1\tproduct\t{conf}\tstale override")),
+        "{check}"
+    );
+    (tmp, clone)
+}
+
+#[test]
+fn rebase_merges_a_stale_override_in_a_remapped_clone() {
+    let (_tmp, clone) = remapped_stale_override("a\nb\nc\nD\n");
+    let conf = "core/conf.d/10-core.conf";
+    // `core` is an included layer: a directory argument keeps its path.
+    let out = layer(&clone, &["rebase", "core"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), format!("merged\t{conf}\n"));
+    assert_eq!(
+        fs::read_to_string(clone.join(".layer/tree").join(conf)).unwrap(),
+        "A\nb\nc\nD\n"
+    );
+    let base = blob(&clone, &format!("HEAD:{conf}"));
+    let contrib = fs::read_to_string(clone.join(".layer/contrib.toml")).unwrap();
+    assert!(
+        contrib.contains(&format!(
+            "path = \"{conf}\"\nfrom = \"core\"\nbase = \"{base}\"\n"
+        )),
+        "{contrib}"
+    );
+    assert!(!clone.join("product/.layer").exists());
+    let out = git(&clone, &["commit", "-qam", "rebase"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let check = stdout(&layer(&clone, &["check"]));
+    assert!(!check.contains(conf), "{check}");
+}
+
+#[test]
+fn rebase_conflict_in_a_remapped_clone_keeps_markers() {
+    let (_tmp, clone) = remapped_stale_override("X\nb\nc\nd\n");
+    let conf = "core/conf.d/10-core.conf";
+    let out = layer(&clone, &["rebase", "core/conf.d"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let file = clone.join(".layer/tree").join(conf);
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "E7\tproduct\t{conf}\tconflict: resolve the markers in {}\n",
+            file.display()
+        )
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.starts_with("<<<<<<< override\nA\n=======\nX\n>>>>>>> lower\n"),
+        "{text}"
+    );
+    // Another layer: the filter drops its `.layer/`.
+    let out = layer(&clone, &["rebase", "--layer", "platform"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("remapped view of product"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn rebase_accepts_a_stale_whiteout_in_a_remapped_clone() {
+    let (_tmp, _repo, clone) = remapped_clone();
+    assert!(
+        layer(&clone, &["setup", "--remap", "product"])
+            .status
+            .success()
+    );
+    let old = blob(&clone, "HEAD:core/legacy.txt");
+    commit_core(&clone, "core/legacy.txt", "old feature v2\n");
+    let new = blob(&clone, "HEAD:core/legacy.txt");
+    let file = clone.join(".layer/contrib.toml");
+    let before = fs::read_to_string(&file).unwrap();
+    let out = layer(&clone, &["rebase"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "W1\tproduct\tcore/legacy.txt\tstale whiteout: the lower content changed from core \
+             {} to core {}; review it, then rebase it with --accept\n",
+            &old[..12],
+            &new[..12]
+        )
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    let out = layer(&clone, &["rebase", "--accept", "core/legacy.txt"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "accepted\tcore/legacy.txt\twhiteout now hides core {}\n",
+            &new[..12]
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        before.replace(&old, &new)
+    );
+    let out = git(&clone, &["commit", "-qam", "accept"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let check = stdout(&layer(&clone, &["check"]));
+    assert!(!check.contains("core/legacy.txt"), "{check}");
+}
+
+/// The plan comes from HEAD: a file it changes with an uncommitted change
+/// stops the rebase before any write, with the path in the error.
+#[test]
+fn rebase_refuses_uncommitted_records_and_overrides() {
+    let (_tmp, repo) = fixture();
+    // A stale override of platform (fixture) and a stale whiteout of product.
+    fs::write(repo.join("core/legacy.txt"), "old feature v2\n").unwrap();
+    assert!(git(&repo, &["commit", "-qam", "core"]).status.success());
+
+    assert!(layer(&repo, &["checkout", "product"]).status.success());
+    let file = repo.join("product/.layer/contrib.toml");
+    let old = blob(&repo, "HEAD~:core/legacy.txt");
+    let dirty = fs::read_to_string(&file)
+        .unwrap()
+        .replace(&old, &"0".repeat(40));
+    fs::write(&file, &dirty).unwrap();
+    let out = layer(&repo, &["rebase", "--accept"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains(&format!("{} does not match HEAD", file.display())),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("whiteout record of core/legacy.txt"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), dirty);
+    git(&repo, &["checkout", "-q", "--", "."]);
+
+    assert!(layer(&repo, &["checkout", "platform"]).status.success());
+    let mine = repo.join("platform/.layer/tree/core/config.yaml");
+    fs::write(&mine, "log: text\n").unwrap();
+    let contrib = repo.join("platform/.layer/contrib.toml");
+    let before = fs::read_to_string(&contrib).unwrap();
+    let out = layer(&repo, &["rebase"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains(&format!("{} does not match HEAD", mine.display())),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "log: text\n");
+    assert_eq!(fs::read_to_string(&contrib).unwrap(), before);
 }

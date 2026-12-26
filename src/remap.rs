@@ -3,9 +3,11 @@
 //! view paths (what a remapped workspace shows) and repo view paths (the
 //! keys of `Repo::view`).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Result, bail};
 
-use crate::model::{ROOT, Repo, prefix, under};
+use crate::model::{Blobs, LAYER_FILE, LayerToml, Oid, ROOT, Repo, prefix, under};
 
 /// Path map of one view. `Remap::identity()` keeps every path.
 #[derive(Debug, Clone, Default)]
@@ -37,6 +39,51 @@ impl Remap {
             );
         }
         let mut included: Vec<String> = closure.iter().filter(|c| *c != layer).cloned().collect();
+        included.sort_by_key(|c| std::cmp::Reverse(c.len()));
+        Ok(Self {
+            layer: Some(layer.to_string()),
+            included,
+        })
+    }
+
+    /// The map of a clone that shows the remapped view of `layer`, from the
+    /// clone's own tree (clone paths): the `LAYER.toml` of `layer` is at the
+    /// root, and each included layer's is at its layer ID. Same closure walk
+    /// as `Repo`: an include with no `LAYER.toml` is skipped.
+    pub fn from_clone(
+        layer: &str,
+        files: &BTreeMap<String, Oid>,
+        blobs: &mut dyn Blobs,
+    ) -> Result<Self> {
+        if layer == ROOT {
+            return Ok(Self::identity());
+        }
+        let mut found = BTreeSet::new();
+        let mut stack = vec![layer.to_string()];
+        while let Some(id) = stack.pop() {
+            if found.contains(&id) {
+                continue;
+            }
+            if id == ROOT {
+                bail!("layer {layer} includes the root layer, so a remapped clone cannot show it");
+            }
+            let file = if id == layer {
+                LAYER_FILE.to_string()
+            } else {
+                format!("{}{LAYER_FILE}", prefix(&id))
+            };
+            let Some(oid) = files.get(&file) else {
+                if id == layer {
+                    bail!("no {LAYER_FILE} at the root: not a remapped clone of {layer}");
+                }
+                continue;
+            };
+            // A bad file is E8 later, when `Repo` loads the mapped tree.
+            let cfg = LayerToml::parse(&blobs.read(oid)?).unwrap_or_default();
+            stack.extend(cfg.include);
+            found.insert(id);
+        }
+        let mut included: Vec<String> = found.into_iter().filter(|c| c != layer).collect();
         included.sort_by_key(|c| std::cmp::Reverse(c.len()));
         Ok(Self {
             layer: Some(layer.to_string()),
@@ -100,6 +147,26 @@ impl Remap {
             }
             Err(e) => bail!("{path} has no repo path: {e}"),
         }
+    }
+
+    /// `to_repo` for a path that can be a directory: the repo directory
+    /// that holds the paths of other layers whose views are under `dir`.
+    /// An included layer, or a directory above one, keeps its path. A
+    /// directory of the remapped layer that holds an included layer is
+    /// refused: that layer shows at its own ID, not under `dir`.
+    pub fn dir_to_repo(&self, dir: &str) -> Result<String> {
+        if self.included.iter().any(|i| i == dir || under(i, dir)) {
+            return Ok(dir.to_string());
+        }
+        let repo = self.to_repo(dir)?;
+        if let Some(i) = self.included.iter().find(|i| under(i, &repo)) {
+            bail!(
+                "{dir} is the directory {repo} of layer {}, but layer {i} in it shows at \
+                 {i}, not under {dir}: name a path of {i} instead",
+                self.layer.as_deref().unwrap_or_default()
+            );
+        }
+        Ok(repo)
     }
 }
 
