@@ -613,3 +613,153 @@ fn layer_override_and_whiteout_refusals() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not a layer workspace"), "{err}");
 }
+
+impl Ws {
+    fn mono(&self) -> PathBuf {
+        self.tmp.path().join("mono")
+    }
+
+    fn id(&self, cwd: &Path, rev: &str) -> String {
+        self.ok(cwd, &["log", "--no-graph", "-r", rev, "-T", "change_id"])
+    }
+
+    /// In the full workspace `mono`: two commits on `main` write `files`
+    /// (path, side A, side B), then B is rebased onto A. Returns B, a
+    /// commit with a conflict at each path.
+    fn conflict(&self, files: &[(&str, &str, &str)]) -> String {
+        let mono = self.mono();
+        let put = |side_a: bool| {
+            for (path, a, b) in files {
+                let content = if side_a { a } else { b };
+                fs::write(mono.join(path), format!("{content}\n")).unwrap();
+            }
+        };
+        self.ok(&mono, &["new", "main", "-m", "side A"]);
+        let a = self.id(&mono, "@");
+        put(true);
+        self.ok(&mono, &["new", "main", "-m", "side B"]);
+        let b = self.id(&mono, "@");
+        put(false);
+        self.ok(&mono, &["rebase", "-r", "@", "-o", &a]);
+        b
+    }
+
+    /// Repo paths with a conflict in `@`.
+    fn conflicts(&self) -> Vec<String> {
+        let out = self.jj(&self.dir(), &["resolve", "--list"]);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn files(&self) -> BTreeMap<String, String> {
+        let mut files = BTreeMap::new();
+        disk(&self.dir(), &self.dir(), &mut files);
+        files
+    }
+}
+
+const CONF: &str = "core/conf.d/20-product.conf";
+const CONF_TREE: &str = "product/.layer/tree/core/conf.d/20-product.conf";
+
+#[test]
+fn conflict_in_a_contribution_shows_with_markers_and_resolves() {
+    let ws = Ws::new("product");
+    let b = ws.conflict(&[
+        (CONF_TREE, "product=A", "product=B"),
+        ("product/main.txt", "main A", "main B"),
+    ]);
+    // The check-out of a conflicted commit works.
+    ws.ok(&ws.dir(), &["new", &b]);
+    assert_eq!(ws.conflicts(), [CONF_TREE, "product/main.txt"]);
+    let text = ws.read(CONF).unwrap();
+    assert!(text.contains("<<<<<<<"), "{text}");
+    assert!(
+        text.contains("product=A") && text.contains("product=B"),
+        "{text}"
+    );
+    assert!(ws.read("product/main.txt").unwrap().contains("<<<<<<<"));
+    // An edit that keeps the markers keeps the conflict at the repo path.
+    let p = ws.dir().join(CONF);
+    let edited = fs::read_to_string(&p)
+        .unwrap()
+        .replace("product=B", "product=C");
+    fs::write(&p, edited).unwrap();
+    assert_eq!(ws.summary(), [format!("M {CONF_TREE}")]);
+    assert_eq!(ws.conflicts(), [CONF_TREE, "product/main.txt"]);
+    assert!(ws.show(CONF_TREE).contains("product=C"));
+    assert!(ws.read(CONF).unwrap().contains("product=C"));
+    // A resolution in the view resolves the repo path.
+    ws.write(CONF, "product=3");
+    ws.write("product/main.txt", "main 3");
+    ws.summary();
+    assert!(ws.conflicts().is_empty());
+    assert_eq!(ws.show(CONF_TREE), "product=3");
+    assert_eq!(ws.show("product/main.txt"), "main 3");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn conflicted_contrib_toml_refuses_the_view() {
+    let ws = Ws::new("product");
+    let contrib = "product/.layer/contrib.toml";
+    let before = ws.files();
+    let old = ws.show(contrib);
+    let with = |path: &str| format!("{old}\n[[whiteout]]\npath = \"{path}\"\nbase = \"x\"");
+    let b = ws.conflict(&[(
+        contrib,
+        &with("core/conf.d/10-core.conf"),
+        &with("core/config.yaml"),
+    )]);
+    let out = ws.jj(&ws.dir(), &["new", &b]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "product/.layer/contrib.toml has a conflict, and the view of layer product needs it"
+        ),
+        "{err}"
+    );
+    // The disk keeps the old view.
+    assert_eq!(ws.files(), before);
+    // Resolve in the full workspace, then move this one there.
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", &b, "-m", "resolve"]);
+    let resolved = format!("{}\n", with("core/conf.d/10-core.conf"));
+    fs::write(mono.join(contrib), resolved).unwrap();
+    let fixed = ws.id(&mono, "@");
+    ws.ok(&ws.dir(), &["--ignore-working-copy", "new", &fixed]);
+    ws.ok(&ws.dir(), &["workspace", "update-stale"]);
+    assert_eq!(ws.read("core/conf.d/10-core.conf"), None);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn conflict_outside_the_closure_does_not_change_the_view() {
+    let ws = Ws::new("platform");
+    let before = ws.files();
+    let b = ws.conflict(&[
+        ("product/main.txt", "main A", "main B"),
+        (
+            "product/LAYER.toml",
+            "include = [\"platform/web\"]",
+            "include = [\"platform\"]",
+        ),
+        ("product/.layer/contrib.toml", "", "# b"),
+    ]);
+    ws.ok(&ws.dir(), &["new", &b]);
+    assert_eq!(ws.files(), before);
+    ws.write("platform/server.txt", "v2");
+    assert_eq!(ws.summary(), ["M platform/server.txt"]);
+    assert_eq!(
+        ws.conflicts(),
+        [
+            "product/.layer/contrib.toml",
+            "product/LAYER.toml",
+            "product/main.txt"
+        ]
+    );
+    assert_eq!(ws.read("platform/server.txt").unwrap(), "v2");
+}

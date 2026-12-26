@@ -5,6 +5,11 @@
 //! copy engine) tracks the *view* tree on disk. `check_out` builds the view
 //! tree from the repo tree; `snapshot` diffs the view tree and writes the
 //! mapped changes into the repo tree.
+//!
+//! Conflicts (docs/jj.md §5, item 2): a conflicted file shows at its view
+//! path as the same jj conflict, so `TreeState` writes it with markers and
+//! a resolution maps back like any edit. A conflicted `LAYER.toml` or
+//! `contrib.toml` that the view needs makes the view fail.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -14,11 +19,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{AsyncReadExt as _, StreamExt as _};
-use jj_lib::backend::{CopyId, TreeId, TreeValue};
+use jj_lib::backend::{CopyId, MergedTreeValue, TreeId, TreeValue};
 use jj_lib::commit::Commit;
+use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::local_working_copy::{TreeState, TreeStateSettings};
 use jj_lib::lock::FileLock;
 use jj_lib::matchers::EverythingMatcher;
+use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
@@ -31,7 +38,7 @@ use jj_lib::working_copy::{
     CheckoutError, CheckoutStats, LockedWorkingCopy, ResetError, SnapshotError, SnapshotOptions,
     SnapshotStats, UntrackedReason, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
 };
-use layer::model::{Blobs, Diag, Kind, Repo};
+use layer::model::{Blobs, Diag, Kind, ROOT, Repo, is_reserved, layer_file_id};
 use layer::writeback::{Change, RepoChange, tree_path, write_back};
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -47,17 +54,52 @@ fn other(message: impl Into<String>) -> BoxError {
     message.into().into()
 }
 
+/// A tree as jj stores it: one tree ID per term, and the conflict labels.
+type TreeRef = (Merge<TreeId>, ConflictLabels);
+
+fn tree_ref(t: &MergedTree) -> TreeRef {
+    let (ids, labels) = t.tree_ids_and_labels();
+    (ids.clone(), labels.clone())
+}
+
+fn merged_tree(store: &Arc<Store>, (ids, labels): &TreeRef) -> MergedTree {
+    MergedTree::new(store.clone(), ids.clone(), labels.clone())
+}
+
 /// Our state next to jj's `tree_state` file: layer, operation, workspace,
-/// the repo tree and its view tree. One `key value` line each.
+/// the repo tree and its view tree. One `key value` line each. A
+/// conflicted tree has one `tree` line per term and one `tree_label` line
+/// per label (the same for `view`).
 #[derive(Clone)]
 struct LayerState {
     layer: String,
     op: OperationId,
     workspace: WorkspaceNameBuf,
-    tree: TreeId,
+    tree: TreeRef,
     /// View of `tree`. It differs from jj's `tree_state` tree only at
     /// refused edits. `None` in a state file from before this field.
-    view: Option<TreeId>,
+    view: Option<TreeRef>,
+}
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some(c) => out.push(c),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 impl LayerState {
@@ -65,14 +107,22 @@ impl LayerState {
 
     fn save(&self, dir: &std::path::Path) -> Result<(), WorkingCopyStateError> {
         let mut text = format!(
-            "layer {}\nop {}\nworkspace {}\ntree {}\n",
+            "layer {}\nop {}\nworkspace {}\n",
             self.layer,
             self.op.hex(),
             self.workspace.as_str(),
-            self.tree.hex()
         );
+        let mut put = |key: &str, (ids, labels): &TreeRef| {
+            for id in ids.iter() {
+                text.push_str(&format!("{key} {}\n", id.hex()));
+            }
+            for label in labels.as_slice() {
+                text.push_str(&format!("{key}_label {}\n", escape(label)));
+            }
+        };
+        put("tree", &self.tree);
         if let Some(view) = &self.view {
-            text.push_str(&format!("view {}\n", view.hex()));
+            put("view", view);
         }
         // Write a temp file, then rename: a crash leaves the old state.
         let tmp = dir.join(format!("{}.tmp", Self::FILE));
@@ -83,35 +133,77 @@ impl LayerState {
     fn load(dir: &std::path::Path) -> Result<Self, WorkingCopyStateError> {
         let text =
             fs::read_to_string(dir.join(Self::FILE)).map_err(|e| err("read layer_state", e))?;
-        let kv: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once(' ')).collect();
+        let mut kv: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (k, v) in text.lines().filter_map(|l| l.split_once(' ')) {
+            kv.entry(k).or_default().push(v);
+        }
+        let bad = |what: &str, k: &str| err("bad layer_state", other(format!("{what} {k}")));
         let get = |k: &str| {
             kv.get(k)
-                .copied()
-                .ok_or_else(|| err("bad layer_state", other(format!("missing {k}"))))
+                .and_then(|v| v.first().copied())
+                .ok_or_else(|| bad("missing", k))
         };
-        let bad = |k: &str| err("bad layer_state", other(format!("bad hex {k}")));
+        let tree = |k: &str| -> Result<Option<TreeRef>, WorkingCopyStateError> {
+            let Some(hexes) = kv.get(k) else {
+                return Ok(None);
+            };
+            let ids = hexes
+                .iter()
+                .map(|h| TreeId::try_from_hex(h).ok_or_else(|| bad("bad hex", k)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let labels: Vec<String> = kv
+                .get(format!("{k}_label").as_str())
+                .map(|v| v.iter().map(|l| unescape(l)).collect())
+                .unwrap_or_default();
+            if ids.len() % 2 == 0 || !(labels.is_empty() || labels.len() == ids.len()) {
+                return Err(bad("bad term count", k));
+            }
+            Ok(Some((
+                Merge::from_vec(ids),
+                ConflictLabels::from_vec(labels),
+            )))
+        };
         Ok(Self {
             layer: get("layer")?.to_string(),
-            op: OperationId::try_from_hex(get("op")?).ok_or_else(|| bad("op"))?,
+            op: OperationId::try_from_hex(get("op")?).ok_or_else(|| bad("bad hex", "op"))?,
             workspace: get("workspace")?.into(),
-            tree: TreeId::try_from_hex(get("tree")?).ok_or_else(|| bad("tree"))?,
-            view: match kv.get("view") {
-                Some(v) => Some(TreeId::try_from_hex(v).ok_or_else(|| bad("view"))?),
-                None => None,
-            },
+            tree: tree("tree")?.ok_or_else(|| bad("missing", "tree"))?,
+            view: tree("view")?,
         })
     }
 }
 
-/// Repo paths and values of a resolved repo tree, plus the blobs that the
-/// layer model reads.
+/// Repo paths and values of a repo tree, plus the blobs that the layer
+/// model reads.
 pub(crate) struct RepoTree {
+    /// Resolved paths.
     pub(crate) values: BTreeMap<String, TreeValue>,
+    /// Conflicted paths. The model sees each as a file with a `conflict_oid`.
+    conflicts: BTreeMap<String, MergedTreeValue>,
     blobs: HashMap<String, Vec<u8>>,
+}
+
+const CONFLICT: &str = "conflict:";
+
+/// A stand-in blob ID for a conflicted value, unique per value.
+fn conflict_oid(value: &MergedTreeValue) -> String {
+    let terms: Vec<String> = value
+        .iter()
+        .map(|t| {
+            t.as_ref()
+                .map_or("-".into(), |v| id_hex(v).unwrap_or("?".into()))
+        })
+        .collect();
+    format!("{CONFLICT}{}", terms.join(","))
 }
 
 impl Blobs for RepoTree {
     fn read(&mut self, oid: &str) -> anyhow::Result<Vec<u8>> {
+        if oid.starts_with(CONFLICT) {
+            // The model reports E7 for a conflicted override, and E8 for
+            // conflicted metadata.
+            return Ok(b"<<<<<<< conflict\n".to_vec());
+        }
         self.blobs
             .get(oid)
             .cloned()
@@ -139,18 +231,20 @@ fn model_reads(path: &str) -> bool {
 pub(crate) async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
     let store = tree.store();
     let mut values = BTreeMap::new();
+    let mut conflicts = BTreeMap::new();
     let mut blobs = HashMap::new();
     let mut entries = tree.entries();
     while let Some((path, value)) = entries.next().await {
-        let value = value?;
-        let Some(Some(v)) = value.as_resolved() else {
-            return Err(other(format!(
-                "{}: conflicted files are not supported by the layer working copy",
-                path.as_internal_file_string()
-            )));
-        };
         let p = path.as_internal_file_string().to_string();
-        if let TreeValue::File { id, .. } = v
+        let v = match value?.into_resolved() {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(conflict) => {
+                conflicts.insert(p, conflict);
+                continue;
+            }
+        };
+        if let TreeValue::File { id, .. } = &v
             && model_reads(&p)
         {
             let mut buf = Vec::new();
@@ -161,34 +255,116 @@ pub(crate) async fn read_tree(tree: &MergedTree) -> Result<RepoTree, BoxError> {
                 .await?;
             blobs.insert(id.hex(), buf);
         }
-        values.insert(p, v.clone());
+        values.insert(p, v);
     }
-    Ok(RepoTree { values, blobs })
+    Ok(RepoTree {
+        values,
+        conflicts,
+        blobs,
+    })
 }
 
 pub(crate) fn load_repo(rt: &mut RepoTree) -> Result<Repo, BoxError> {
-    let files = rt
+    let resolved = rt
         .values
         .iter()
-        .filter_map(|(p, v)| id_hex(v).map(|h| (p.clone(), h)))
-        .collect();
+        .filter_map(|(p, v)| id_hex(v).map(|h| (p.clone(), h)));
+    let conflicted = rt
+        .conflicts
+        .iter()
+        .map(|(p, v)| (p.clone(), conflict_oid(v)));
+    let files = resolved.chain(conflicted).collect();
     let mut repo = Repo::load(files, rt).map_err(|e| other(e.to_string()))?;
     repo.load_contribs(rt).map_err(|e| other(e.to_string()))?;
     Ok(repo)
 }
 
-/// The view tree of `layer` for a repo tree.
+/// The layer whose `LAYER.toml` or `contrib.toml` is at `path`.
+fn metadata_of(path: &str) -> Option<String> {
+    if let Some(id) = layer_file_id(path) {
+        return Some(id);
+    }
+    if path == ".layer/contrib.toml" {
+        return Some(ROOT.to_string());
+    }
+    path.strip_suffix("/.layer/contrib.toml")
+        .filter(|id| !is_reserved(id))
+        .map(str::to_string)
+}
+
+/// Refuse a view that needs conflicted layer metadata. The model has no
+/// single answer for it, and a write-back of a rewritten `contrib.toml`
+/// would drop the records of the other sides. Metadata of a layer outside
+/// the closure does not change the view, so it can stay conflicted.
+fn check_metadata(repo: &Repo, rt: &RepoTree, layer: &str) -> Result<(), BoxError> {
+    let closure = repo.closure(layer);
+    for (path, value) in &rt.conflicts {
+        let Some(id) = metadata_of(path) else {
+            continue;
+        };
+        // A side without this layer gives its files to the parent layer.
+        let gone = layer_file_id(path).is_some() && value.iter().any(Option::is_none);
+        let parent_shown = repo.owner(&id).is_some_and(|o| closure.contains(o));
+        if closure.contains(&id) || (gone && parent_shown) {
+            return Err(other(format!(
+                "{path} has a conflict, and the view of layer {layer} needs it. Resolve it \
+                 in a workspace without a layer working copy (for example with `jj resolve`), \
+                 then run `jj workspace update-stale` in this workspace"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Set a value that can be a conflict. A conflict must have as many sides
+/// as the builder's base tree.
+fn set_value(
+    builder: &mut MergedTreeBuilder,
+    path: RepoPathBuf,
+    value: MergedTreeValue,
+) -> Result<(), BoxError> {
+    match value.into_resolved() {
+        Ok(v) => builder.set_or_remove(path, v),
+        Err(conflict) => builder
+            .set_or_remove_merge(path.clone(), conflict)
+            .map_err(|_| {
+                other(format!(
+                    "{}: the conflict has another number of sides than the commit. Resolve it \
+                     in a workspace without a layer working copy",
+                    path.as_internal_file_string()
+                ))
+            })?,
+    }
+    Ok(())
+}
+
+/// The view tree of `layer` for a repo tree. A conflicted source path
+/// gives the same conflict at its view path.
 async fn view_tree(tree: &MergedTree, layer: &str) -> Result<MergedTree, BoxError> {
     let mut rt = read_tree(tree).await?;
     let repo = load_repo(&mut rt)?;
+    check_metadata(&repo, &rt, layer)?;
+    let view = repo.view(layer, &mut Vec::new());
+    let store = tree.store();
     // A commit without the layer (`jj new root()`) has an empty view.
-    let mut builder = MergedTreeBuilder::new(tree.store().empty_merged_tree());
-    for (path, e) in repo.view(layer, &mut Vec::new()) {
+    if view.is_empty() {
+        return Ok(store.empty_merged_tree());
+    }
+    // The base has the terms and labels of the repo tree, so that its
+    // conflicted values fit. `write_tree` simplifies the result.
+    let empty = Merge::repeated(store.empty_tree_id().clone(), tree.tree_ids().num_sides());
+    let base = MergedTree::new(store.clone(), empty, tree.labels().clone());
+    let mut builder = MergedTreeBuilder::new(base);
+    for (path, e) in view {
         let src = match e.kind {
             Kind::Own => path.clone(),
             _ => tree_path(&e.source, &path),
         };
-        builder.set_or_remove(repo_path(&path)?, Some(rt.values[&src].clone()));
+        let value = match rt.conflicts.get(&src) {
+            Some(conflict) => conflict.clone(),
+            None => Merge::resolved(Some(rt.values[&src].clone())),
+        };
+        set_value(&mut builder, repo_path(&path)?, value)?;
     }
     Ok(builder.write_tree().await?)
 }
@@ -244,9 +420,9 @@ impl LayerWorkingCopy {
             &settings,
         )
         .map_err(|e| err("load tree state", e))?;
-        let repo_tree = MergedTree::resolved(store.clone(), state.tree.clone());
+        let repo_tree = merged_tree(&store, &state.tree);
         let view = match &state.view {
-            Some(id) => MergedTree::resolved(store.clone(), id.clone()),
+            Some(view) => merged_tree(&store, view),
             None => tree_state.current_tree().clone(),
         };
         Ok(Self {
@@ -336,8 +512,8 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
             layer,
             op: operation_id,
             workspace: workspace_name,
-            tree: store.empty_tree_id().clone(),
-            view: Some(store.empty_tree_id().clone()),
+            tree: tree_ref(&store.empty_merged_tree()),
+            view: Some(tree_ref(&store.empty_merged_tree())),
         }
         .save(&state_path)?;
         Ok(Box::new(LayerWorkingCopy::open(
@@ -381,7 +557,7 @@ struct Mapped {
     /// Refused edits: they stay on disk and out of the commit.
     refused: Vec<Diag>,
     /// Disk value of each view path whose edit is not in `tree`.
-    kept: Vec<(RepoPathBuf, Option<TreeValue>)>,
+    kept: Vec<(RepoPathBuf, MergedTreeValue)>,
 }
 
 impl LockedLayerWorkingCopy {
@@ -398,15 +574,17 @@ impl LockedLayerWorkingCopy {
         while let Some(entry) = diff.next().await {
             let path = entry.path.as_internal_file_string().to_string();
             let after = entry.values?.after;
-            let (change, value) = match after.as_resolved() {
-                Some(None) => (Change::Delete, None),
-                Some(Some(v)) if id_hex(v).is_some() => {
-                    (Change::Put(id_hex(v).unwrap()), Some(v.clone()))
-                }
-                _ => return Err(other(format!("{path}: unsupported file type or conflict"))),
+            // A conflict that is still there after an edit maps like a
+            // file: it goes to the same repo path as its resolution would.
+            let is_tree = |t: &Option<TreeValue>| matches!(t, Some(TreeValue::Tree(_)));
+            let change = match after.as_resolved() {
+                Some(None) => Change::Delete,
+                Some(Some(v)) if id_hex(v).is_some() => Change::Put(id_hex(v).unwrap()),
+                None if !after.iter().any(is_tree) => Change::Put(conflict_oid(&after)),
+                _ => return Err(other(format!("{path}: unsupported file type"))),
             };
             changes.insert(path.clone(), change);
-            after_values.insert(path, value);
+            after_values.insert(path, after);
         }
 
         let mut rt = read_tree(&self.wc.repo_tree).await?;
@@ -442,15 +620,15 @@ impl LockedLayerWorkingCopy {
                 RepoChange::Put { from, .. } => after_values[&from].clone(),
                 RepoChange::Bytes(bytes) => {
                     let id = self.wc.store.write_file(&rp, &mut bytes.as_slice()).await?;
-                    Some(TreeValue::File {
+                    Merge::normal(TreeValue::File {
                         id,
                         executable: false,
                         copy_id: CopyId::placeholder(),
                     })
                 }
-                RepoChange::Delete => None,
+                RepoChange::Delete => Merge::absent(),
             };
-            builder.set_or_remove(rp, value);
+            set_value(&mut builder, rp, value)?;
         }
         let kept = kept
             .into_iter()
@@ -495,18 +673,12 @@ impl LockedLayerWorkingCopy {
     }
 
     /// Set the repo tree and its view tree.
-    fn set_trees(&mut self, tree: MergedTree, view: MergedTree) -> Result<(), BoxError> {
-        let resolved = |t: &MergedTree| {
-            t.tree_ids().as_resolved().cloned().ok_or_else(|| {
-                other("conflicted commits are not supported by the layer working copy")
-            })
-        };
-        self.wc.state.tree = resolved(&tree)?;
-        self.wc.state.view = Some(resolved(&view)?);
+    fn set_trees(&mut self, tree: MergedTree, view: MergedTree) {
+        self.wc.state.tree = tree_ref(&tree);
+        self.wc.state.view = Some(tree_ref(&view));
         self.wc.repo_tree = tree;
         self.wc.view = view;
         self.dirty = true;
-        Ok(())
     }
 }
 
@@ -585,20 +757,20 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             warn_refused(&self.wc.state.layer, &mapped.refused);
             let mut builder = MergedTreeBuilder::new(new_view.clone());
             for (path, value) in mapped.kept {
-                if value.is_some() {
+                if value.is_present() {
                     // `jj status` lists it as untracked.
                     stats
                         .untracked_paths
                         .insert(path.clone(), UntrackedReason::FileNotAutoTracked);
                 }
-                builder.set_or_remove(path, value);
+                set_value(&mut builder, path, value).map_err(snap_err)?;
             }
             target = builder.write_tree().await.map_err(|e| snap_err(e.into()))?;
         }
         if !same(&target, &disk) {
             self.pending_view = Some(target);
         }
-        self.set_trees(mapped.tree, new_view).map_err(snap_err)?;
+        self.set_trees(mapped.tree, new_view);
         Ok((self.wc.repo_tree.clone(), stats))
     }
 
@@ -616,7 +788,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         self.save_refused().await.map_err(co_err)?;
         self.pending_view = None;
         let stats = self.wc.tree_state.check_out(&view).await?;
-        self.set_trees(tree, view).map_err(co_err)?;
+        self.set_trees(tree, view);
         Ok(stats)
     }
 
@@ -632,7 +804,8 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             .map_err(reset_err)?;
         self.pending_view = None;
         self.wc.tree_state.reset(&view).await?;
-        self.set_trees(tree, view).map_err(reset_err)
+        self.set_trees(tree, view);
+        Ok(())
     }
 
     async fn recover(&mut self, commit: &Commit) -> Result<(), ResetError> {
@@ -642,7 +815,8 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             .map_err(reset_err)?;
         self.pending_view = None;
         self.wc.tree_state.recover(&view).await?;
-        self.set_trees(tree, view).map_err(reset_err)
+        self.set_trees(tree, view);
+        Ok(())
     }
 
     fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError> {
