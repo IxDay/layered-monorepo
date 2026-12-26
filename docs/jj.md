@@ -676,3 +676,44 @@ Left: the full closure read of `jj layer-override` and `jj
 layer-whiteout` to plan (300 MB at 1M), and a full build for changes of
 `include`, `slots`, `dropins` and `sealed` (O(closure), about 1.5 s CPU
 more than an edit at 1M).
+
+### 7.7 Watchman, 2026-12-26
+
+The stat of the view at each snapshot (§7.3 item 2) was the cost left
+for daily commands. `jj-layer` now builds `jj-cli` with the `watchman`
+feature. With `fsmonitor.backend = "watchman"`, `TreeState::snapshot`
+stats only the paths that watchman reports. The layer code needs no
+change: it passes the user settings to `TreeState`. Setup, checks and
+the go/no-go table: `docs/phase4.md` §3.1.
+
+`scripts/jj-scale.nu --fsmonitor` runs the same steps with a private
+watchman daemon. All scripted commits have the same Git tree IDs with
+and without watchman, at 100k and at 1M (the IDs of §7.6). Load average
+45-280 during the runs. Wall s / CPU s / max RSS MB, 1M files, view
+385k:
+
+| Step | without watchman | with watchman |
+|---|---|---|
+| `new main` (first check-out) | 780 / 110 / 307 | 92 / 84 / 572 |
+| first `status` after it | 7.52 / 4.71 / 91 | 2.75 / 6.17 / 242 |
+| `status`, no edits (again) | 6.52 / 3.94 / 109 | 0.26 / 0.09 / 113 |
+| `status` after an edit of 1 file | 5.65 / 4.05 / 137 | 0.84 / 0.16 / 165 |
+| `status` after an edit of 100 files | 6.55 / 4.39 / 134 | 0.57 / 0.23 / 165 |
+| `commit -m one` | 4.51 / 4.21 / 111 | 0.31 / 0.10 / 137 |
+| `new main-` | 8.28 / 4.65 / 155 | 1.00 / 0.32 / 179 |
+| `edit one`, `edit hundred`, `edit one` | 5.9-6.6 / 4.2-4.5 / 143-168 | 0.36-1.54 / 0.22-0.38 / 168-193 |
+| `layer-override A`, `layer-whiteout B` | 9.2-10.6 / 4.7-4.8 / 257-259 | 0.43-0.45 / 0.37-0.38 / 365-384 |
+| `status` after `sealed`, `include` (full view) | 15.8-17.5 / 5.4-5.5 / 324-428 | 1.9-4.9 / 1.0-1.2 / 548-580 |
+| switch, 5,000 view files | 19.5-24.9 / 6.0-6.6 | 2.0-2.4 / 1.6-1.9 |
+| switch, 20,000 view files | 50-83 / 10.6-11.8 | 5.0-12.8 / 4.7-6.3 |
+
+At 100k (view 42k): `status` without edits 0.28 -> 0.02 s CPU, edit
+steps 0.29-0.40 -> 0.02-0.10 s CPU, first check-out 9.6 -> 11.5 s CPU.
+
+Result: a command without a tree change now costs 0.1-0.4 s CPU at 1M,
+not 4-5 s. The first `status` after a check-out still stats the new
+files once. The daemon used 63 s CPU and 12 MB for the whole 1M run.
+Left: the first check-out (file writes) and the full builds of §7.6.
+Watchman picks the closest directory with a `.watchmanconfig` or a
+`.git` as its root, so a workspace inside another checkout makes it
+watch that whole checkout (`docs/phase4.md` §4, question 6).

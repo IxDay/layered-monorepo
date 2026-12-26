@@ -56,6 +56,10 @@ depends = ["release"]
 run = "nu scripts/josh-proxy-e2e.nu"
 
 [tasks.jj-scale]
-description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--switch N,N] [--keep]"
+description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--switch N,N] [--fsmonitor] [--keep]"
 depends = ["release"]
 run = "nu scripts/jj-scale.nu"
+
+[tasks.e2e-watchman]
+description = "jj-layer e2e tests with fsmonitor.backend = watchman (docs/phase4.md §3.1)"
+run = "nu scripts/e2e-watchman.nu"
