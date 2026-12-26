@@ -44,10 +44,14 @@ Rules:
 
 ## 3. Model A: selection
 
-1. A checkout of layer L contains the own files of each layer in the
-   closure of L. It does not contain the files of nested layers that are
-   not in the closure (each file belongs to one layer, like a Bazel
-   package).
+1. A checkout of layer L contains the own files and the `.layer/`
+   directory of each layer in the closure of L. It does not contain the
+   files of nested layers that are not in the closure (each file belongs
+   to one layer, like a Bazel package). The `.layer/` of a read-only layer
+   is in the checkout too: the view (§4.3) and the lower content of an
+   explicit override (§4.5) need its contributions, and rule 3 refuses its
+   edits. A per-layer clone (Josh, `layer josh-filter`) follows the same
+   rule (decision 2026-12-26).
 2. Writable layers = L + the layers in the closure that no `readonly` entry
    on the include path marks as read-only. If one include path marks a
    layer read-only, the layer is read-only. (The most restrictive type wins,

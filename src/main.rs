@@ -706,9 +706,8 @@ fn protected(
     Ok(refused)
 }
 
-/// The remapped layer of the clone, if any. A remapped clone can change
-/// only the contributions of its own layer: the filter drops the `.layer/`
-/// of the other layers.
+/// The remapped layer of the clone, if any. `layer rebase` in a remapped
+/// clone changes only the contributions of its own layer.
 fn own_remap(git: &Git, layer: &str) -> Result<Option<String>> {
     let remap = remapped(git)?;
     if let Some(r) = &remap
@@ -726,7 +725,7 @@ fn own_remap(git: &Git, layer: &str) -> Result<Option<String>> {
 /// In a remapped clone, `path` and the written files are clone paths.
 fn contribute(git: &Git, rev: &str, layer: Option<String>, path: &str, op: Op) -> Result<ExitCode> {
     let layer = current(git, layer)?;
-    let remap = own_remap(git, &layer)?;
+    let remap = remapped(git)?;
     let (repo, mut blobs, map) = load_mapped(git, rev, true, remap.as_deref())?;
     known(&repo, &layer)?;
     let plan = explicit::plan(&repo, &layer, &map.to_repo(path)?, op)?;
