@@ -6,8 +6,9 @@
 //! tree from the repo tree; `snapshot` diffs the view tree and writes the
 //! mapped changes into the repo tree.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,9 +29,9 @@ use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::working_copy::{
     CheckoutError, CheckoutStats, LockedWorkingCopy, ResetError, SnapshotError, SnapshotOptions,
-    SnapshotStats, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
+    SnapshotStats, UntrackedReason, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
 };
-use layer::model::{Blobs, Kind, Repo};
+use layer::model::{Blobs, Diag, Kind, Repo};
 use layer::writeback::{Change, RepoChange, tree_path, write_back};
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -46,27 +47,33 @@ fn other(message: impl Into<String>) -> BoxError {
     message.into().into()
 }
 
-/// Our state next to jj's `tree_state` file: layer, operation, workspace
-/// and the repo tree. One `key value` line each.
+/// Our state next to jj's `tree_state` file: layer, operation, workspace,
+/// the repo tree and its view tree. One `key value` line each.
 #[derive(Clone)]
 struct LayerState {
     layer: String,
     op: OperationId,
     workspace: WorkspaceNameBuf,
     tree: TreeId,
+    /// View of `tree`. It differs from jj's `tree_state` tree only at
+    /// refused edits. `None` in a state file from before this field.
+    view: Option<TreeId>,
 }
 
 impl LayerState {
     const FILE: &str = "layer_state";
 
     fn save(&self, dir: &std::path::Path) -> Result<(), WorkingCopyStateError> {
-        let text = format!(
+        let mut text = format!(
             "layer {}\nop {}\nworkspace {}\ntree {}\n",
             self.layer,
             self.op.hex(),
             self.workspace.as_str(),
             self.tree.hex()
         );
+        if let Some(view) = &self.view {
+            text.push_str(&format!("view {}\n", view.hex()));
+        }
         // Write a temp file, then rename: a crash leaves the old state.
         let tmp = dir.join(format!("{}.tmp", Self::FILE));
         fs::write(&tmp, text).map_err(|e| err("write layer_state", e))?;
@@ -88,6 +95,10 @@ impl LayerState {
             op: OperationId::try_from_hex(get("op")?).ok_or_else(|| bad("op"))?,
             workspace: get("workspace")?.into(),
             tree: TreeId::try_from_hex(get("tree")?).ok_or_else(|| bad("tree"))?,
+            view: match kv.get("view") {
+                Some(v) => Some(TreeId::try_from_hex(v).ok_or_else(|| bad("view"))?),
+                None => None,
+            },
         })
     }
 }
@@ -203,6 +214,8 @@ pub struct LayerWorkingCopy {
     settings: TreeStateSettings,
     state: LayerState,
     repo_tree: MergedTree,
+    /// View of `repo_tree`. The disk can differ at refused edits.
+    view: MergedTree,
     tree_state: TreeState,
 }
 
@@ -232,6 +245,10 @@ impl LayerWorkingCopy {
         )
         .map_err(|e| err("load tree state", e))?;
         let repo_tree = MergedTree::resolved(store.clone(), state.tree.clone());
+        let view = match &state.view {
+            Some(id) => MergedTree::resolved(store.clone(), id.clone()),
+            None => tree_state.current_tree().clone(),
+        };
         Ok(Self {
             store,
             wc_path,
@@ -239,6 +256,7 @@ impl LayerWorkingCopy {
             settings,
             state,
             repo_tree,
+            view,
             tree_state,
         })
     }
@@ -319,6 +337,7 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
             op: operation_id,
             workspace: workspace_name,
             tree: store.empty_tree_id().clone(),
+            view: Some(store.empty_tree_id().clone()),
         }
         .save(&state_path)?;
         Ok(Box::new(LayerWorkingCopy::open(
@@ -356,50 +375,71 @@ struct LockedLayerWorkingCopy {
     _lock: FileLock,
 }
 
+/// View edits mapped to a new repo tree.
+struct Mapped {
+    tree: MergedTree,
+    /// Refused edits: they stay on disk and out of the commit.
+    refused: Vec<Diag>,
+    /// Disk value of each view path whose edit is not in `tree`.
+    kept: Vec<(RepoPathBuf, Option<TreeValue>)>,
+}
+
 impl LockedLayerWorkingCopy {
-    /// Map the view edits since the last check-out or snapshot to repo
-    /// changes. Refused edits fail the snapshot, so nothing is lost.
+    /// Map the view edits (`view` -> `disk`) to repo changes. Allowed edits
+    /// go into the new tree; refused edits are only reported.
     async fn write_back(
         &mut self,
-        old_view: &MergedTree,
-        new_view: &MergedTree,
-    ) -> Result<MergedTree, BoxError> {
+        view: &MergedTree,
+        disk: &MergedTree,
+    ) -> Result<Mapped, BoxError> {
         let mut changes = BTreeMap::new();
-        let mut put_values = HashMap::new();
-        let mut diff = old_view.diff(new_view, &EverythingMatcher);
+        let mut after_values = HashMap::new();
+        let mut diff = view.diff(disk, &EverythingMatcher);
         while let Some(entry) = diff.next().await {
             let path = entry.path.as_internal_file_string().to_string();
             let after = entry.values?.after;
-            let change = match after.as_resolved() {
-                Some(None) => Change::Delete,
+            let (change, value) = match after.as_resolved() {
+                Some(None) => (Change::Delete, None),
                 Some(Some(v)) if id_hex(v).is_some() => {
-                    let hex = id_hex(v).unwrap();
-                    put_values.insert(path.clone(), v.clone());
-                    Change::Put(hex)
+                    (Change::Put(id_hex(v).unwrap()), Some(v.clone()))
                 }
                 _ => return Err(other(format!("{path}: unsupported file type or conflict"))),
             };
-            changes.insert(path, change);
+            changes.insert(path.clone(), change);
+            after_values.insert(path, value);
         }
 
         let mut rt = read_tree(&self.wc.repo_tree).await?;
         let repo = load_repo(&mut rt)?;
-        let plan = write_back(&repo, &self.wc.state.layer, &changes, &mut rt)
-            .map_err(|e| other(e.to_string()))?;
-        if !plan.refused.is_empty() {
-            let lines: Vec<String> = plan.refused.iter().map(|d| d.to_string()).collect();
-            return Err(other(format!(
-                "layer {}: edits refused, revert them:\n{}",
-                self.wc.state.layer,
-                lines.join("\n")
-            )));
+        let layer = self.wc.state.layer.clone();
+        let map = |changes: &BTreeMap<String, Change>, rt: &mut RepoTree| {
+            write_back(&repo, &layer, changes, rt).map_err(|e| other(e.to_string()))
+        };
+        let mut plan = map(&changes, &mut rt)?;
+        let mut refused = std::mem::take(&mut plan.refused);
+        let mut kept: BTreeSet<String> = refused.iter().map(|d| d.path.clone()).collect();
+        if !refused.is_empty() {
+            // Map the allowed edits again on their own: a plan with
+            // refusals must not be applied (`Plan::refused`).
+            let allowed = changes
+                .iter()
+                .filter(|(p, _)| !kept.contains(*p))
+                .map(|(p, c)| (p.clone(), c.clone()))
+                .collect();
+            plan = map(&allowed, &mut rt)?;
+            if !plan.refused.is_empty() || !kept.iter().all(|p| changes.contains_key(p)) {
+                // Not a clean split: keep all edits out of the commit.
+                refused.append(&mut plan.refused);
+                plan.changes.clear();
+                kept = changes.keys().cloned().collect();
+            }
         }
 
         let mut builder = MergedTreeBuilder::new(self.wc.repo_tree.clone());
         for (path, change) in plan.changes {
             let rp = repo_path(&path)?;
             let value = match change {
-                RepoChange::Put { from, .. } => Some(put_values[&from].clone()),
+                RepoChange::Put { from, .. } => after_values[&from].clone(),
                 RepoChange::Bytes(bytes) => {
                     let id = self.wc.store.write_file(&rp, &mut bytes.as_slice()).await?;
                     Some(TreeValue::File {
@@ -412,19 +452,78 @@ impl LockedLayerWorkingCopy {
             };
             builder.set_or_remove(rp, value);
         }
-        Ok(builder.write_tree().await?)
+        let kept = kept
+            .into_iter()
+            .map(|p| Ok((repo_path(&p)?, after_values[&p].clone())))
+            .collect::<Result<_, BoxError>>()?;
+        Ok(Mapped {
+            tree: builder.write_tree().await?,
+            refused,
+            kept,
+        })
     }
 
-    fn set_repo_tree(&mut self, tree: MergedTree) -> Result<(), BoxError> {
-        let ids = tree.tree_ids();
-        let id = ids.as_resolved().ok_or_else(|| {
-            other("conflicted commits are not supported by the layer working copy")
-        })?;
-        self.wc.state.tree = id.clone();
+    /// Copy the files of refused edits to `.jj/working_copy/refused/`
+    /// before a check-out replaces them with the view.
+    async fn save_refused(&self) -> Result<(), BoxError> {
+        let dir = self.wc.state_path.join("refused");
+        let mut saved = Vec::new();
+        let mut diff = self
+            .wc
+            .view
+            .diff(self.wc.tree_state.current_tree(), &EverythingMatcher);
+        while let Some(entry) = diff.next().await {
+            if entry.values?.after.is_absent() {
+                continue;
+            }
+            let dst = entry.path.to_fs_path(&dir)?;
+            fs::create_dir_all(dst.parent().unwrap())?;
+            fs::copy(entry.path.to_fs_path(&self.wc.wc_path)?, dst)?;
+            saved.push(entry.path.as_internal_file_string().to_string());
+        }
+        if !saved.is_empty() {
+            let mut text = format!(
+                "Warning: The check-out replaced refused edits with the view. Copies are in {}:\n",
+                dir.display()
+            );
+            for p in saved {
+                text.push_str(&format!("  {p}\n"));
+            }
+            let _ = std::io::stderr().write_all(text.as_bytes());
+        }
+        Ok(())
+    }
+
+    /// Set the repo tree and its view tree.
+    fn set_trees(&mut self, tree: MergedTree, view: MergedTree) -> Result<(), BoxError> {
+        let resolved = |t: &MergedTree| {
+            t.tree_ids().as_resolved().cloned().ok_or_else(|| {
+                other("conflicted commits are not supported by the layer working copy")
+            })
+        };
+        self.wc.state.tree = resolved(&tree)?;
+        self.wc.state.view = Some(resolved(&view)?);
         self.wc.repo_tree = tree;
+        self.wc.view = view;
         self.dirty = true;
         Ok(())
     }
+}
+
+/// Print refused edits as a jj warning. jj-cli shows no message from a
+/// working copy, so write to stderr in its format.
+fn warn_refused(layer: &str, refused: &[Diag]) {
+    let mut text =
+        format!("Warning: Layer {layer} refused these edits. They are not in the commit:\n");
+    for d in refused {
+        text.push_str(&format!("  {} {}: {}\n", d.code, d.path, d.msg));
+    }
+    text.push_str(
+        "Hint: Undo the edits by hand, or check out a commit (for example `jj abandon` or \
+         `jj new`). A check-out puts back the view and keeps a copy of each refused file in \
+         .jj/working_copy/refused/.\n",
+    );
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 fn snap_err(e: BoxError) -> SnapshotError {
@@ -462,39 +561,62 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         &mut self,
         options: &SnapshotOptions,
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
-        let old_view = self.wc.tree_state.current_tree().clone();
-        let (changed, stats) = self.wc.tree_state.snapshot(options).await?;
+        let (changed, mut stats) = self.wc.tree_state.snapshot(options).await?;
         self.dirty |= changed;
-        let new_view = self.wc.tree_state.current_tree().clone();
-        if !changed || same(&old_view, &new_view) {
+        // The disk differs from the view at new edits and at edits refused
+        // before, so a refusal shows again on each snapshot.
+        let disk = self.wc.tree_state.current_tree().clone();
+        let view = self.wc.view.clone();
+        if same(&view, &disk) {
             return Ok((self.wc.repo_tree.clone(), stats));
         }
-        let tree = self
-            .write_back(&old_view, &new_view)
-            .await
-            .map_err(snap_err)?;
-        // A removed contribution can uncover a lower file: `finish` shows it.
-        let view = view_tree(&tree, &self.wc.state.layer)
-            .await
-            .map_err(snap_err)?;
-        if !same(&view, &new_view) {
-            self.pending_view = Some(view);
+        let mapped = self.write_back(&view, &disk).await.map_err(snap_err)?;
+        let new_view = if same(&mapped.tree, &self.wc.repo_tree) {
+            view
+        } else {
+            view_tree(&mapped.tree, &self.wc.state.layer)
+                .await
+                .map_err(snap_err)?
+        };
+        // Disk after `finish`: the new view (a removed contribution can
+        // uncover a lower file), with the refused edits left as they are.
+        let mut target = new_view.clone();
+        if !mapped.refused.is_empty() {
+            warn_refused(&self.wc.state.layer, &mapped.refused);
+            let mut builder = MergedTreeBuilder::new(new_view.clone());
+            for (path, value) in mapped.kept {
+                if value.is_some() {
+                    // `jj status` lists it as untracked.
+                    stats
+                        .untracked_paths
+                        .insert(path.clone(), UntrackedReason::FileNotAutoTracked);
+                }
+                builder.set_or_remove(path, value);
+            }
+            target = builder.write_tree().await.map_err(|e| snap_err(e.into()))?;
         }
-        self.set_repo_tree(tree).map_err(snap_err)?;
+        if !same(&target, &disk) {
+            self.pending_view = Some(target);
+        }
+        self.set_trees(mapped.tree, new_view).map_err(snap_err)?;
         Ok((self.wc.repo_tree.clone(), stats))
     }
 
     async fn check_out(&mut self, commit: &Commit) -> Result<CheckoutStats, CheckoutError> {
         let tree = commit.tree();
-        if same(&tree, &self.wc.repo_tree) {
+        // Refused edits make the disk differ from the view: a check-out
+        // puts back the view there too.
+        if same(&tree, &self.wc.repo_tree) && same(&self.wc.view, self.wc.tree_state.current_tree())
+        {
             return Ok(CheckoutStats::default());
         }
         let view = view_tree(&tree, &self.wc.state.layer)
             .await
             .map_err(co_err)?;
+        self.save_refused().await.map_err(co_err)?;
         self.pending_view = None;
         let stats = self.wc.tree_state.check_out(&view).await?;
-        self.set_repo_tree(tree).map_err(co_err)?;
+        self.set_trees(tree, view).map_err(co_err)?;
         Ok(stats)
     }
 
@@ -510,7 +632,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             .map_err(reset_err)?;
         self.pending_view = None;
         self.wc.tree_state.reset(&view).await?;
-        self.set_repo_tree(tree).map_err(reset_err)
+        self.set_trees(tree, view).map_err(reset_err)
     }
 
     async fn recover(&mut self, commit: &Commit) -> Result<(), ResetError> {
@@ -520,7 +642,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             .map_err(reset_err)?;
         self.pending_view = None;
         self.wc.tree_state.recover(&view).await?;
-        self.set_repo_tree(tree).map_err(reset_err)
+        self.set_trees(tree, view).map_err(reset_err)
     }
 
     fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError> {

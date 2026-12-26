@@ -89,7 +89,7 @@ disk equal `layer view product` of the new commit
 | B1 edit an override | Works | **Works.** `M platform/.layer/tree/core/config.yaml` | mapping `b1_...`, jj `b1_b2_b3_...` |
 | B2 edit a slot fill | Works | **Works.** `M product/.layer/tree/core/branding/logo.txt` | mapping `b2_edit_slot_fill`, jj `b1_b2_b3_...` |
 | B3 edit a drop-in | Works | **Works.** `M product/.layer/tree/core/conf.d/20-product.conf` | mapping `b3_edit_dropin`, jj `b1_b2_b3_...` |
-| B4 edit a read-only lower file | Wrong: lands in `core` | **Refused** with E9. The snapshot fails, jj records nothing, the edit stays on disk. Revert it and jj works again. | mapping `b4_...`, jj `b4_...` |
+| B4 edit a read-only lower file | Wrong: lands in `core` | **Refused** with E9. jj prints a warning on each command (exit 0). The edit stays on disk and out of the commit. Allowed edits of the same snapshot land. A check-out puts back the view. | mapping `b4_...`, jj `b4_...`, `refused_edit_...` (3 tests), `allowed_edit_lands_next_to_a_refused_one` |
 | B5 new file in a lower drop-in dir | Wrong: lands in `core` | **Works.** `A product/.layer/tree/core/conf.d/30-new.conf`, kind `dropin` | mapping `b5_...`, jj `b5_...` |
 | B6 re-create a whited-out file | **Lost silently** | **Works.** Whiteout removed, override added in `product`. Same content as the lower file: only the whiteout is removed. | mapping `b6_...` (2 tests), jj `b6_...` |
 | B7 delete an override | Dangling record, E8 | **Works.** Tree file and record deleted, `layer check` clean, lower file back on disk. A second delete is refused (E9): `core` is read-only. | mapping `b7_...`, jj `b7_...` |
@@ -97,7 +97,7 @@ disk equal `layer view product` of the new commit
 | B9 stale override | Not visible in the clone | **Visible.** jj shows the whole history, and `layer check` on `@` gives W1. An edit keeps the base. | mapping `b1_...`, jj `b1_b2_b3_...` (`check == [W1]`) |
 | B10/B13 filter changes with contributions | Needs a stored filter per commit | **Not needed.** The view is built from the tree of each commit at check-out. | jj `commit_and_new_keep_the_view` (`new main`, `undo`) |
 | B12 hook false E9 | False E9 | **Not needed.** The working copy refuses at snapshot, with the view-to-repo map. | jj `b4_...` |
-| Delete of a read-only lower file | n/a | **Refused**, E9. No implicit whiteout. Restore the file and jj works again. | mapping and jj `delete_read_only_lower_file_is_refused` |
+| Delete of a read-only lower file | n/a | **Refused**, E9, with a warning. No implicit whiteout. A check-out (`jj abandon`) puts the file back. | mapping and jj `delete_read_only_lower_file_is_refused` |
 | Sealed (read-only layer, E9), E1, E4, `.layer/` paths | n/a | **Refused.** | mapping `delete_sealed_file_of_read_only_layer_is_refused`, `new_file_outside_...`, `layer_dir_and_outside_...` |
 | Contribution of a read-only layer | n/a | **Refused**, E9. | mapping `edit_contribution_of_read_only_layer_is_refused` |
 | B11 unordered contributions (E6) | Later one wins silently | **Not tested.** The view shows the lower file, so an edit is handled as an edit of that file. | — |
@@ -117,11 +117,11 @@ A product/.layer/tree/core/legacy.txt
 $ cat core/branding/logo.txt
 default logo
 $ echo x > core/conf.d/10-core.conf; jj-layer diff --summary
-Internal error: Failed to snapshot the working copy
-Caused by:
-1: layer working copy
-2: layer product: edits refused, revert them:
-E9	product	core/conf.d/10-core.conf	core is read-only in this view
+Warning: Layer product refused these edits. They are not in the commit:
+  E9 core/conf.d/10-core.conf: core is read-only in this view
+Hint: Undo the edits by hand, or check out a commit (for example `jj abandon` or `jj new`). A check-out puts back the view and keeps a copy of each refused file in .jj/working_copy/refused/.
+M platform/.layer/tree/core/config.yaml
+...
 ```
 
 ## 4. How the working copy works
@@ -134,21 +134,27 @@ E9	product	core/conf.d/10-core.conf	core is read-only in this view
 - `check_out(commit)`: read the commit tree, load the `layer` model, build
   the view tree (each view path points to the blob of its source path),
   and call `TreeState::check_out(view)`.
-- `snapshot()`: call `TreeState::snapshot()`, diff the old and new view
-  trees, call `write_back`, and write the repo changes into the commit
-  tree with `MergedTreeBuilder`. Then build the view of the new commit
-  tree. If it differs from the disk (B7, B8), keep it as a pending view.
-  `finish()` runs after jj commits the operation: it calls
-  `TreeState::check_out` with the pending view to show the uncovered
-  lower files, then saves the state. So disk = view after each command.
+- `snapshot()`: call `TreeState::snapshot()`, diff the view of the repo
+  tree against the disk tree, call `write_back`, and write the repo
+  changes into the commit tree with `MergedTreeBuilder`. Then build the
+  view of the new commit tree. If it differs from the disk (B7, B8), keep
+  it as a pending view. `finish()` runs after jj commits the operation: it
+  calls `TreeState::check_out` with the pending view to show the uncovered
+  lower files, then saves the state. So disk = view after each command,
+  except at refused edits.
+- Refused edits: the snapshot keeps them out of the commit and maps the
+  other edits on their own. The disk tree keeps the refused content, the
+  stored view does not, so each snapshot finds and reports the refusal
+  again. A check-out writes the view over refused edits, after it copies
+  each refused file to `.jj/working_copy/refused/`.
 - A commit that does not have the layer (for example `jj new root()`)
   has an empty view; edits there are refused. `layer-add` refuses an
   unknown layer before it creates anything.
 - `reset` and `recover` build the view tree and call the same methods of
   `TreeState`. Sparse patterns go to `TreeState` and apply to view paths.
 - State: jj's `tree_state` file (view tree and file stats) plus our
-  `layer_state` file (layer ID, operation ID, workspace name, repo tree ID)
-  in `.jj/working_copy/`.
+  `layer_state` file (layer ID, operation ID, workspace name, repo tree ID,
+  view tree ID) in `.jj/working_copy/`.
 
 jj API surface used:
 
@@ -165,16 +171,31 @@ jj API surface used:
 
 ## 5. Limits found
 
-1. **A refusal is an "Internal error" (exit 255).** `SnapshotError` has
-   no user-error variant, so jj-cli prints a refused edit as an internal
-   error. Each jj command fails until the user reverts the file by hand,
-   because each command snapshots first; `jj restore` fails too. To get
-   the old content, read it from `@` without a snapshot:
-   `jj-layer --ignore-working-copy file show -r @ root-file:<repo path> > <view path>`.
-   The repo path of a contribution is `<S>/.layer/tree/<p>` (test
-   `b4_edit_of_read_only_lower_file_is_refused`). A clean UX needs a user-error
-   variant in jj, or a status that keeps the refused file out of the
-   snapshot (like an untracked file, `SnapshotStats::untracked_paths`).
+1. **A refusal is a warning, not an error (fixed after the spike).** Before,
+   a refused edit failed the snapshot: jj-cli printed it as "Internal error"
+   (exit 255) and each command failed until the user reverted the file by
+   hand. jj 0.48 renders every `SnapshotError` as an internal error, and
+   no variant is a user error. So the snapshot no longer fails. It keeps
+   the refused edits out of the commit, lets the allowed edits land, and
+   reports each refusal again on each command until it is gone. Details:
+   - The warning goes to stderr in jj's format. jj-cli has no channel for
+     a working-copy message, and `UntrackedReason` has no fitting variant
+     (`FileTooLarge` prints a size; `FileNotAutoTracked` prints nothing).
+   - The snapshot also reports a refused file as `FileNotAutoTracked`, so
+     `jj status` lists it under "Untracked paths".
+   - A check-out (`jj abandon`, `jj new`, `jj commit`, `jj restore` that
+     rewrites `@`) puts back the view at refused edits. It first copies
+     each refused file to `.jj/working_copy/refused/` and prints the paths,
+     so nothing is lost.
+   - `jj restore <path>` alone does not put back the lower content: `@`
+     equals its parent at that path, so jj prints "Nothing changed." and
+     does not check out. A fix needs a jj change, or a `jj layer-restore
+     <path>` command (`add_subcommand`).
+   Tests: `b4_edit_of_read_only_lower_file_is_refused`,
+   `refused_edit_warns_on_each_command_and_exits_zero`,
+   `refused_edit_is_put_back_by_a_check_out`,
+   `restore_puts_back_refused_edit_with_other_changes`,
+   `allowed_edit_lands_next_to_a_refused_one`.
 2. **Conflicted commits are not supported.** The spike reads only resolved
    tree values. The API does not block this: `MergedTree` gives per-path
    merge values, so the view of a conflicted tree can map each term. The
@@ -219,9 +240,12 @@ jj API surface used:
   pure `write_back` shared by all clients (a future VFS, or a `layer`
   command for plain Git).
 - Next, in this order: ~~`jj layer-override` and `jj layer-whiteout`
-  (limit 3)~~ done 2026-12-26, a user-facing refusal (limit 1, ask jj maintainers for a `SnapshotError` user variant
-  or a "refused path" stat), conflicted trees (limit 2), and a timing on
-  the large synthetic repo (limit 5).
+  (limit 3)~~ done 2026-12-26, `jj layer-restore <path>` (limit 1),
+  conflicted trees (limit 2), and a timing on the large synthetic repo
+  (limit 5).
+- Ask jj maintainers for a "refused path" reason in `UntrackedReason`
+  with a message, so jj-cli prints the warning itself (limit 1). This is
+  a nice-to-have: the current warning works with jj 0.48.
 - Talk to jj maintainers about sparse patterns v2 (limit 4). A layer
   working copy is a concrete user of a per-workspace projection stored in
   the View, with path remapping.
