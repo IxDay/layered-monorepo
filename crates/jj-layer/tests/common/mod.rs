@@ -1,0 +1,274 @@
+//! The `Ws` harness of the end-to-end tests: a fixture repo, a jj clone
+//! `mono` and a layer workspace `ws`, plus checks of the disk against the
+//! view of `@`.
+
+// Each test crate uses a part of the harness.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use layer::git::Git;
+use layer::model::{Blobs, Repo};
+use layer::remap::Remap;
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_jj-layer");
+
+/// `JJ_LAYER_TEST_WATCHMAN=1` (scripts/e2e-watchman.nu): snapshot with
+/// watchman.
+pub fn watchman() -> bool {
+    std::env::var_os("JJ_LAYER_TEST_WATCHMAN").is_some_and(|v| v == "1")
+}
+
+pub struct Ws {
+    pub tmp: tempfile::TempDir,
+    /// The workspace that the helpers use: `ws`, or another one in `tmp`.
+    pub name: std::cell::Cell<&'static str>,
+}
+
+impl Ws {
+    /// Fixture repo -> jj clone `mono` -> layer workspace `ws` on `main`.
+    pub fn new(layer: &str) -> Self {
+        Self::with(layer, &[])
+    }
+
+    /// Same, with a remapped view (spec §4.6).
+    pub fn remapped(layer: &str) -> Self {
+        Self::with(layer, &["--remap"])
+    }
+
+    pub fn with(layer: &str, add_args: &[&str]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = tmp.path().join("fixture");
+        let ok = Command::new("nu")
+            .arg(root.join("fixtures/build.nu"))
+            .arg(&fixture)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "fixtures/build.nu failed");
+        let mut config = "[user]\nname = \"t\"\nemail = \"t@example.invalid\"\n".to_string();
+        if watchman() {
+            config.push_str("[fsmonitor]\nbackend = \"watchman\"\n");
+        }
+        fs::write(tmp.path().join("jj.toml"), config).unwrap();
+        let ws = Self {
+            tmp,
+            name: std::cell::Cell::new("ws"),
+        };
+        let fx = fixture.to_str().unwrap();
+        ws.ok(
+            ws.tmp.path(),
+            &["git", "clone", "--no-colocate", fx, "mono"],
+        );
+        let mut add = vec!["layer-add", "../ws", layer];
+        add.extend(add_args);
+        ws.ok(&ws.tmp.path().join("mono"), &add);
+        ws.ok(&ws.dir(), &["new", "main"]);
+        if watchman() {
+            // jj falls back to a full scan if the query fails.
+            let out = ws.jj(&ws.dir(), &["--debug", "status"]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success()
+                    && err.contains("Querying Watchman for changed files")
+                    && !err.contains("Failed to query filesystem monitor"),
+                "watchman not used: {err}"
+            );
+        }
+        ws
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.tmp.path().join(self.name.get())
+    }
+
+    pub fn jj(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .current_dir(cwd)
+            .args(args)
+            .env("JJ_CONFIG", self.tmp.path().join("jj.toml"))
+            // Check each incremental view and write-back against a full build.
+            .env("JJ_LAYER_VERIFY_VIEW", "1")
+            .env("JJ_LAYER_VIEW_LOG", self.tmp.path().join("view.log"))
+            .output()
+            .unwrap()
+    }
+
+    pub fn ok(&self, cwd: &Path, args: &[&str]) -> String {
+        let out = self.jj(cwd, args);
+        assert!(
+            out.status.success(),
+            "jj {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    pub fn write(&self, path: &str, content: &str) {
+        let p = self.dir().join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, format!("{content}\n")).unwrap();
+    }
+
+    pub fn rm(&self, path: &str) {
+        fs::remove_file(self.dir().join(path)).unwrap();
+    }
+
+    pub fn read(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.dir().join(path))
+            .ok()
+            .map(|s| s.trim_end().to_string())
+    }
+
+    /// Snapshot; return the repo paths that `@` changes.
+    pub fn summary(&self) -> Vec<String> {
+        self.ok(&self.dir(), &["diff", "--summary"])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn show(&self, path: &str) -> String {
+        self.ok(
+            &self.dir(),
+            &["file", "show", "-r", "@", &format!("root-file:{path}")],
+        )
+        .trim_end()
+        .to_string()
+    }
+
+    /// Load the `@` commit from jj's Git store with the `layer` model.
+    pub fn repo(&self) -> (Repo, impl Blobs) {
+        let commit = self.ok(
+            &self.dir(),
+            &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+        );
+        let git = Git::new(self.tmp.path().join("mono/.jj/repo/store/git"));
+        let files = git.ls_tree(commit.trim()).unwrap();
+        let mut blobs = git.cat_file().unwrap();
+        let mut repo = Repo::load(files, &mut blobs).unwrap();
+        repo.load_contribs(&mut blobs).unwrap();
+        (repo, blobs)
+    }
+
+    pub fn check(&self) -> Vec<String> {
+        let (repo, _) = self.repo();
+        repo.check()
+            .iter()
+            .map(|d| format!("{} {} {}", d.code, d.layer, d.path))
+            .collect()
+    }
+
+    /// The files on disk equal `layer view <layer>` of `@`.
+    pub fn assert_disk_is_view(&self, layer: &str) {
+        self.assert_disk_is(layer, Remap::identity());
+    }
+
+    /// The files on disk equal `layer view <layer>` of `@`, remapped.
+    pub fn assert_disk_is_remapped_view(&self, layer: &str) {
+        let (repo, _) = self.repo();
+        self.assert_disk_is(layer, Remap::new(&repo, layer).unwrap());
+    }
+
+    pub fn assert_disk_is(&self, layer: &str, remap: Remap) {
+        let (repo, mut blobs) = self.repo();
+        let want: BTreeMap<String, String> = repo
+            .view(layer, &mut Vec::new())
+            .into_iter()
+            .map(|(p, e)| {
+                let content = String::from_utf8(blobs.read(&e.oid).unwrap()).unwrap();
+                (remap.to_view(&p).unwrap(), content)
+            })
+            .collect();
+        let mut got = BTreeMap::new();
+        disk(&self.dir(), &self.dir(), &mut got);
+        assert_eq!(got, want);
+    }
+}
+
+pub fn disk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+    for e in fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.file_name().unwrap() == ".jj" {
+            continue;
+        }
+        if p.is_dir() {
+            disk(root, &p, out);
+        } else {
+            let rel = p.strip_prefix(root).unwrap().to_str().unwrap().to_string();
+            out.insert(rel, fs::read_to_string(&p).unwrap());
+        }
+    }
+}
+impl Ws {
+    pub fn mono(&self) -> PathBuf {
+        self.tmp.path().join("mono")
+    }
+
+    pub fn id(&self, cwd: &Path, rev: &str) -> String {
+        self.ok(cwd, &["log", "--no-graph", "-r", rev, "-T", "change_id"])
+    }
+
+    /// In the full workspace `mono`: two commits on `main` write `files`
+    /// (path, side A, side B), then B is rebased onto A. Returns B, a
+    /// commit with a conflict at each path.
+    pub fn conflict(&self, files: &[(&str, &str, &str)]) -> String {
+        let mono = self.mono();
+        let put = |side_a: bool| {
+            for (path, a, b) in files {
+                let content = if side_a { a } else { b };
+                fs::write(mono.join(path), format!("{content}\n")).unwrap();
+            }
+        };
+        self.ok(&mono, &["new", "main", "-m", "side A"]);
+        let a = self.id(&mono, "@");
+        put(true);
+        self.ok(&mono, &["new", "main", "-m", "side B"]);
+        let b = self.id(&mono, "@");
+        put(false);
+        self.ok(&mono, &["rebase", "-r", "@", "-o", &a]);
+        b
+    }
+
+    /// Repo paths with a conflict in `@`.
+    pub fn conflicts(&self) -> Vec<String> {
+        let out = self.jj(&self.dir(), &["resolve", "--list"]);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn files(&self) -> BTreeMap<String, String> {
+        let mut files = BTreeMap::new();
+        disk(&self.dir(), &self.dir(), &mut files);
+        files
+    }
+}
+impl Ws {
+    /// Lines of `JJ_LAYER_VIEW_LOG` since the last call: how each view
+    /// update and write-back ran.
+    pub fn view_log(&self) -> Vec<String> {
+        let file = self.tmp.path().join("view.log");
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let _ = fs::remove_file(&file);
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// In the full workspace `mono`: a commit on `main` that writes
+    /// `files`. Returns its change ID.
+    pub fn commit_on_main(&self, msg: &str, files: &[(&str, &str)]) -> String {
+        let mono = self.mono();
+        self.ok(&mono, &["new", "main", "-m", msg]);
+        for (path, content) in files {
+            fs::write(mono.join(path), format!("{content}\n")).unwrap();
+        }
+        self.id(&mono, "@")
+    }
+}
