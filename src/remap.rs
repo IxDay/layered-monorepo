@@ -3,9 +3,11 @@
 //! view paths (what a remapped workspace shows) and repo view paths (the
 //! keys of `Repo::view`).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Result, bail};
 
-use crate::model::{ROOT, Repo, prefix, under};
+use crate::model::{Blobs, LAYER_FILE, LayerToml, Oid, ROOT, Repo, prefix, under};
 
 /// Path map of one view. `Remap::identity()` keeps every path.
 #[derive(Debug, Clone, Default)]
@@ -37,6 +39,51 @@ impl Remap {
             );
         }
         let mut included: Vec<String> = closure.iter().filter(|c| *c != layer).cloned().collect();
+        included.sort_by_key(|c| std::cmp::Reverse(c.len()));
+        Ok(Self {
+            layer: Some(layer.to_string()),
+            included,
+        })
+    }
+
+    /// The map of a clone that shows the remapped view of `layer`, from the
+    /// clone's own tree (clone paths): the `LAYER.toml` of `layer` is at the
+    /// root, and each included layer's is at its layer ID. Same closure walk
+    /// as `Repo`: an include with no `LAYER.toml` is skipped.
+    pub fn from_clone(
+        layer: &str,
+        files: &BTreeMap<String, Oid>,
+        blobs: &mut dyn Blobs,
+    ) -> Result<Self> {
+        if layer == ROOT {
+            return Ok(Self::identity());
+        }
+        let mut found = BTreeSet::new();
+        let mut stack = vec![layer.to_string()];
+        while let Some(id) = stack.pop() {
+            if found.contains(&id) {
+                continue;
+            }
+            if id == ROOT {
+                bail!("layer {layer} includes the root layer, so a remapped clone cannot show it");
+            }
+            let file = if id == layer {
+                LAYER_FILE.to_string()
+            } else {
+                format!("{}{LAYER_FILE}", prefix(&id))
+            };
+            let Some(oid) = files.get(&file) else {
+                if id == layer {
+                    bail!("no {LAYER_FILE} at the root: not a remapped clone of {layer}");
+                }
+                continue;
+            };
+            // A bad file is E8 later, when `Repo` loads the mapped tree.
+            let cfg = LayerToml::parse(&blobs.read(oid)?).unwrap_or_default();
+            stack.extend(cfg.include);
+            found.insert(id);
+        }
+        let mut included: Vec<String> = found.into_iter().filter(|c| c != layer).collect();
         included.sort_by_key(|c| std::cmp::Reverse(c.len()));
         Ok(Self {
             layer: Some(layer.to_string()),

@@ -136,3 +136,25 @@ fn remap_refuses_a_path_outside_the_closure() {
     let e = map.to_view("product/main").unwrap_err().to_string();
     assert!(e.contains("outside the closure of layer platform"), "{e}");
 }
+
+#[test]
+fn remap_from_a_clone_tree_equals_the_repo_remap() {
+    let r = layers();
+    for layer in ["product", "platform/web", "platform"] {
+        let map = Remap::new(&r, layer).unwrap();
+        // The tree of a remapped Josh clone: closure files at view paths.
+        let clone: BTreeMap<String, String> = r
+            .files
+            .iter()
+            .filter_map(|(p, oid)| Some((map.to_view(p).ok()?, oid.clone())))
+            .collect();
+        let from = Remap::from_clone(layer, &clone, &mut Mem).unwrap();
+        for v in clone.keys() {
+            assert_eq!(from.to_repo(v).unwrap(), map.to_repo(v).unwrap(), "{v}");
+        }
+    }
+    let e = Remap::from_clone("product", &r.files, &mut Mem)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not a remapped clone of product"), "{e}");
+}
