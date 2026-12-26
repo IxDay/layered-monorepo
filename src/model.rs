@@ -31,6 +31,9 @@ pub struct LayerToml {
     pub dropins: Vec<String>,
     #[serde(default)]
     pub sealed: Vec<String>,
+    /// Reader names of a secret layer (spec §2). Empty: public.
+    #[serde(default)]
+    pub readers: Vec<String>,
 }
 
 impl LayerToml {
@@ -414,6 +417,21 @@ impl Repo {
             {
                 diags.push(Diag::new("E8", &layer.id, &file, "include cycle"));
             }
+            if !self.is_secret(&layer.id) {
+                for inc in layer
+                    .cfg
+                    .include
+                    .iter()
+                    .filter(|i| self.layers.contains_key(*i) && self.is_secret(i))
+                {
+                    diags.push(Diag::new(
+                        "E11",
+                        &layer.id,
+                        &file,
+                        format!("public layer includes secret layer {inc}"),
+                    ));
+                }
+            }
         }
         self.diags.extend(diags);
     }
@@ -440,6 +458,50 @@ impl Repo {
             };
         }
         out
+    }
+
+    /// The `readers` lists that guard a layer: its own and those of each
+    /// layer whose directory contains it (spec §2). Empty lists are left out.
+    fn reader_lists(&self, id: &str) -> Vec<&[String]> {
+        let mut out = Vec::new();
+        let mut cur = Some(id);
+        while let Some(dir) = cur {
+            if let Some(l) = self.layers.get(dir)
+                && !l.cfg.readers.is_empty()
+            {
+                out.push(l.cfg.readers.as_slice());
+            }
+            cur = match dir.rsplit_once('/') {
+                Some((parent, _)) => Some(parent),
+                None if dir != ROOT => Some(ROOT),
+                None => None,
+            };
+        }
+        out
+    }
+
+    /// A layer is secret when it or a layer whose directory contains it
+    /// has `readers`.
+    pub fn is_secret(&self, id: &str) -> bool {
+        !self.reader_lists(id).is_empty()
+    }
+
+    /// `names` may read the own files of a layer: they meet every `readers`
+    /// list that guards it.
+    pub fn can_read(&self, id: &str, names: &BTreeSet<String>) -> bool {
+        self.reader_lists(id)
+            .iter()
+            .all(|list| list.iter().any(|r| names.contains(r)))
+    }
+
+    /// The layers whose whole closure `names` may read, so whose model A
+    /// Josh filter shows nothing hidden (docs/secret-layers.md §2.1).
+    pub fn readable_layers(&self, names: &BTreeSet<String>) -> Vec<&str> {
+        self.layers
+            .keys()
+            .filter(|id| self.closure(id).iter().all(|l| self.can_read(l, names)))
+            .map(String::as_str)
+            .collect()
     }
 
     /// `path` is in a `sealed` entry of `owner`'s `LAYER.toml`.

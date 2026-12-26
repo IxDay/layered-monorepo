@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 
 use layer::explicit::{self, Op};
 use layer::git::Git;
-use layer::model::{Blobs, Repo, is_reserved, layer_file_id};
+use layer::model::{Blobs, ROOT, Repo, is_reserved, layer_file_id, under};
 use layer::rebase;
 
 /// Layered monorepo tool. Spec: spec/layers.md.
@@ -77,6 +77,17 @@ enum Cmd {
         /// Put the own directory of the layer at the root (spec §4.6).
         #[arg(long)]
         remap: bool,
+    },
+    /// Print the Josh filters a principal may fetch: one per layer whose
+    /// closure it may read (`readers`, docs/secret-layers.md §2.1).
+    Acl {
+        /// Reader names of the principal (user and groups), separated by
+        /// commas or spaces. Empty: public layers only.
+        names: String,
+        /// Print `<url><filter>.git` (for example `--url /mono.git`), the
+        /// exact path a gate compares.
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Git hook entry points.
     Hook {
@@ -201,6 +212,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 eprintln!("{d}");
             }
             Ok(exit(diags.iter().any(|d| d.is_error())))
+        }
+        Cmd::Acl { names, url } => {
+            let (repo, _) = load(&git, &cli.rev, false)?;
+            let names = name_set(&names);
+            for id in repo.readable_layers(&names) {
+                let filter = repo.josh_filter(id, false, false, &mut Vec::new())?;
+                match &url {
+                    Some(u) => println!("{u}{filter}.git"),
+                    None => println!("{filter}"),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Hook {
             hook: HookCmd::PreCommit,
@@ -362,6 +385,9 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
 /// Env var with the owner names (`owners` entries of `LAYER.toml`) of the
 /// pusher, separated by commas or spaces. Only the Git host may set it.
 const OWNERS_ENV: &str = "LAYER_OWNERS";
+/// Env var with the reader names (`readers` entries) of the pusher. Only
+/// the Git host or the gate may set it.
+const READERS_ENV: &str = "LAYER_READERS";
 /// Env var: most full tree checks in one push (default below).
 const MAX_CHECKS_ENV: &str = "LAYER_MAX_CHECKS";
 const MAX_CHECKS: usize = 200;
@@ -435,13 +461,18 @@ impl States<'_> {
     }
 }
 
+/// Names separated by commas or spaces.
+fn name_set(v: &str) -> BTreeSet<String> {
+    v.split([',', ' '])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn pre_receive(git: &Git) -> Result<ExitCode> {
-    let pusher: Option<BTreeSet<String>> = std::env::var(OWNERS_ENV).ok().map(|v| {
-        v.split([',', ' '])
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    });
+    let pusher: Option<BTreeSet<String>> = std::env::var(OWNERS_ENV).ok().map(|v| name_set(&v));
+    // Missing: the pusher reads no secret layer (fail closed).
+    let readers = name_set(&std::env::var(READERS_ENV).unwrap_or_default());
     let max = match std::env::var(MAX_CHECKS_ENV) {
         Ok(v) => v.parse().with_context(|| format!("{MAX_CHECKS_ENV}={v}"))?,
         Err(_) => MAX_CHECKS,
@@ -467,13 +498,29 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             }
             continue;
         }
-        // E10 on the net change of the ref.
         let base = if is_zero(old) {
             git.resolve("HEAD")
         } else {
             Some(old.to_string())
         };
-        refused += protected(git, base.as_deref(), new, name, pusher.as_ref())?;
+        let mut repos = Vec::new();
+        if let Some(b) = &base {
+            repos.push(load(git, b, false)?.0);
+        }
+        repos.push(load(git, new, false)?.0);
+        let hidden = Hidden::new(&repos, &readers);
+        // E10 on the net change of the ref.
+        refused += protected(
+            git,
+            base.as_deref(),
+            new,
+            name,
+            pusher.as_ref(),
+            &repos,
+            &hidden,
+        )?;
+        // S3: hidden layers keep their content.
+        refused += hidden.kept(git, base.as_deref(), new, name)?;
 
         // S1: each new commit adds no error that none of its parents has.
         for c in git.new_commits(new)? {
@@ -498,7 +545,7 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             };
             for (key, d) in &after.errors {
                 if !before.iter().any(|b| b.errors.contains_key(key)) {
-                    eprintln!("{d}\t({} in {name})", &c[..12]);
+                    hidden.report(&key.0, d, &format!("\t({} in {name})", &c[..12]));
                     refused += 1;
                 }
             }
@@ -509,6 +556,114 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
         eprintln!("layer: push refused: {refused} errors (spec §8)");
     }
     Ok(exit(refused > 0))
+}
+
+/// The directories of the layers that the pusher may not read, at the base
+/// and at the new tip (spec §8, S3).
+struct Hidden {
+    dirs: Vec<String>,
+}
+
+const E12: &str = "E12\t\t\tpush changes a layer the pusher may not read";
+
+impl Hidden {
+    fn new(repos: &[Repo], readers: &BTreeSet<String>) -> Self {
+        let dirs: BTreeSet<String> = repos
+            .iter()
+            .flat_map(|r| {
+                r.layers
+                    .keys()
+                    .filter(|id| !r.can_read(id, readers))
+                    .cloned()
+            })
+            .collect();
+        Self {
+            dirs: dirs.into_iter().collect(),
+        }
+    }
+
+    /// Print a diagnostic. It names no hidden layer or path: if its text
+    /// has a hidden layer ID, only the code shows.
+    fn report(&self, code: &str, body: &str, suffix: &str) {
+        if self
+            .dirs
+            .iter()
+            .any(|d| d == ROOT || body.contains(d.as_str()))
+        {
+            eprintln!("{code}\t\t\terror in a hidden layer{suffix}");
+        } else {
+            eprintln!("{body}{suffix}");
+        }
+    }
+
+    /// The tree (or blob) ID of each hidden directory at `rev`.
+    fn trees(&self, git: &Git, rev: &str) -> Vec<Option<String>> {
+        self.dirs.iter().map(|d| git.tree_at(rev, d)).collect()
+    }
+
+    /// S3: each pushed commit takes each hidden directory from a parent (a
+    /// root commit: from the base); a merge whose parents differ there
+    /// takes the server's 3-way merge, with no conflict. A push that is not
+    /// a fast-forward keeps each hidden directory of the base. Returns the
+    /// number of errors.
+    fn kept(&self, git: &Git, base: Option<&str>, new: &str, name: &str) -> Result<usize> {
+        if self.dirs.is_empty() {
+            return Ok(0);
+        }
+        let none = vec![None; self.dirs.len()];
+        let at_base = base.map_or_else(|| none.clone(), |b| self.trees(git, b));
+        let mut refused = 0;
+        for c in git.new_commits(new)? {
+            let mine = self.trees(git, &c);
+            let parents = git.parents(&c)?;
+            let ok = match parents.as_slice() {
+                [] => mine == at_base,
+                [p] => mine == self.trees(git, p),
+                ps => self.merge_kept(git, ps, &mine)?,
+            };
+            if !ok {
+                eprintln!("{E12}\t({} in {name})", &c[..12]);
+                refused += 1;
+            }
+        }
+        if let Some(b) = base
+            && !git.is_ancestor(b, new)?
+            && self.trees(git, new) != at_base
+        {
+            eprintln!("{E12}\t(net change of {name}, not a fast-forward)");
+            refused += 1;
+        }
+        Ok(refused)
+    }
+
+    fn merge_kept(&self, git: &Git, parents: &[String], mine: &[Option<String>]) -> Result<bool> {
+        let at: Vec<Vec<Option<String>>> = parents.iter().map(|p| self.trees(git, p)).collect();
+        let mut merged = None;
+        for (i, dir) in self.dirs.iter().enumerate() {
+            if at.iter().all(|t| t[i] == at[0][i]) {
+                if mine[i] != at[0][i] {
+                    return Ok(false);
+                }
+                continue;
+            }
+            // The parents differ here: only the server's merge keeps the
+            // hidden changes of both. The pusher cannot resolve a conflict.
+            let [a, b] = parents else { return Ok(false) };
+            if merged.is_none() {
+                merged = Some(git.merge_tree(a, b)?);
+            }
+            let Some(Some((tree, conflicts))) = &merged else {
+                return Ok(false);
+            };
+            if conflicts.iter().any(|p| dir == ROOT || under(p, dir)) {
+                return Ok(false);
+            }
+            if mine[i] != git.tree_at(tree, dir) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// The layer that protects `path` in `repo`, and why (spec §8).
@@ -529,26 +684,21 @@ fn protection(repo: &Repo, path: &str) -> Option<(String, &'static str)> {
 /// E10 for each path that differs between `base` (none: the empty tree) and
 /// `new`, is protected at `base` (or at `new` by a layer that `base` does not
 /// have), and that the pusher does not own.
+/// `repos[0]` is the base; the last one the new tip (all new layers if no
+/// base).
 fn protected(
     git: &Git,
     base: Option<&str>,
     new: &str,
     name: &str,
     pusher: Option<&BTreeSet<String>>,
+    repos: &[Repo],
+    hidden: &Hidden,
 ) -> Result<usize> {
     let paths = match base {
         Some(b) => git.diff_paths(b, new)?,
         None => git.ls_tree(new)?.into_keys().collect(),
     };
-    if paths.is_empty() {
-        return Ok(0);
-    }
-    // repos[0] is the base; repos[1] the new tip (all new layers if no base).
-    let mut repos = Vec::new();
-    if let Some(b) = base {
-        repos.push(load(git, b, false)?.0);
-    }
-    repos.push(load(git, new, false)?.0);
     let tip = repos.len() - 1;
     let mut seen = BTreeSet::new();
     let mut refused = 0;
@@ -580,7 +730,11 @@ fn protected(
             } else {
                 owners.into_iter().collect::<Vec<_>>().join(",")
             };
-            eprintln!("E10\t{layer}\t{path}\t{what} needs an owner ({need}); {who}; in {name}");
+            hidden.report(
+                "E10",
+                &format!("E10\t{layer}\t{path}\t{what} needs an owner ({need}); {who}"),
+                &format!("; in {name}"),
+            );
             refused += 1;
         }
     }
