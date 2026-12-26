@@ -68,6 +68,8 @@ impl Ws {
             .current_dir(cwd)
             .args(args)
             .env("JJ_CONFIG", self.tmp.path().join("jj.toml"))
+            // Check each incremental view and write-back against a full build.
+            .env("JJ_LAYER_VERIFY_VIEW", "1")
             .output()
             .unwrap()
     }
@@ -435,6 +437,49 @@ fn delete_read_only_lower_file_is_refused() {
     assert_eq!(ws.read("core/conf.d/10-core.conf").unwrap(), "core=1");
     assert!(ws.summary().is_empty());
     ws.assert_disk_is_view("product");
+}
+
+/// Edits of own files and contributions, then switches between the
+/// commits: each snapshot and check-out updates the view incrementally,
+/// and `JJ_LAYER_VERIFY_VIEW` checks it against a full build.
+fn switch_between_commits(ws: &Ws, remap: bool, own: &str) {
+    let (dropin, gone) = ("core/conf.d/30-new.conf", "core/conf.d/20-product.conf");
+    ws.write("core/config.yaml", "log: none");
+    ws.write(dropin, "new=1");
+    ws.write(own, "v2");
+    ws.rm(gone);
+    ws.ok(&ws.dir(), &["commit", "-m", "two"]);
+    ws.write("core/config.yaml", "log: text");
+    ws.ok(&ws.dir(), &["commit", "-m", "three"]);
+    let (two, three) = (
+        ["edit", "description(substring:two)"],
+        ["edit", "description(substring:three)"],
+    );
+    for args in [["new", "main"], two, three, ["new", "main"]] {
+        ws.ok(&ws.dir(), &args);
+        if remap {
+            ws.assert_disk_is_remapped_view("product");
+        } else {
+            ws.assert_disk_is_view("product");
+        }
+    }
+    assert_eq!(ws.read(dropin), None);
+    ws.ok(&ws.dir(), &["edit", "description(substring:three)"]);
+    assert_eq!(ws.read("core/config.yaml").unwrap(), "log: text");
+    assert_eq!(ws.read(own).unwrap(), "v2");
+    assert_eq!(ws.read(gone), None);
+}
+
+#[test]
+fn switch_between_commits_updates_the_view() {
+    let ws = Ws::new("product");
+    switch_between_commits(&ws, false, "product/main.txt");
+}
+
+#[test]
+fn switch_between_commits_updates_the_remapped_view() {
+    let ws = Ws::remapped("product");
+    switch_between_commits(&ws, true, "main.txt");
 }
 
 #[test]
