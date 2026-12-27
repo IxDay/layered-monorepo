@@ -17,3 +17,5 @@ zlib-rs = "0.6.9"
 
 [workspace]
 members = ["crates/jj-layer"]
+# Its own workspace and Cargo.lock, with a Git dependency on jj-server.
+exclude = ["crates/jj-layer-server"]

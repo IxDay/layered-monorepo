@@ -1,3 +1,4 @@
 /target/
+/crates/jj-layer-server/target/
 /.work/
 .DS_Store
