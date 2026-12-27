@@ -41,6 +41,7 @@ use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
+use jj_lib::store_factories::StoreFactories;
 use jj_lib::transaction::Transaction;
 use jj_lib::working_copy::{
     CheckoutError, CheckoutStats, LockedWorkingCopy, ResetError, SnapshotError, SnapshotOptions,
@@ -1200,6 +1201,7 @@ pub struct LayerWorkingCopy {
     settings: TreeStateSettings,
     /// To read the operation log in `finish`.
     user_settings: UserSettings,
+    stores: ExtraStores,
     state: LayerState,
     repo_tree: MergedTree,
     /// View of `repo_tree`. The disk can differ at refused edits.
@@ -1303,6 +1305,7 @@ impl LayerWorkingCopy {
             self.wc_path.clone(),
             self.state_path.clone(),
             &self.user_settings,
+            self.stores,
         )
     }
 
@@ -1319,11 +1322,17 @@ impl LayerWorkingCopy {
         let root = RootOperationData {
             root_commit_id: self.store.root_commit_id().clone(),
         };
-        let ops: Arc<dyn OpStore> = Arc::from(default_backend_factories().load_op_store(
-            &self.user_settings,
-            &repo_path.join("op_store"),
-            root,
-        )?);
+        // In a block: `StoreFactories` is not `Send`, so it must not live
+        // across the await below.
+        let ops: Arc<dyn OpStore> = {
+            let mut factories = default_backend_factories();
+            factories.merge((self.stores)());
+            Arc::from(factories.load_op_store(
+                &self.user_settings,
+                &repo_path.join("op_store"),
+                root,
+            )?)
+        };
         let mut walk = OpLayers {
             ops,
             seed: (self.state.op.clone(), self.selection()),
@@ -1345,6 +1354,7 @@ impl LayerWorkingCopy {
         wc_path: PathBuf,
         state_path: PathBuf,
         user_settings: &UserSettings,
+        stores: ExtraStores,
     ) -> Result<Self, WorkingCopyStateError> {
         let settings = TreeStateSettings::try_from_user_settings(user_settings)
             .map_err(|e| err("tree state settings", e))?;
@@ -1367,6 +1377,7 @@ impl LayerWorkingCopy {
             state_path,
             settings,
             user_settings: user_settings.clone(),
+            stores,
             state,
             repo_tree,
             view,
@@ -1430,11 +1441,18 @@ pub(crate) fn adopt_state(
     state.save(state_path)
 }
 
+/// Store factories on top of jj's defaults, for example jj-server's
+/// (`crates/jj-layer-server`). A `fn`, because `StoreFactories` is not
+/// `Send` or `Sync`.
+pub type ExtraStores = fn() -> StoreFactories;
+
 /// Builds layer working copies. `layer` is set only to init a new one.
 pub struct LayerWorkingCopyFactory {
     pub layer: Option<String>,
     /// Remapped view of a new working copy (spec §4.6).
     pub remap: bool,
+    /// To open the operation store of the repo.
+    pub stores: ExtraStores,
 }
 
 impl WorkingCopyFactory for LayerWorkingCopyFactory {
@@ -1476,6 +1494,7 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
             working_copy_path,
             state_path,
             settings,
+            self.stores,
         )?))
     }
 
@@ -1491,6 +1510,7 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
             working_copy_path,
             state_path,
             settings,
+            self.stores,
         )?))
     }
 }

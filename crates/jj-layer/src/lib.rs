@@ -1,0 +1,300 @@
+//! `jj` with a `layer` working copy: a workspace shows the model B view of
+//! one layer (spec §4.3). Built like jj's `cli/examples/custom-working-copy`.
+//! A library, so that `crates/jj-layer-server` can reuse the CLI.
+
+mod clone;
+mod cmd;
+mod op_desc;
+mod par_checkout;
+mod view;
+mod wc;
+
+use jj_cli::cli_util::CliRunner;
+use jj_cli::cli_util::CommandHelper;
+use jj_cli::command_error::{CommandError, user_error};
+use jj_cli::diff_util::DiffFormatArgs;
+use jj_cli::ui::Ui;
+use jj_lib::workspace::{WorkingCopyFactories, Workspace};
+use layer::explicit::Op;
+
+pub use wc::ExtraStores;
+use wc::{LayerWorkingCopy, LayerWorkingCopyFactory, Selection};
+
+// The variant names give the `layer-*` command names.
+#[allow(clippy::enum_variant_names)]
+#[derive(clap::Parser, Clone, Debug)]
+enum LayerCommand {
+    /// Add a workspace that shows the view of a layer
+    LayerAdd {
+        /// Where to create the workspace
+        destination: String,
+        /// Layer ID, for example `product`. Default with `--from`: the
+        /// layer of the source
+        #[arg(required_unless_present = "from")]
+        layer: Option<String>,
+        /// Show the layer's own directory at the workspace root, and each
+        /// included layer at its layer ID (spec §4.6)
+        #[arg(long)]
+        remap: bool,
+        /// Clone the files of this layer workspace (APFS `clonefile`) and
+        /// check out a new commit on the parents of its `@`. Falls back to
+        /// a normal check-out if the source has changes or refused edits,
+        /// or is on another volume
+        #[arg(long, value_name = "WORKSPACE")]
+        from: Option<String>,
+    },
+    /// Show another layer in this workspace, or toggle the remapped view
+    ///
+    /// One operation records the layer in the operation log and rewrites
+    /// `@` with the same content, so `jj undo` and `jj op restore` bring
+    /// back the previous layer. Refused if the workspace has refused edits.
+    LayerSwitch {
+        /// Layer ID, for example `platform`
+        layer: String,
+        /// Show the remapped view (spec §4.6). Default: keep the current
+        /// choice
+        #[arg(long, overrides_with = "no_remap")]
+        remap: bool,
+        /// Show the view at real paths
+        #[arg(long)]
+        no_remap: bool,
+    },
+    /// Copy a lower file into the current layer as an override (or slot
+    /// fill), in the working-copy commit
+    LayerOverride {
+        /// View path of the file
+        path: String,
+    },
+    /// Hide a lower file in the view of the current layer, in the
+    /// working-copy commit
+    LayerWhiteout {
+        /// View path of the file
+        path: String,
+    },
+    /// 3-way merge each stale override of the current layer, in the
+    /// working-copy commit (spec §4.4)
+    ///
+    /// A text merge that does not resolve becomes a jj conflict in the
+    /// commit; the view shows it with conflict markers. A stale whiteout
+    /// changes only with --accept.
+    LayerRebase {
+        /// View paths of the contributions to rebase. Default: all
+        paths: Vec<String>,
+        /// Also refresh the record of each stale whiteout. Review the
+        /// change of the lower content first
+        #[arg(long)]
+        accept: bool,
+    },
+    /// Write the view of the working-copy commit over refused edits
+    ///
+    /// `jj restore` does nothing at a refused edit: the commit has no
+    /// change there. A copy of each replaced file goes to
+    /// `.jj/working_copy/refused/`.
+    LayerRestore {
+        /// View paths to restore. Default: all refused edits
+        paths: Vec<String>,
+    },
+    /// Show the diff between the views of two commits, at view paths
+    ///
+    /// `jj diff` shows repo paths: a commit is the full repo. This command
+    /// diffs the layer views of the commits instead. Default: the view of
+    /// `@-` against the view of `@`.
+    LayerDiff {
+        /// Show the changes of this revision against its parents
+        #[arg(long, short, conflicts_with_all = ["from", "to"])]
+        revision: Option<String>,
+        /// Show the changes from this revision (default: `@`)
+        #[arg(long)]
+        from: Option<String>,
+        /// Show the changes to this revision (default: `@`)
+        #[arg(long)]
+        to: Option<String>,
+        /// View paths to diff
+        paths: Vec<String>,
+        #[command(flatten)]
+        format: DiffFormatArgs,
+    },
+    /// Show the changes of the working-copy commit in the view, at view
+    /// paths
+    ///
+    /// Also shows refused edits (on disk, not in `@`) and the conflicts of
+    /// the view.
+    LayerStatus {
+        /// View paths to show
+        paths: Vec<String>,
+    },
+    /// Print the content of view paths in the view of a revision
+    ///
+    /// `jj file show` takes repo paths: a commit is the full repo. This
+    /// command shows the view of the layer: an override shows its content,
+    /// a whited-out file is not in the view, and a conflict shows with
+    /// markers.
+    LayerFileShow {
+        /// The revision to show the view of (default: `@`)
+        #[arg(long, short)]
+        revision: Option<String>,
+        /// View paths to print
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Show `jj log` for the commits that touch the closure of the layer
+    ///
+    /// The revset is `files(<closure>)`, intersected with `-r` if given.
+    /// View paths after `--` limit the log to the commits that change
+    /// them: the owner's file and each contribution file of the closure
+    /// for that path. Other arguments go to `jj log`.
+    LayerLog {
+        /// Print the revset and exit, for example for a `revset-aliases`
+        /// entry
+        #[arg(long)]
+        print_revset: bool,
+        /// Revisions to show, before the layer filter
+        #[arg(long, short)]
+        revisions: Vec<String>,
+        /// Other `jj log` arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+async fn run(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    cmd: LayerCommand,
+    stores: ExtraStores,
+) -> Result<(), CommandError> {
+    match cmd {
+        LayerCommand::LayerAdd {
+            destination,
+            layer,
+            remap,
+            from,
+        } => layer_add(ui, command, destination, layer, remap, from, stores).await,
+        LayerCommand::LayerSwitch {
+            layer,
+            remap,
+            no_remap,
+        } => {
+            let remap = match (remap, no_remap) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            cmd::switch(ui, command, layer, remap).await
+        }
+        LayerCommand::LayerOverride { path } => {
+            cmd::explicit(ui, command, &path, Op::Override).await
+        }
+        LayerCommand::LayerWhiteout { path } => {
+            cmd::explicit(ui, command, &path, Op::Whiteout).await
+        }
+        LayerCommand::LayerRebase { paths, accept } => {
+            cmd::rebase(ui, command, &paths, accept).await
+        }
+        LayerCommand::LayerRestore { paths } => cmd::restore(ui, command, &paths).await,
+        LayerCommand::LayerDiff {
+            revision,
+            from,
+            to,
+            paths,
+            format,
+        } => view::diff(ui, command, revision, from, to, &paths, &format).await,
+        LayerCommand::LayerStatus { paths } => view::status(ui, command, &paths).await,
+        LayerCommand::LayerFileShow { revision, paths } => {
+            view::file_show(ui, command, revision, &paths).await
+        }
+        // `cmd::log` reads the raw arguments, so `jj log` gets them as typed.
+        LayerCommand::LayerLog { .. } => cmd::log(ui, command).await,
+    }
+}
+
+async fn layer_add(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    destination: String,
+    layer: Option<String>,
+    remap: bool,
+    from: Option<String>,
+    stores: ExtraStores,
+) -> Result<(), CommandError> {
+    let dest = command.cwd().join(&destination);
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| user_error("bad destination"))?
+        .to_string();
+    if let Some(from) = from {
+        return clone::layer_add_from(ui, command, &dest, &name, layer, remap, &from, stores).await;
+    }
+    let layer = layer.expect("clap requires a layer without --from");
+    let old = command.workspace_helper(ui).await?;
+    // Refuse an unknown layer before anything is created.
+    let commit = old
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user_error("this workspace has no working-copy commit"))?;
+    let known = wc::has_layer(&commit.tree(), &layer)
+        .await
+        .map_err(|e| user_error(e.to_string()))?;
+    if !known {
+        return Err(user_error(format!(
+            "unknown layer {layer}: no {layer}/LAYER.toml in @"
+        )));
+    }
+    if remap {
+        // Refuse a remap that collides in @ before anything is created.
+        wc::view_tree(&commit.tree(), &layer, true)
+            .await
+            .map_err(|e| user_error(e.to_string()))?;
+    }
+    std::fs::create_dir_all(&dest)?;
+    let factory = LayerWorkingCopyFactory {
+        layer: Some(layer.clone()),
+        remap,
+        stores,
+    };
+    let (mut ws, repo) = Workspace::init_workspace_with_existing_repo(
+        &dest,
+        old.repo_path(),
+        old.repo(),
+        &factory,
+        name.clone().into(),
+        Some(old.workspace_name()),
+    )
+    .await?;
+    // jj-lib commits the "add workspace" operation itself, so the layer
+    // goes in an operation of its own.
+    let mut tx = repo.start_transaction();
+    tx.set_workspace_name(old.workspace_name());
+    wc::record_selection(&mut tx, ws.workspace_name(), &Selection { layer, remap });
+    let repo = tx
+        .commit(format!("layer-add: workspace {name}"))
+        .await
+        .map_err(|e| user_error(e.to_string()))?;
+    let locked = ws.start_working_copy_mutation().await?;
+    locked.finish(repo.op_id().clone()).await?;
+    writeln!(ui.status(), "Created layer workspace in {}", dest.display())?;
+    Ok(())
+}
+
+/// The `jj` CLI with the `layer` working copy and the `layer-*` commands.
+/// `stores` adds store factories to jj's defaults, for the CLI and for the
+/// working copy, which reads the operation log (`StoreFactories::empty`:
+/// none; `crates/jj-layer-server`: jj-server's).
+pub fn runner(stores: ExtraStores) -> CliRunner<'static> {
+    let mut factories = WorkingCopyFactories::new();
+    factories.insert(
+        LayerWorkingCopy::NAME.to_owned(),
+        Box::new(LayerWorkingCopyFactory {
+            layer: None,
+            remap: false,
+            stores,
+        }),
+    );
+    CliRunner::init()
+        .add_store_factories(stores())
+        .add_working_copy_factories(factories)
+        .add_subcommand(async move |ui: &mut Ui, command: &CommandHelper, cmd| {
+            run(ui, command, cmd, stores).await
+        })
+}
