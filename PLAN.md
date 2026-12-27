@@ -201,6 +201,7 @@ Status 2026-12-27: jj-vfs and jj-server evaluated. jj-vfs is Linux only
 and its writable mode needs jj-daemon (a jj fork); wait for it. jj-server
 can be our store now (same jj-lib 0.48); a 1-week spike is next. See
 `docs/jj-vfs-eval.md`.
+Spike done: go as an optional store (`docs/jj-vfs-eval.md` §6).
 
 - A VFS (FUSE / NFS) that shows a base snapshot plus local edits, like CitC
   and EdenFS. Checkout becomes "move the base pointer".

@@ -16,6 +16,12 @@ Status 2026-12-27: jj-vfs and jj-server are evaluated in
 `docs/jj-vfs-eval.md`. Result: wait for jj-vfs (Linux only, writes need
 a jj fork), spike jj-server as our store, keep stages 1-2 below.
 
+Status 2026-12-27, later: the jj-server spike is done
+(`docs/jj-vfs-eval.md` §6). `jj-layer --features jj-server` works on a
+local jj-server with the same tree IDs as the Git backend; a layer
+workspace downloads only closure objects. Go as an optional store, not
+yet as the main one. The first check-out stays O(view).
+
 Status of external facts: checked on 2026-12-26. Each external fact has a
 link. "Estimate" marks a number that nobody measured.
 
@@ -296,6 +302,12 @@ Gain: clone time and local store size. It does not change the write or
 stat cost on its own; with a VFS (c or d) it makes a check-out O(read
 files) end to end. It is also the only place for per-path read ACLs
 (PLAN.md §5, question 3).
+
+Spike result (2026-12-27, `docs/jj-vfs-eval.md` §6): `jj-layer` runs on
+jj-server behind a cargo feature. At 100k files, `layer-add` reads 30
+trees and 21 files, and the first check-out reads the closure trees and
+the 42,085 view files once; the local store is under 2 MB per
+workspace. Our view trees go to the server too.
 
 Effort: adopt jj-server, weeks to evaluate; our own backend, months.
 Risks: both jj projects are young and change their schemas without

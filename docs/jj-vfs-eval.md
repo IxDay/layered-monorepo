@@ -15,9 +15,13 @@ and the template clone of `docs/phase4.md` §3 first), measure jj-server
 as our store in a short spike, and ask the maintainers the questions of
 §5.
 
+Spike result (§6): `jj-layer` runs on jj-server behind a cargo feature,
+with the same tree IDs as the Git backend, and a layer workspace reads
+only closure objects. Go as an optional store; not yet as the main one.
+
 Status of external facts: checked on 2026-12-27 with `gh api` and the
 web. Each external fact has a link. "Estimate" marks a number that
-nobody measured. No code was cloned or run.
+nobody measured. §1-§5: no code was cloned or run. §6: measured.
 
 ## 1. What each project is today
 
@@ -310,11 +314,212 @@ field is not layer-specific. jj-server needs a CLA (§1.1).
    subtree), before conflict flattening?
 5. What is the macOS plan: FSKit, macFUSE, or NFS? Is there a date or a
    person on it?
-6. jj-server: does jj-server-lib upload tree objects that no published
-   commit names (we write a view tree at each check-out)? Can a client
-   skip that upload?
+6. jj-server: jj-server-lib uploads tree objects that no published
+   commit names (we write a view tree at each check-out; the spike
+   confirms the upload, §6.4). Can a client skip that upload?
 7. jj-server: will path ACLs and server policy gates allow a check per
    changed path at publish time (our layer write rules, today a Git
    pre-receive hook)?
 8. Do you plan to publish `jj-server-lib` and `jjfsd-proto` to
    crates.io, and to follow each jj release?
+
+## 6. Spike results: jj-server as the store, 2026-12-27
+
+The spike code (the `jj-server` cargo feature, `scripts/jj-server-spike.nu`,
+the byte-counting proxy and the e2e jj-server mode) is on the branch
+`phase4/jj-server-spike` and is not merged. Reason: a Git dependency in
+`Cargo.lock`, even behind a feature that is off, can make every default
+build fetch the jj-server source. Before a merge, move the integration to a
+crate outside the default workspace. The fix that the spike found (diff
+only the closure directories) is merged on its own.
+
+Question: can `jj-layer` keep its repo on jj-server, and what does a
+layer workspace download?
+
+Short answer: yes. With the cargo feature `jj-server`, `jj-layer` opens
+a repo on a local jj-server (SQLite and a disk blob store). The scripted
+commits get the same tree IDs as on the Git backend. After one fix in
+our code (§6.3), `layer-add` and the first check-out read only objects
+of the include closure. Our view trees go to the server (question 6:
+yes). The e2e tests pass on jj-server, except one test that the test
+oracle breaks (§6.5). Verdict: go for jj-server as an optional store
+(§6.7). It does not replace the Git path yet, and it does not make the
+first check-out cheaper: that still needs a VFS.
+
+### 6.1 Setup
+
+- jj-server at commit `44ce9be` (2026-12-23), on jj-lib 0.48.0.
+  `crates/jj-layer` gets `jj-server-lib` as a Git dependency, pinned by
+  `rev` and recorded in `Cargo.lock`, behind the feature `jj-server`.
+  The feature is off by default. The default build does not change:
+  the 459 old `Cargo.lock` entries stay, 160 entries are added, and
+  the default `cargo test` compiles no jj-server crate.
+- `jj-layer` registers `add_jj_server()` in its `CliRunner` and flushes
+  the staged writes at exit, as the jj-server CLI does. The `mono`
+  workspace uses the `local` working copy (`jj server init
+  --working-copy-type local`), and the layer workspace uses our `layer`
+  working copy. So the server gets no workspace record.
+- The server binaries (`jj-server`, `jj-server-daemon`, and the
+  jj-server CLI for `import-git`, `init` and `export-git`) come from
+  `cargo install --locked --git ... --rev 44ce9be` into a private
+  directory. No container, no prebuilt binary. One note: the build
+  script of `jj-server-common` runs `protoc` from the crate
+  `protoc-bin-vendored` 3.3.0 when no `protoc` is on `PATH`. That is a
+  prebuilt binary inside a crates.io crate; `Cargo.lock` pins its
+  checksum. The same applies to the `jj-layer` build with the feature.
+- `scripts/jj-server-spike.nu` generates the 100k repo
+  (`gen-large.nu --files 100000 --layers 50 --seed 1`) and a branch
+  `big5000` that changes 5,000 view files. It runs the steps of
+  `jj-scale.nu` on the Git backend, then on jj-server, and compares the
+  tree IDs of `one` and `hundred` (on jj-server through `export-git`).
+- Counters: the client talks to `count-proxy` (a Rust example, built
+  only with the feature), which forwards to jj-server and counts bytes.
+  jj-server's `/metrics` gives the read RPCs: one `ReadTree` or
+  `ReadFile` per object (a tree page holds 5,000 entries; our trees
+  have fewer). The SQLite store gives the new trees and blobs. The
+  proxy also keeps the request bytes: the path hints of the read and
+  write requests are plain text there, so the script counts the layer
+  directories outside the closure that a step names.
+- The caching daemon is off (`JJ_SERVER_USE_DAEMON=0`): each command
+  reads from the server. So each row is what one command needs, with a
+  cold cache.
+- Machine: Apple M4 Pro, macOS 27.2.1, release build. Other builds ran
+  at the same time (load average 120-160), so wall times vary by up to
+  2x. The counts are exact.
+
+### 6.2 Results (100k repo)
+
+Repo: 100,746 files, 50 layers. Layer `group3/l38`: view 42,085 files;
+closure 21 layers, with 837 of the 1,972 trees of `main` (801 distinct).
+
+| Step | Git (s) | jj-server (s) | kB down | kB up | ReadTree | ReadFile | Trees up | Blobs up | Dirs outside |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `jj server import-git` | | 596.5 | 2,324 | 11,374 | 0 | 0 | 2,032 | 105,595 | (import) |
+| `sparse set --clear` (mono) | | 4.6 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
+| `new main` (mono, no files) | | 4.6 | 2 | 1 | 0 | 0 | 0 | 0 | 0 |
+| `layer-add ws <layer>` | 4.6 | 4.6 | 16 | 7 | 30 | 21 | 0 | 0 | 0 |
+| `new main` (first check-out) | 31.4 | 45.2 | 6,436 | 7,092 | 854 | 42,361 | 207 | 0 | 0 |
+| `status`, no edits | 4.6 | 4.6 | 2 | 1 | 0 | 0 | 0 | 0 | 0 |
+| `status`, 1 file edited (snapshot) | 13.9 | 14.0 | 105 | 37 | 81 | 165 | 8 | 1 | 0 |
+| `commit -m one` | 4.8 | 4.7 | 2 | 2 | 0 | 0 | 0 | 0 | 0 |
+| `status`, 100 files edited (snapshot) | 14.0 | 14.5 | 107 | 47 | 81 | 165 | 8 | 100 | 0 |
+| `commit -m hundred` | 4.7 | 4.6 | 1 | 2 | 0 | 0 | 0 | 0 | 0 |
+| `new main-` (switch, other tree) | 4.8 | 5.1 | 531 | 181 | 383 | 205 | 40 | 0 | 0 |
+| `edit one` (switch, 100 files differ) | 4.7 | 4.9 | 522 | 169 | 383 | 106 | 0 | 0 | 0 |
+| `edit hundred` | 4.7 | 4.7 | 70 | 37 | 86 | 162 | 0 | 0 | 0 |
+| `new big5000` (switch, 5,000 paths) | 8.9 | 9.9 | 1,055 | 880 | 247 | 5,162 | 23 | 0 | 0 |
+| `new main` (switch back) | 9.3 | 8.9 | 1,063 | 861 | 233 | 5,062 | 0 | 0 | 0 |
+
+Wall times: under this load, a command that does nothing (`status`
+with no edits) takes 4.6 s on both backends, so read only the
+differences. The two backends are within the noise, except the first
+check-out.
+
+Columns: wall time on each backend (s); kB that the client received and
+sent through the proxy; read RPCs; trees and blobs that the step added
+to the server; layer directories outside the closure that the requests
+of the step name. "kB up" is mostly read requests: each one carries an
+object ID and a path.
+
+Local disk: the `mono` workspace has 172 kB in `.jj`, the layer
+workspace 1.8 MB (jj's file state), and no Git store. On the Git
+backend, every workspace needs the whole Git repo (12 MB here).
+
+Server: `import-git` of the 100k repo took 597-653 s (three runs) and
+sent 11 MB. The
+server then holds a 57 MB SQLite file and a 413 MB blob directory (one
+file per blob), for a 12 MB Git repo.
+
+### 6.3 Fix: the view patch walked outside the closure
+
+The first 100k run read 1,113 trees for the first check-out, more than
+the 837 closure trees. On a 5k repo (5,264 files, 20 layers), the first
+check-out read 734 trees for 452 closure trees, and its requests named
+7 layer directories outside the closure. Cause: `patch_view` diffed the
+old and the new commit tree with `EverythingMatcher`. At the first
+check-out the old tree is empty, so the diff walked the whole repo
+until it passed the 20,000-path limit, and then the full build ran. A
+switch also read every changed directory of other layers, and those
+paths counted toward the limit.
+
+Fix (`wc.rs`): the diff uses a `PrefixMatcher` of the closure
+directories of the new tree. A change of the closure always changes
+the `include` of a layer that is in both closures, and that change
+already forces a full build. `read_tree` (the full build)
+reads the same directories, so the patch sees what the full build
+sees. `JJ_LAYER_VERIFY_VIEW=1` in the e2e tests checks each patch
+against a full build. After the fix (100k): the first check-out reads 854 trees (the 837
+closure trees by path, plus the trees above them), and no step names a
+path outside the closure. On the 5k repo: 453 tree reads for 452
+closure trees. The tree IDs of `one` and `hundred` are the same before
+and after the fix.
+
+### 6.4 View trees on the server (question 6)
+
+Yes, they are uploaded. jj-server-lib stages each written tree in its
+write batcher and sends all staged objects at the next barrier or at
+exit, whether a commit names them or not. Both view trees that the
+script checked are in the server's `trees` table. The cost is small
+and O(changed directories): 207 trees for a full view build at 100k
+(the first check-out), 8 for a snapshot with 1 edit (commit tree and
+view tree), 40 for `new main-`, 23 for the 5,000-path switch. The
+client `gc` is a no-op at this commit, so these trees stay on the
+server. Options, if this matters later: write view trees to a local
+store only (they never leave the workspace), or ask upstream for a way
+to skip trees that no commit names.
+
+### 6.5 Tests
+
+`JJ_LAYER_TEST_SERVER=<url>` and `JJ_LAYER_TEST_SERVER_CLI=<jj-server
+CLI>` switch the e2e harness to jj-server: it imports the fixture,
+makes `mono` with `jj server init --working-copy-type local`, and reads
+the oracle commit from an `export-git` of a bookmark `e2e-oracle` (set
+with `--ignore-working-copy`, so no snapshot). `nu
+scripts/jj-server-spike.nu e2e --server-bin <dir>` starts a server and
+runs the tests. Result, with `JJ_LAYER_VERIFY_VIEW=1`: 43 of 44 tests
+pass, before and after the fix of §6.3.
+
+The failing test is `commit_and_new_keep_the_view`: its `jj undo` meets
+the oracle's bookmark operation (made in workspace `default`) and
+refuses to undo it. This is an artifact of the oracle, not of the
+store. The same steps by hand on jj-server pass: `undo` brings the file
+back, and `status` shows no changes.
+
+### 6.6 What each step costs
+
+- `layer-add`: 30 trees and 21 files (16 kB): the `LAYER.toml` files
+  of the closure and the trees on their paths.
+- First check-out: the closure trees once, every file of the view once
+  (42,085 `ReadFile`), and the view trees up. The download is O(view),
+  as expected without a VFS: jj-server cuts the clone, not the
+  check-out.
+- `status` with no edits: no object read (jj only stats the files).
+- Snapshot with edits: 81 trees and 165 files each time, for 1 or 100
+  edits. These are the by-path reads of the write-back and of the view
+  patch (the `LAYER.toml` and `contrib.toml` files of the closure, and
+  the files at the edited paths). Without the daemon, each command reads them again.
+  They are immutable objects, so the daemon cache would serve them
+  (not measured).
+- Switches: O(changed paths in the closure).
+
+### 6.7 Go / no-go
+
+| Check (§4) | Result | Verdict |
+|---|---|---|
+| Same output | Tree IDs of `one` and `hundred` equal the Git backend run | Go |
+| Download | After the fix: no step names a path outside the closure; `layer-add` reads 30 trees and 21 files | Go |
+| Tests | 43 of 44 e2e tests pass with `JJ_LAYER_VERIFY_VIEW=1`; the failure comes from the test oracle (§6.5) | Go |
+| Version | jj 0.48.0 came out on 2026-12-03; jj-server moved to it on 2026-12-10 (7 days). The bump before went from 0.43 to 0.47.1 on 2026-11-28, 23 days after 0.47.1, and skipped 0.44-0.46 ([history](https://github.com/jj-vcs/jj-server/commits/main/lib/Cargo.toml)) | Go, at the edge |
+
+Verdict: **go for jj-server as an optional store** behind the feature,
+for evaluation and for agent sandboxes that must not clone. **No-go as
+the main store today**, for reasons outside the checks: no server-side
+enforcement of layer rules (no pre-receive hook; policy gates are
+planned), a read-only Git bridge, schemas that change without
+migrations, and 39x the disk of the Git repo on the server (470 MB for 12 MB). The first
+check-out stays O(view); only jj-vfs (or our own VFS) changes that.
+
+Next steps: measure with the caching daemon on (a second workspace and
+the snapshot reads should hit the cache); run the 1M repo (import time
+estimate: about 2 hours at the 100k rate); send question 6 as "can a
+client skip the upload of trees that no commit names?".
