@@ -1969,3 +1969,121 @@ fn pre_receive_hidden_merge_conflict_is_refused() {
         assert_redacted(&push_reader(&work, &format!("{m}:main"), "", None));
     }
 }
+
+/// A commit on `parent` that adds a file at `path` (raw bytes, can be
+/// non-UTF-8). Returns its ID.
+fn raw_commit(repo: &Path, parent: &str, path: &[u8], text: &str) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+    let idx = repo.join(".git/raw-index");
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_INDEX_FILE", &idx)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    run(&["read-tree", parent], b"");
+    let oid = run(&["hash-object", "-w", "--stdin"], text.as_bytes());
+    let mut info = format!("100644 {oid}\t").into_bytes();
+    info.extend_from_slice(path);
+    info.push(0);
+    run(&["update-index", "-z", "--index-info"], &info);
+    let tree = run(&["write-tree"], b"");
+    run(&["commit-tree", &tree, "-p", parent, "-m", "raw"], b"")
+}
+
+/// `core/LAYER.toml` with the directory `core/secret` sealed.
+fn sealed_dir_layer(repo: &Path) -> String {
+    let text = stdout(&git(repo, &["show", "main:core/LAYER.toml"]));
+    let out = text.replace(
+        "sealed   = [\"core/LICENSE\"]",
+        "sealed   = [\"core/LICENSE\", \"core/secret\"]",
+    );
+    assert_ne!(out, text);
+    out
+}
+
+/// Non-UTF-8 paths, pushed by `@platform-team`: (name, path, passes). Only
+/// a non-UTF-8 file name in a UTF-8 directory that is not `.layer` passes:
+/// its owner is exact. Case `c` runs on a base that seals `core/secret`.
+const NON_UTF8: [(&str, &[u8], bool); 7] = [
+    ("a: in .layer/tree", b"core/.layer/tree/x\xff", false),
+    ("b1: .layer<ff> dir", b"core/.layer\xff/x", false),
+    ("b2: core<ff>/LAYER.toml", b"core\xff/LAYER.toml", false),
+    (
+        "b3: own dir sub<ff>/LAYER.toml",
+        b"platform/sub\xff/LAYER.toml",
+        false,
+    ),
+    ("c: in a sealed dir", b"core/secret/x\xff", false),
+    ("e: own file in a non-UTF-8 dir", b"platform/d\xff/x", false),
+    ("d: own file name", b"platform/x\xff", true),
+];
+
+#[test]
+fn pre_receive_refuses_unclear_non_utf8_paths() {
+    for (name, path, passes) in NON_UTF8 {
+        let (_tmp, _mono, work) = server();
+        let mut base = rev(&work, "HEAD");
+        if name.starts_with("c:") {
+            let layer = sealed_dir_layer(&work);
+            base = raw_commit(&work, &base, b"core/LAYER.toml", &layer);
+            let out = push_ref(&work, &format!("{base}:main"), &as_owner("@core-team"));
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
+        let c = raw_commit(&work, &base, path, "x\n");
+        let out = push_ref(&work, &format!("{c}:main"), &as_owner("@platform-team"));
+        eprintln!(
+            "pre-receive {name}: {:?}\n{}",
+            out.status.code(),
+            stderr(&out)
+        );
+        assert_eq!(out.status.success(), passes, "{name}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn ci_refuses_unclear_non_utf8_paths() {
+    for (name, path, passes) in NON_UTF8 {
+        let (_tmp, repo) = fixture();
+        if name.starts_with("c:") {
+            let main = rev(&repo, "main");
+            let c = raw_commit(&repo, &main, b"core/LAYER.toml", &sealed_dir_layer(&repo));
+            assert!(
+                git(&repo, &["update-ref", "refs/heads/main", &c])
+                    .status
+                    .success()
+            );
+        }
+        let c = raw_commit(&repo, &rev(&repo, "main"), path, "x\n");
+        let out = layer(
+            &repo,
+            &[
+                "hook",
+                "ci",
+                "--base",
+                "main",
+                "--head",
+                &c,
+                "--author-owners",
+                "@platform-team",
+            ],
+        );
+        eprintln!(
+            "ci {name}: {:?}\n{}{}",
+            out.status.code(),
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(out.status.success(), passes, "{name}: {}", stderr(&out));
+    }
+}

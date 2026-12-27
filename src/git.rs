@@ -22,6 +22,23 @@ const META_GLOBS: [&str; 4] = [
     ":(glob)**/.layer/**",
 ];
 
+/// A changed path for the hook rules. A non-UTF-8 path keeps its lossy
+/// form only if its directories are UTF-8 and none is `.layer`: then its
+/// owner is exact and it is no layer file, `.layer/` path or contribution.
+/// Else it is an error (exit 2): a lossy directory name can match a layer,
+/// a `.layer/` or a sealed entry that the real path is not.
+fn changed_path(raw: &[u8]) -> Result<String> {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return Ok(s.to_string());
+    }
+    let lossy = String::from_utf8_lossy(raw).into_owned();
+    let dir = raw.rsplitn(2, |b| *b == b'/').nth(1).unwrap_or_default();
+    if std::str::from_utf8(dir).is_err() || lossy.split('/').any(|c| c == ".layer") {
+        bail!("non-UTF-8 path {lossy:?}: a directory name is not UTF-8, or it is in .layer/");
+    }
+    Ok(lossy)
+}
+
 /// A `LAYER.toml` path of `layer_files` (glob `**/LAYER.toml`).
 pub fn is_layer_toml(path: &str) -> bool {
     path.rsplit('/').next() == Some("LAYER.toml")
@@ -235,11 +252,10 @@ impl Git {
     /// Paths staged for commit (added, changed or deleted).
     pub fn staged_paths(&self) -> Result<Vec<String>> {
         let out = self.run(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
-        Ok(out
-            .split(|b| *b == 0)
+        out.split(|b| *b == 0)
             .filter(|e| !e.is_empty())
-            .map(|e| String::from_utf8_lossy(e).into_owned())
-            .collect())
+            .map(changed_path)
+            .collect()
     }
 
     /// Commits reachable from `tip` and from no ref, parents first. In a
@@ -285,11 +301,10 @@ impl Git {
     /// Paths that differ between two commits.
     pub fn diff_paths(&self, from: &str, to: &str) -> Result<Vec<String>> {
         let out = self.run(&["diff", "--name-only", "--no-renames", "-z", from, to, "--"])?;
-        Ok(out
-            .split(|b| *b == 0)
+        out.split(|b| *b == 0)
             .filter(|e| !e.is_empty())
-            .map(|e| String::from_utf8_lossy(e).into_owned())
-            .collect())
+            .map(changed_path)
+            .collect()
     }
 
     /// The commit a rev names, or `None` if it does not exist.
