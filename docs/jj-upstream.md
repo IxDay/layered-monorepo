@@ -33,8 +33,12 @@ Draft:
 > on check-out and snapshot. Sparse patterns v2 could use the same slot.
 > Path remapping, which v2 lists as future work, is one user of it.
 
-Workaround today: `layer_state` in `.jj/working_copy/`. A layer switch
-needs a new workspace.
+Status 2026-12-27: solved without a jj change. The layer now lives in an
+operation attribute (`jj-layer:<workspace>`), the working copy reads it
+in `finish`, and `jj layer-switch` is undoable (`docs/jj.md` §5 item 4).
+This request is now a nice-to-have: a View slot would remove three
+fragile parts (parsing operation descriptions, rewriting `@` on a switch,
+and `finish` as the only hook).
 
 ## 2. A user-facing message from a snapshot
 
