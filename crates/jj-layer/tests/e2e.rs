@@ -2229,3 +2229,43 @@ fn remap_layer_diff_shows_renames_at_view_paths() {
         "R {main.txt => main2.txt}\n"
     );
 }
+
+#[test]
+fn layer_commands_follow_layer_switch() {
+    let ws = Ws::new("product");
+    let logo = "core/branding/logo.txt";
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(status.starts_with("Layer view: platform\n"), "{status}");
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-file-show", logo]),
+        "default logo\n"
+    );
+    ws.ok(&ws.dir(), &["undo"]);
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-file-show", logo]),
+        "product logo\n"
+    );
+    // After a switch to a remap, the commands take remapped view paths.
+    stale_product_override(&ws, "log: json\nworkers: 4\nport: 7070");
+    ws.ok(&ws.dir(), &["layer-switch", "product", "--remap"]);
+    let status = ws.ok(&ws.dir(), &["layer-status"]);
+    assert!(
+        status.starts_with("Layer view: product, remapped\n"),
+        "{status}"
+    );
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-file-show", "main.txt"]),
+        "product main\n"
+    );
+    let out = ws.jj(&ws.dir(), &["layer-rebase", "core"]);
+    let status = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{status}");
+    assert!(status.contains("merged\tcore/config.yaml"), "{status}");
+    assert_eq!(ws.check(), [W1]);
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "core"]),
+        format!("M {CONFIG}\n")
+    );
+    ws.assert_disk_is_remapped_view("product");
+}
