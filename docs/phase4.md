@@ -12,6 +12,10 @@ jj project started one in 2026 (jj-vfs). Do watchman now, measure cheap
 check-out tricks next, and build a VFS only if the target scale needs it
 (PLAN.md §5, question 4).
 
+Status 2026-12-27: jj-vfs and jj-server are evaluated in
+`docs/jj-vfs-eval.md`. Result: wait for jj-vfs (Linux only, writes need
+a jj fork), spike jj-server as our store, keep stages 1-2 below.
+
 Status of external facts: checked on 2026-12-26. Each external fact has a
 link. "Estimate" marks a number that nobody measured.
 

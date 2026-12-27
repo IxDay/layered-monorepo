@@ -197,6 +197,11 @@ parallel writes), and a VFS only if the target scale needs it. The jj
 project now has jj-vfs and jj-server; evaluate them before we build our
 own. See `docs/phase4.md`.
 
+Status 2026-12-27: jj-vfs and jj-server evaluated. jj-vfs is Linux only
+and its writable mode needs jj-daemon (a jj fork); wait for it. jj-server
+can be our store now (same jj-lib 0.48); a 1-week spike is next. See
+`docs/jj-vfs-eval.md`.
+
 - A VFS (FUSE / NFS) that shows a base snapshot plus local edits, like CitC
   and EdenFS. Checkout becomes "move the base pointer".
 - A server that keeps commits and op heads, with per-path read ACLs.
