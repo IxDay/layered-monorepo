@@ -403,6 +403,40 @@ CPU = user + sys, max RSS). It checks that the edits land (1 and 100 repo
 paths) and that the disk shows the view of the commit after `edit`. Then
 it deletes its work directory.
 
+Inputs: the script uses `jj-layer` and `layer` from the target dir of
+its own worktree (`$CARGO_TARGET_DIR` or `<root>/target`, `release`). It
+stops if Cargo's `<bin>.d` file names a source outside the worktree (a
+shared target dir can hold a build of another branch), or if a source is
+newer than the binary. A tie for the biggest view goes to the last layer
+ID in sort order. Before the timings, it prints one input line:
+
+```
+input: worktree 3e277755f6bf+dirty; gen --files 100000 --layers 50 --seed 1 -> main a425ea920cb9, 100746 files; layer group3/l38 (default: biggest view); view 42085 files, tree 57a5fc399c61
+```
+
+That is: the commit of the worktree (`+dirty` with uncommitted changes),
+the generator options, the generated `main` commit, the layer (and if it
+is the default or `--layer`), the number of view files and the Git tree
+ID of the view of `main`. Compare this line before you compare times.
+`fixtures/gen-large.nu` is deterministic: two runs give the same `main`
+commit (100k: `a425ea9`; 1M, 200 layers: `f497226`; checked
+2026-12-27). `--layers` defaults to 50, also with `--files 1000000`.
+
+Known inputs of the tables in this section (the worktree commit was not
+recorded before 2026-12-27):
+
+| Input | Generated `main` | Layer | View files | View tree | Tables |
+|---|---|---|---|---|---|
+| `--files 100000 --layers 50 --seed 1` | `a425ea9` | `group3/l38` | 42,085 | `57a5fc3` | §7.2-§7.9, 100k columns |
+| `--files 1000000 --layers 200 --seed 1` | `f497226` | `group1/l166/sub167` | 385,312 | `cd1651f` | §7.2-§7.9, 1M columns |
+| `--files 1000000 --layers 50 --seed 1` | `49d5ede` | `group3/l38` | 420,091 | `f9e4a97` | `docs/phase4.md` §3.4 "Profile", 1M columns only |
+
+The `main` commits and view trees in the table come from a new run of
+the generator and the tree IDs that the sections record. The biggest
+views of the 1M, 200-layer repo are 385,312 (`group1/l166/sub167`) and
+275,230 files (no tie). Of the 1M, 50-layer repo: 420,091
+(`group3/l38`) and 360,083 files.
+
 Machine: Apple M4 Pro (12 cores), 24 GB RAM, macOS 27.2.1, jj-lib 0.48.0,
 release build. Other builds ran on the machine at the same time (load
 average 30-75). So wall times are high and vary by up to 2x between runs.
@@ -781,4 +815,6 @@ reads each blob under one mutex, and the writer threads wait on it for
 that wait, but the file writes then take the same time longer. Gain at
 8 threads: 1.0-1.2x, so the reader is not kept. The limit is the file
 create rate of APFS, not the reads. Numbers: `docs/phase4.md` §3.4,
-"Profile".
+"Profile". Its 1M runs used another input (1M files, 50 layers, view
+420,091 files, see §7.1), so do not compare them with the 1M columns of
+this section.
