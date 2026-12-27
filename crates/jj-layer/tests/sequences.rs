@@ -15,7 +15,7 @@
 //! `layer::explicit::plan`. So the test checks the working copy (the
 //! incremental view, the small write-back, the disk), not these rules.
 //!
-//! - `JJ_LAYER_SEQ_SEED=<n>`: run this seed only.
+//! - `JJ_LAYER_SEQ_SEED=<n>,<m>`: run these seeds only.
 //! - `JJ_LAYER_SEQ_CASES=<n>`: run seeds 1..=n (default: a fixed set).
 //! - `JJ_LAYER_SEQ_SKIP=<i>,<j>`: skip these steps (to shrink by hand;
 //!   each step has its own random stream, so the others stay close).
@@ -130,6 +130,8 @@ struct Case {
     rng: Rng,
     /// Step number, for unique contents.
     n: usize,
+    /// Commands run, for `JJ_TIMESTAMP`.
+    clock: std::cell::Cell<u32>,
     log: Rc<RefCell<Vec<String>>>,
     /// Refused edits still on disk: view path -> disk content.
     pending: BTreeMap<String, Act>,
@@ -221,8 +223,20 @@ impl Case {
         self.ws.dir()
     }
 
+    /// Each command gets its own commit timestamp. Else the same edit
+    /// again after `jj undo`, in the same second, makes a commit that
+    /// already exists, and jj fails ("Newly-created commit ... already
+    /// exists"), also with the stock working copy.
     fn jj(&self, args: &[&str]) -> Output {
-        self.ws.jj(&self.dir(), args)
+        let t = self.clock.get() + 1;
+        self.clock.set(t);
+        let ts = format!(
+            "2030-01-01T{:02}:{:02}:{:02}Z",
+            t / 3600,
+            t / 60 % 60,
+            t % 60
+        );
+        self.ws.jj_env(&self.dir(), args, &[("JJ_TIMESTAMP", ts)])
     }
 
     /// Run a jj command in the workspace; it must succeed without an
@@ -322,7 +336,7 @@ impl Case {
     fn in_sparse(&self, v: &str) -> bool {
         self.sparse
             .as_ref()
-            .is_none_or(|d| v.starts_with(&format!("{d}/")))
+            .is_none_or(|d| v == d || v.starts_with(&format!("{d}/")))
     }
 
     fn content(&self, i: usize) -> String {
@@ -474,7 +488,7 @@ impl Case {
                     1 => &["commit", "-m", "step"],
                     _ => &["new", "@-"],
                 };
-                if args == ["new", "@-"] && self.commit_of("@-").len() != 1 {
+                if args == ["new", "@-"] && !self.allow_parent_errors() {
                     return None;
                 }
                 self.say(format!("jj {}", args.join(" ")));
@@ -537,11 +551,14 @@ impl Case {
     /// The view paths that the working copy must refuse when the disk has
     /// `acts` (plus the pending refused edits): `write_back` on `@`, with
     /// the same split as the working copy (allowed edits land on their
-    /// own if they map cleanly without the refused ones).
+    /// own if they map cleanly without the refused ones). A pending edit
+    /// that `acts` does not touch stays refused, even if the rules allow
+    /// it now.
     fn predict(&self, st: &mut State, acts: &BTreeMap<String, Act>) -> BTreeSet<String> {
         let mut refused = BTreeSet::new();
         let mut changes = BTreeMap::new();
         let mut back = BTreeMap::new();
+        let mut sticky = BTreeSet::new();
         for (v, a) in self.pending.iter().chain(acts) {
             match st.map.to_repo(v) {
                 Ok(r) => {
@@ -550,6 +567,11 @@ impl Case {
                         None => Change::Delete,
                     };
                     changes.insert(r.clone(), change);
+                    if acts.contains_key(v) {
+                        sticky.remove(&r);
+                    } else {
+                        sticky.insert(r.clone());
+                    }
                     back.insert(r, v.clone());
                 }
                 Err(_) => {
@@ -560,6 +582,7 @@ impl Case {
         let layer = &self.layer;
         let plan = write_back(&st.repo, layer, &changes, &mut st.blobs).unwrap();
         let mut r: BTreeSet<String> = plan.refused.iter().map(|d| d.path.clone()).collect();
+        r.extend(sticky);
         if !r.is_empty() {
             let allowed: BTreeMap<String, Change> = changes
                 .iter()
@@ -610,6 +633,18 @@ impl Case {
         // Paths outside the sparse patterns are not on disk.
         if acts.keys().any(|v| !self.in_sparse(v)) {
             return None;
+        }
+        // A file on disk where a write needs a directory, and the step
+        // does not delete it.
+        for v in acts.iter().filter(|(_, a)| a.is_some()).map(|(v, _)| v) {
+            let mut d = v.as_str();
+            while let Some((parent, _)) = d.rsplit_once('/') {
+                let deleted = matches!(acts.get(parent), Some(None));
+                if self.dir().join(parent).is_file() && !deleted {
+                    return None;
+                }
+                d = parent;
+            }
         }
         let first = self.predict(st, &acts);
         for (v, a) in acts.iter_mut() {
@@ -704,8 +739,7 @@ impl Case {
         }
     }
 
-    /// Put back all refused edits, before a step that can make them
-    /// allowed (a `LAYER.toml` change).
+    /// Put back all refused edits (before a sparse change).
     fn restore_all(&mut self) {
         while !self.pending.is_empty() {
             self.restore();
@@ -870,26 +904,46 @@ impl Case {
         {
             return None;
         }
-        // A removed `LAYER.toml` changes the closure: refused edits on
-        // disk can become allowed.
+        // A removed `LAYER.toml` changes the closure. Refused edits on disk
+        // stay refused (`predict`).
         let metadata = acts.keys().any(|x| x.ends_with(LAYER_FILE));
-        if metadata {
-            self.restore_all();
-        }
         self.writes(&format!("rm-dir {d}"), st, acts, metadata)
+    }
+
+    /// The errors of the one parent of `@` are expected: it can be a
+    /// commit from `mono` with errors of its own (`mono_commit`). False if
+    /// `@` has more than one parent.
+    fn allow_parent_errors(&mut self) -> bool {
+        let parents = self.commit_of("@-");
+        let [parent] = parents.as_slice() else {
+            return false;
+        };
+        let st = self.load(parent.clone());
+        for d in st.repo.check().iter().filter(|d| d.is_error()) {
+            self.allowed
+                .insert(format!("{} {} {}", d.code, d.layer, d.path));
+        }
+        true
     }
 
     /// `jj abandon`, `jj squash`, `jj restore`, `jj restore --from`.
     fn rewrite(&mut self) -> Option<Out> {
         let args: Vec<String> = match self.rng.below(4) {
-            0 => vec!["abandon".into()],
+            // `@` gets the tree of its parent.
+            0 => {
+                self.allow_parent_errors();
+                vec!["abandon".into()]
+            }
             1 => {
                 if self.commit_of("@- & mutable()").len() != 1 {
                     return None;
                 }
                 vec!["squash".into()]
             }
-            2 => vec!["restore".into()],
+            2 => {
+                self.allow_parent_errors();
+                vec!["restore".into()]
+            }
             _ => {
                 let c = self.rng.pick(&self.commits.clone())?;
                 if self.commit_of(&format!("{c} & ~conflicts()")).is_empty() {
@@ -921,10 +975,11 @@ impl Case {
         }
         let dirs: Vec<String> = dirs.into_iter().collect();
         self.restore_all();
-        match self.sparse.take() {
+        match &self.sparse {
             Some(_) if self.rng.chance(1, 2) => {
                 self.say("jj sparse reset".into());
                 self.run(&["sparse", "reset"]);
+                self.sparse = None;
             }
             _ => {
                 let d = self.rng.pick(&dirs)?;
@@ -1079,7 +1134,6 @@ impl Case {
                 (format!("contrib.toml = {text:?}"), vec![(file, Some(text))])
             }
         };
-        self.restore_all();
         self.say(format!("contrib-full: {id}: {what} in mono at @"));
         self.mono(&["workspace", "update-stale"]);
         self.mono(&["edit", &st.commit]);
@@ -1127,7 +1181,6 @@ impl Case {
                 (what, toml_text(&c))
             }
         };
-        self.restore_all();
         let kind = format!("layer-toml-view ({what})");
         self.writes(&kind, st, BTreeMap::from([(v, Some(text))]), true)
     }
@@ -1141,7 +1194,6 @@ impl Case {
         let blob = st.repo.files.get(&file)?.clone();
         let mut c = LayerToml::parse(st.text(&blob).as_bytes()).ok()?;
         let what = self.change_toml(&id, &mut c, true)?;
-        self.restore_all();
         self.say(format!("layer-toml-full: {file} ({what}) in mono at @"));
         self.mono(&["workspace", "update-stale"]);
         self.mono(&["edit", &st.commit]);
@@ -1162,6 +1214,17 @@ impl Case {
         self.mono(&["new", parent, "-m", "other side"]);
         for (p, c) in files {
             let f = self.ws.mono().join(p);
+            // The parent can have a file where `p` needs a directory, or a
+            // directory at `p` (a file-to-dir step). `mono` checked it out.
+            let mono = self.ws.mono();
+            for dir in f.ancestors().skip(1).take_while(|d| *d != mono) {
+                if dir.is_file() {
+                    fs::remove_file(dir).unwrap();
+                }
+            }
+            if f.is_dir() {
+                fs::remove_dir_all(&f).unwrap();
+            }
             fs::create_dir_all(f.parent().unwrap()).unwrap();
             fs::write(f, c).unwrap();
         }
@@ -1195,6 +1258,11 @@ impl Case {
         let [parent] = parents.as_slice() else {
             return None;
         };
+        // A content conflict needs the file on both sides. A path that `@`
+        // made (a file-to-dir step) gives a file/directory conflict.
+        if !self.load(parent.clone()).repo.files.contains_key(&src) {
+            return None;
+        }
         let n = self.n;
         let ours = format!("ours{n}\n");
         let acts = BTreeMap::from([(v.clone(), Some(ours))]);
@@ -1276,7 +1344,10 @@ impl Case {
                 Some(i) => &p[i + ".layer/tree/".len()..],
                 None => p.as_str(),
             };
-            if let Ok(v) = st.map.to_view(target) {
+            // A path outside the sparse patterns is not on disk.
+            if let Ok(v) = st.map.to_view(target)
+                && self.in_sparse(&v)
+            {
                 self.put_disk(&v, &Some(format!("fix{}\n", self.n)));
             }
         }
@@ -1325,6 +1396,11 @@ impl Case {
         let mut got = BTreeMap::new();
         disk(&self.dir(), &self.dir(), &mut got);
         for (v, a) in std::mem::take(&mut self.pending) {
+            if got.get(&v) == a.as_ref() && want.get(&v) == got.get(&v) {
+                // The view now equals the edit (a refused delete of a file
+                // that left the view): no edit anymore.
+                continue;
+            }
             if got.get(&v) == a.as_ref() {
                 assert!(!out.checkout, "the check-out kept the refused edit at {v}");
                 want.remove(&v);
@@ -1420,6 +1496,7 @@ fn run_case(seed: u64, log: Rc<RefCell<Vec<String>>>, keep: &RefCell<Option<std:
         remap,
         rng: Rng(0),
         n: 0,
+        clock: std::cell::Cell::new(0),
         log,
         pending: BTreeMap::new(),
         allowed: BTreeSet::new(),
@@ -1456,8 +1533,8 @@ impl Drop for Case {
 
 /// Run the seeds of part `part` of `SPLIT`; report every failed seed.
 fn run_part(part: u64) {
-    let seeds: Vec<u64> = if let Ok(s) = std::env::var("JJ_LAYER_SEQ_SEED") {
-        vec![s.parse().expect("JJ_LAYER_SEQ_SEED")]
+    let seeds: Vec<u64> = if std::env::var_os("JJ_LAYER_SEQ_SEED").is_some() {
+        env_list("JJ_LAYER_SEQ_SEED")
     } else if let Ok(n) = std::env::var("JJ_LAYER_SEQ_CASES") {
         (1..=n.parse::<u64>().expect("JJ_LAYER_SEQ_CASES")).collect()
     } else {

@@ -88,9 +88,15 @@ impl Ws {
     }
 
     pub fn jj(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.jj_env(cwd, args, &[])
+    }
+
+    /// `jj` with more environment variables.
+    pub fn jj_env(&self, cwd: &Path, args: &[&str], env: &[(&str, String)]) -> Output {
         Command::new(BIN)
             .current_dir(cwd)
             .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .env("JJ_CONFIG", self.tmp.path().join("jj.toml"))
             // Check each incremental view and write-back against a full build.
             .env("JJ_LAYER_VERIFY_VIEW", "1")

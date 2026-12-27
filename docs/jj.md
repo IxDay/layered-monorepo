@@ -202,13 +202,43 @@ jj API surface used:
      snapshots again. A deleted read-only file comes back. Allowed edits
      stay as they are. The paths are jj filesets, relative to the current
      directory.
+   - **A refused edit stays refused (2026-12-26).** Before, each snapshot
+     checked a refused file on disk again with the rules of `@`. A
+     `LAYER.toml` edit that makes the layer writable (for example
+     `readonly = []` in `platform/LAYER.toml`, edited in a `product`
+     view) made the next snapshot commit the refused file with no
+     message. Now `layer_state` keeps each refused view path with a key
+     of its disk value (file IDs and executable bits) and the code. A
+     path with the same disk value stays refused, also when the rules
+     allow it now. The warning then gives the old code and says "refused
+     before, and the file did not change since. The rules allow the edit
+     now: edit the file again to commit it, or run `jj layer-restore`".
+     The user acts in one of three ways: an edit of the file (a new disk
+     value: the rules of `@` decide again), `jj layer-restore`, or a
+     check-out. A check-out clears the list: it puts back the view at
+     each refused path and keeps a copy. So a `LAYER.toml` change that
+     arrives with a check-out cannot commit a refused file: `jj edit` or
+     `jj new` to a commit with another closure, and `jj workspace
+     update-stale` after a change from a full workspace (it snapshots
+     with the old rules first, then checks out).
+     Why not commit the file with a note: a note comes after the fact,
+     and the user must find and undo a commit that they did not ask for.
+     The user saw a refusal for this content; only a new edit is a new
+     decision. Edits that the split keeps out next to a refusal are not
+     in the list: they land when the refused edit goes away, as before.
    Tests: `b4_edit_of_read_only_lower_file_is_refused`,
    `refused_edit_warns_on_each_command_and_exits_zero`,
    `refused_edit_is_put_back_by_a_check_out`,
    `restore_puts_back_refused_edit_with_other_changes`,
    `allowed_edit_lands_next_to_a_refused_one`,
    `layer_restore_clears_a_refused_edit`,
-   `layer_restore_brings_back_a_deleted_file`.
+   `layer_restore_brings_back_a_deleted_file`,
+   `refused_edit_stays_refused_after_a_layer_toml_edit_in_the_view`,
+   `refused_edit_stays_refused_until_layer_restore`,
+   `refused_edit_does_not_land_after_a_layer_toml_change_from_a_full_workspace`,
+   `refused_edit_does_not_land_after_jj_edit_to_a_wider_closure`, and the
+   `LAYER.toml` steps of `tests/sequences.rs`, which keep refused edits
+   on disk.
 2. **Conflicted commits: DONE (2026-12-26).** Before, the working copy
    read only resolved tree values, so a check-out of a conflicted commit
    (for example after `jj rebase`) failed. Now a conflict is a
