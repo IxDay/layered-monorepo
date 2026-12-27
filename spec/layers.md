@@ -265,6 +265,12 @@ paths move:
 6. Paths in commands of the client (override, whiteout, restore) are view
    paths. Records in `contrib.toml`, `LAYER.toml` entries and commits keep
    repo paths.
+7. The root of the view (`.` at the top of the workspace) is the whole
+   view: all layers of the closure, not the own directory of L. A command
+   that takes view paths treats the root as no path (for example the log
+   of the closure, or all contributions of L). A command that needs one
+   file (override, whiteout) refuses the root. (PROPOSED: waits for the
+   owner's decision.)
 
 Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 `core/`. So a Josh clone made with `layer josh-filter --remap` and a

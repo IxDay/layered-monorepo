@@ -747,6 +747,9 @@ fn layer_log_shows_only_commits_of_the_closure() {
         ws.ok(&ws.dir(), &args),
         "touch core\nfixture: initial layers\n"
     );
+    // The root of the view is the whole closure.
+    let args = [&["layer-log"][..], template, &["--", "."]].concat();
+    assert_eq!(ws.ok(&ws.dir(), &args), log);
     let revset = ws.ok(&ws.dir(), &["layer-log", "--print-revset", "-r", "all()"]);
     assert_eq!(
         revset,
@@ -2204,6 +2207,66 @@ fn remap_layer_log_takes_view_paths() {
 }
 
 #[test]
+fn remap_layer_log_root_means_the_whole_view() {
+    let ws = Ws::remapped("product");
+    commit_in_mono(
+        &ws,
+        &[
+            ("product/main.txt", "touch main"),
+            ("core/LICENSE", "touch core"),
+        ],
+    );
+    let log = |cwd: &Path, rest: &[&str]| {
+        let args = [&["layer-log"][..], &LOG_TEMPLATE, rest].concat();
+        ws.ok(cwd, &args)
+    };
+    // The root is the closure, not the own directory of the layer: a
+    // commit of the included `core` shows.
+    let all = log(&ws.dir(), &[]);
+    assert_eq!(
+        all,
+        "touch core\ntouch main\ncore: change port\nfixture: initial layers\n"
+    );
+    assert_eq!(log(&ws.dir(), &["--", "."]), all);
+    assert_eq!(log(&ws.dir().join("core"), &["--", ".."]), all);
+    assert_eq!(log(&ws.dir(), &["--", ".", "main.txt"]), all);
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-log", "--print-revset", "--", "."]),
+        ws.ok(&ws.dir(), &["layer-log", "--print-revset"])
+    );
+}
+
+#[test]
+fn remap_view_root_means_the_whole_view_for_each_command() {
+    let ws = Ws::remapped("product");
+    // The fileset commands work on the view trees: `.` is the whole view.
+    let shown = ws.ok(&ws.dir(), &["layer-file-show", "."]);
+    assert!(
+        shown.contains("product main") && shown.contains("web app") && shown.contains("core=1"),
+        "{shown}"
+    );
+    ws.write("main.txt", "v2");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    assert_eq!(
+        ws.ok(&ws.dir(), &["layer-diff", "--summary", "."]),
+        "M main.txt\n"
+    );
+    let status = ws.ok(&ws.dir(), &["layer-status", "."]);
+    assert!(status.contains("core/conf.d/10-core.conf"), "{status}");
+    let err = stderr_of(&ws, &["layer-restore", "."]);
+    assert!(err.contains("Restored core/conf.d/10-core.conf"), "{err}");
+    // A root is no file to override or white out.
+    for op in ["layer-override", "layer-whiteout"] {
+        let err = error_of(&ws, &[op, "."]);
+        assert!(
+            err.contains(". is the root of the view, not a file: name a file"),
+            "{op}: {err}"
+        );
+    }
+    ws.assert_disk_is_remapped_view("product");
+}
+
+#[test]
 fn layer_diff_shows_renames_at_view_paths() {
     let ws = Ws::new("product");
     // A drop-in of product moves: the repo path is under `.layer/tree/`.
@@ -2345,6 +2408,11 @@ fn remap_layer_rebase_refuses_an_own_dir_that_holds_an_included_layer() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("but layer app/lib/vendor in it"), "{err}");
+    // The root is the whole view, also with a layer in the own directory.
+    let template = &LOG_TEMPLATE[..];
+    let root = ws.ok(&ws2, &[&["layer-log"][..], template, &["--", "."]].concat());
+    assert_eq!(root, ws.ok(&ws2, &[&["layer-log"][..], template].concat()));
+    assert!(root.contains("vendor change"), "{root}");
 }
 
 #[test]

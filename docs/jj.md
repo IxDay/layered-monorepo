@@ -481,10 +481,24 @@ jj API surface used:
      of the layer only (`read_tree`).
    - **Directory paths.** A view path argument can be a directory. In a
      remapped workspace, the directory of an included layer (`core`)
-     maps to itself, and the root maps to the own directory of the
-     layer. `jj layer-rebase .` rebases all contributions. A directory
-     that holds own files and an included layer (`lib` for an included
-     `lib/x`) has no repo path and stays an error.
+     maps to itself. A directory that holds own files and an included
+     layer (`lib` for an included `lib/x`) has no repo path and stays an
+     error.
+   - **The root is the whole view (2026-12-27, PROPOSED: waits for the
+     owner's decision).** The root of the view (`.` at the top, `..` from
+     `core/`) means all layers of the closure, in each command that takes
+     view paths (spec §4.6 rule 7). In a remapped workspace the root is
+     not the own directory of the layer. `jj layer-log -- .` is
+     `jj layer-log` (the closure fileset), and `jj layer-rebase .`
+     rebases all contributions. One helper, `repo_path_args`
+     (`crates/jj-layer/src/cmd.rs`), gives this rule to both commands. A
+     root with other paths also means the whole view. Before, `layer-log
+     -- .` mapped the root to the own directory: the log left out the
+     included layers, and it failed when an included layer was nested in
+     the own directory. `layer-file-show`, `layer-diff`, `layer-status`
+     and `layer-restore` take jj filesets on the view trees, so `.` was
+     already the whole view. `jj layer-override .` and `jj layer-whiteout
+     .` stay user errors: the root is not a file.
    - **File content at view paths: DONE (2026-12-26).** `jj
      layer-file-show [-r REV] <path>...` prints the content of view paths
      in the view of REV (default `@`), as `jj file show` does. An
@@ -527,6 +541,7 @@ jj API surface used:
    `remap_layer_diff_shows_own_files_at_the_root`,
    `layer_status_labels_a_conflicted_file`,
    `remap_layer_commands_take_directory_paths`,
+   `remap_view_root_means_the_whole_view_for_each_command`,
    `layer_file_show_prints_the_view`,
    `remap_layer_file_show_takes_view_paths`,
    `layer_file_show_materializes_a_conflict`,
@@ -575,6 +590,9 @@ jj API surface used:
      `contrib.toml` path: `jj layer-log -- product/.layer/contrib.toml`
      (in a remapped `product` view: `.layer/contrib.toml`). The view
      does not show that file, but the map still gives its repo path.
+     The root of the view (`jj layer-log -- .`) is the whole closure, the
+     same as no path, also in a remapped workspace (item 6, "The root is
+     the whole view").
    Alternative without the wrapper:
    `jj layer-log --print-revset` prints the revset; put it in a
    `revset-aliases` entry (for example `'layer()'`) and run
@@ -585,7 +603,9 @@ jj API surface used:
    one in `platform/.layer/` show; a commit in `product` and one in the
    nested `platform/web` do not; `layer_log_takes_view_paths`: the
    commits that change an override of `platform` or `product` show for
-   `core/config.yaml`; `remap_layer_log_takes_view_paths`), and
+   `core/config.yaml`; `remap_layer_log_takes_view_paths`;
+   `remap_layer_log_root_means_the_whole_view`; the root case of
+   `remap_layer_rebase_refuses_an_own_dir_that_holds_an_included_layer`), and
    `tests/model.rs`
    (`target_fileset_adds_the_contribution_path_of_each_closure_layer`).
 9. **Rebase of a stale contribution from the view: DONE (2026-12-26).**
