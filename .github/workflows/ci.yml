@@ -21,4 +21,8 @@ jobs:
           install_args: rust nushell
       # Swatinem/rust-cache v2.9.3; bump the tag and the SHA together.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      # `mise run` installs every missing tool of mise.toml first. CI needs
+      # only rust and nushell, so skip the josh and watchman installs.
       - run: mise run ci
+        env:
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
