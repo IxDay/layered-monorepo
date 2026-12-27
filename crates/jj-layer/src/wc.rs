@@ -1042,6 +1042,7 @@ pub struct LayerWorkingCopy {
     store: Arc<Store>,
     wc_path: PathBuf,
     state_path: PathBuf,
+    settings: TreeStateSettings,
     /// To read the operation log in `finish`.
     user_settings: UserSettings,
     state: LayerState,
@@ -1203,6 +1204,7 @@ impl LayerWorkingCopy {
             store,
             wc_path,
             state_path,
+            settings,
             user_settings: user_settings.clone(),
             state,
             repo_tree,
