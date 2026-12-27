@@ -1,0 +1,22 @@
+# jj-layer with the jj-server store (docs/jj-vfs-eval.md §6).
+#
+# Not a member of the root workspace (see `exclude` there), with its own
+# Cargo.lock: the Git dependency on jj-server stays out of the root
+# Cargo.lock, so the default build never fetches it.
+# Build: cargo build --locked --manifest-path crates/jj-layer-server/Cargo.toml
+
+[package]
+name = "jj-layer-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+jj-layer = { path = "../jj-layer" }
+# Same exact pin as crates/jj-layer.
+jj-lib = "=0.48.0"
+# jj-server is not on crates.io: pinned to one commit on jj-lib 0.48.0.
+# Bump `rev` and run `cargo update -p jj-server-lib` together.
+jj-server-lib = { git = "https://github.com/jj-vcs/jj-server", rev = "44ce9be3a2942893346a251dad0661abb235ab9b" }
+
+[workspace]
