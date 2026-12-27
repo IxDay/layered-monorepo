@@ -89,21 +89,67 @@ impl Git {
 
     /// All blobs of the tree at `rev`, keyed by repo-relative path.
     pub fn ls_tree(&self, rev: &str) -> Result<BTreeMap<String, Oid>> {
-        let out = self.run(&["ls-tree", "-r", "-z", "--full-tree", rev])?;
+        self.ls_tree_where(rev, |_| true)
+    }
+
+    /// The blobs of `ls_tree` whose path passes `keep`. The output is
+    /// streamed, so memory holds only the kept entries. Same errors as
+    /// `ls_tree` on every path: first a failed git, then the first bad
+    /// entry (for example a non-UTF-8 path).
+    pub fn ls_tree_where(
+        &self,
+        rev: &str,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, Oid>> {
+        let args = ["ls-tree", "-r", "-z", "--full-tree", rev];
+        let mut child = self
+            .cmd()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run git")?;
+        let mut out = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
         let mut files = BTreeMap::new();
-        for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let mut bad = None;
+        let mut entry = Vec::new();
+        let mut add = |entry: &[u8]| -> Result<()> {
             let entry = std::str::from_utf8(entry).context("non-UTF-8 path")?;
             let (meta, path) = entry.split_once('\t').context("bad ls-tree line")?;
             let mut parts = meta.split(' ');
             let (_mode, kind, oid) = (parts.next(), parts.next(), parts.next());
-            if kind == Some("blob") {
+            if kind == Some("blob") && keep(path) {
                 files.insert(
                     path.to_string(),
                     oid.context("bad ls-tree line")?.to_string(),
                 );
             }
+            Ok(())
+        };
+        loop {
+            entry.clear();
+            if out.read_until(0, &mut entry)? == 0 {
+                break;
+            }
+            if entry.last() == Some(&0) {
+                entry.pop();
+            }
+            if !entry.is_empty() && bad.is_none() {
+                bad = add(&entry).err();
+            }
         }
-        Ok(files)
+        let status = child.wait_with_output()?;
+        if !status.status.success() {
+            bail!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&status.stderr).trim()
+            );
+        }
+        match bad {
+            Some(e) => Err(e),
+            None => Ok(files),
+        }
     }
 
     /// The `LAYER.toml` blobs of the tree at `rev` (with ones under
@@ -193,12 +239,15 @@ impl Git {
         rev: &str,
         paths: impl IntoIterator<Item = String>,
     ) -> Result<BTreeMap<String, Oid>> {
-        // Git reads `<tree>:./x` relative to the current directory. A tree
-        // entry has no such path, so do not ask for it.
+        // Git reads `<tree>:./x` relative to the current directory, and NUL
+        // ends a `-Z` record. A tree entry has no such path, so do not ask
+        // for it.
         let paths: Vec<String> = paths
             .into_iter()
             .filter(|p| {
-                !p.is_empty() && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+                !p.is_empty()
+                    && !p.contains('\0')
+                    && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
             })
             .collect();
         let mut files = BTreeMap::new();

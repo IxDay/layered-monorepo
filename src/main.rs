@@ -212,14 +212,31 @@ impl<'a> Meta<'a> {
     /// contributions. `check` gives the same result as after
     /// `load(git, rev, true)`.
     fn for_check(&mut self, rev: &str) -> Result<Repo> {
-        let mut blobs = self.git.cat_file()?;
-        let mut files = self.files(rev)?.clone();
-        let paths = check_paths(&files, &mut blobs)?;
-        files.extend(self.git.blobs_at(rev, paths)?);
-        let mut repo = Repo::load(files, &mut blobs)?;
-        repo.load_contribs(&mut blobs)?;
-        Ok(repo)
+        let files = self.files(rev)?.clone();
+        load_for_check(self.git, files, rev)
     }
+}
+
+/// `files` (at least the `LAYER.toml` and `.layer/` files at `rev`) plus
+/// the blobs at the contribution targets, with contributions loaded.
+fn load_for_check(git: &Git, mut files: BTreeMap<String, Oid>, rev: &str) -> Result<Repo> {
+    let mut blobs = git.cat_file()?;
+    let paths = check_paths(&files, &mut blobs)?;
+    files.extend(git.blobs_at(rev, paths)?);
+    let mut repo = Repo::load(files, &mut blobs)?;
+    repo.load_contribs(&mut blobs)?;
+    Ok(repo)
+}
+
+/// The repo for `layer check`: the same tree walk as the full load, so the
+/// same errors (a non-UTF-8 path anywhere), but it keeps only the
+/// `LAYER.toml` and `.layer/` files. A remapped clone needs the full load.
+fn check_repo(git: &Git, rev: &str) -> Result<Repo> {
+    if let Some(l) = remapped(git)? {
+        return Ok(load_mapped(git, rev, true, Some(&l))?.0);
+    }
+    let files = git.ls_tree_where(rev, |p| layer_file_id(p).is_some() || is_reserved(p))?;
+    load_for_check(git, files, rev)
 }
 
 /// `load` in a clone that shows the remapped view of `remap` (spec §4.6):
@@ -274,8 +291,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let git = Git::new(&cli.repo);
     match cli.cmd {
         Cmd::Check => {
-            let (repo, _, _) = load_mapped(&git, &cli.rev, true, remapped(&git)?.as_deref())?;
-            let diags = repo.check();
+            let diags = check_repo(&git, &cli.rev)?.check();
             for d in &diags {
                 println!("{d}");
             }

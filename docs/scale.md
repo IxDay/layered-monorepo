@@ -232,7 +232,75 @@ What is left:
   it does not use it. The `LAYER.toml` tree walk is 0.14-0.17 s.
 - Each commit that gets a check costs about 0.2-0.25 s (5-commit row).
 - `layer check` itself still loads the full file list. It could use the
-  same partial load.
+  same partial load. Done: "`layer check`, 2026-12-27".
+
+### `layer check`, 2026-12-27
+
+`layer check` loaded the full file list into memory (1M entries at 1M
+files). Now it keeps only the `LAYER.toml` and `.layer/` files of the
+tree walk, and a `git cat-file --batch-check` reads the blobs at the
+contribution targets (`check_paths`), as the hooks do. A remapped clone
+keeps the full load.
+
+The walk is still the full `git ls-tree -r` of the old load, now read as
+a stream. So every error of the old load stays, with the same message:
+a non-UTF-8 path anywhere in the tree stops `check` (exit 2). No
+pathspec is used, so `GIT_*_PATHSPECS` have no effect. A Git pathspec
+filter was faster for the metadata alone, but a filter that also finds
+non-UTF-8 paths (`*[! -~]*` globs) cost 0.74 s of Git CPU at 1M, more
+than the old load.
+
+`layer view` needs every own file of the closure, so it keeps the full
+list. The stream gives it the same output, with 195 MiB max RSS instead
+of 274 MiB at 1M and the same CPU.
+
+Same output: old and new binaries ran `layer check --rev <commit>` on 47
+scripted commits, each with no pathspec variable and with
+`GIT_LITERAL_PATHSPECS=1`, `GIT_ICASE_PATHSPECS=1` and
+`GIT_NOGLOB_PATHSPECS=1`. They gave the same stdout, stderr and exit
+code, byte for byte: 188 of 188 runs on the fixture and 188 of 188 on
+the 1M repo. The commits cause E1 (own path, `./` whiteout), E2 (sealed
+file, `LAYER.toml` target), E3, E4, E5, E6, E7, E8 (bad TOML, unknown
+include, `readonly`, `slots`, cycle, bad `contrib.toml`, record without
+file, whiteout and content), E11 and W1. Other cases: a new nested
+layer, a `LAYER.toml` at depth 4, `LAYER.toml` files under `.layer/`
+(ignored), a delete of a target and of a layer, a sealed directory,
+non-ASCII UTF-8 and control-character paths, symlinks, submodules, a
+whiteout path with `\u0000`, and 14 non-UTF-8 paths. E9, E10 and E12
+are hook rules: `check` does not report them.
+
+The `\u0000` case found a bug in `blobs_at`: NUL ended the `-Z` record,
+so the batch failed (exit 2, where the full load gave E5). A path with
+NUL is now left out, as no tree entry has one. This fixes the hooks too.
+
+Non-UTF-8 paths (tests: `check_refuses_unclear_non_utf8_paths`,
+`check_ignores_layer_files_under_dot_layer`; each with no variable,
+`GIT_LITERAL_PATHSPECS=1` and `GIT_ICASE_PATHSPECS=1`):
+
+| Path | Old | New |
+|---|---|---|
+| `platform/d\xff/x` (directory name) | exit 2 | exit 2, same message |
+| `platform/x\xff` (file name) | exit 2 | exit 2, same message |
+| `core/.layer/tree/x\xff` | exit 2 | exit 2, same message |
+| `platform/.layer/tree/core/conf.d/x\xff` (target) | exit 2 | exit 2, same message |
+| `core/secret/x\xff`, `core/secret` sealed | exit 2 | exit 2, same message |
+| `platform/sub\xff/LAYER.toml` (nested new layer) | exit 2 | exit 2, same message |
+| `core\xff/LAYER.toml` | exit 2 | exit 2, same message |
+| `a/b\xff/c/LAYER.toml` (depth) | exit 2 | exit 2, same message |
+| `core/.layer\xff/LAYER.toml` | exit 2 | exit 2, same message |
+| `core/.layer/LAYER.toml\xff` | exit 2 | exit 2, same message |
+| `.layer\xff/x` | exit 2 | exit 2, same message |
+| `core/.layer/LAYER.toml`, `.layer/LAYER.toml` (UTF-8, bad TOML) | ignored | ignored |
+
+CPU s / max RSS MiB of `layer check`, best of 3, load average 7-10
+(1M: `main` `f497226`; 100k: `--files 100000 --layers 50`, seed 1):
+
+| Command | 100k before | 100k after | 1M before | 1M after |
+|---|---|---|---|---|
+| `layer check` | 0.06 / 32 | 0.07 / 17 | 0.56 / 271 | 0.44 / 99 |
+
+At 1M, most of what is left is the Git tree walk: `git ls-tree -r`
+alone costs 0.26 s and 99 MiB.
 
 ## Audience mirror refresh, 2026-12-27
 
