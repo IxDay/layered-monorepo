@@ -343,40 +343,65 @@ jj API surface used:
      (as a check-out does), writes the view to disk and updates
      `layer_state`.
    - **Walk rules** (`OpLayers` in `crates/jj-layer/src/wc.rs`). They
-     follow how jj-cli builds each View:
+     follow how jj-cli builds each View. The layer moves only with `@`
+     of the workspace, because `jj layer-switch` always rewrites `@`:
      - an operation with the attribute: its value;
-     - `undo: restore to operation X`, `redo: restore to operation X`,
-       `restore to operation X`: the layer at X. jj-cli 0.48 keeps X only
-       in the description. For `jj op restore`, only if it restored the
-       commits (its head commits equal those of X), because
-       `--what remote-tracking` keeps the commits;
-     - `revert operation S`: a 3-way merge. If the parent has the layer
-       of S, the layer before S; else the layer of the parent (no e2e
-       test yet);
+     - `undo: restore to operation X`, `redo: restore to operation X`:
+       the layer at X (undo and redo always restore the full View);
+     - `restore to operation X`: the layer at X if the operation put
+       back the `@` of X (`--what repo`), else the layer of the parent
+       (`--what remote-tracking` keeps `@`);
+     - `revert operation S`: if the operation put back the `@` of the
+       parent of S, a 3-way merge: if the parent has the layer of S, the
+       layer before S; else the layer of the parent. Else (`@` did not
+       move, or moved elsewhere) the layer of the parent. Note: jj 0.48
+       `jj op revert --what remote-tracking` also moves `@` back when S
+       rewrote it (the merge of the operations replays the rewrite), so
+       the layer moves with `@` there too;
+     - `Renamed workspace ...`: the parent, under the old name (the View
+       change gives the names: the old name has the same `@` commit);
      - a merge of concurrent operations: the side that differs from the
        common ancestor;
      - other operations: the parent. The walk stops at the cached
        operation, at "add workspace '<name>'", at the root, or at an
        abandoned operation. With no attribute found, the cache stays (a
        workspace from before this change).
+   - **Workspace names.** The attribute key holds the workspace name, so
+     the walk carries the name of the workspace at each operation. It
+     changes the name at each rename operation that it walks through.
+     `layer_state` also keeps the former names (`former <name>` lines):
+     the working copy gets them from jj's `rename_workspace` hook. A
+     revert or a merge looks up a side operation with the newest name
+     that the View of that operation has.
+   - **Descriptions.** jj-cli 0.48 keeps the target of undo, redo,
+     restore and revert only in the description. All patterns are in one
+     table, `crates/jj-layer/src/op_desc.rs`, with a unit test per
+     pattern. The pin of jj-cli and jj-lib (`=0.48.0`) is the reason the
+     table can stay text: the e2e test `op_descriptions_match_jj` runs
+     each command and fails if jj writes another text, so a jj bump must
+     update the table.
    - **Result.** `jj layer-switch B` then `jj undo` shows the view of A on
      disk, `layer_state` says A, and the next snapshot maps edits with
-     A's rules. `jj redo`, `jj op restore <op>` and an `op restore` from
-     another workspace work too.
+     A's rules. `jj redo`, `jj op restore <op>`, `jj op revert <switch>`,
+     an `op restore` from another workspace, and an undo or revert
+     across `jj workspace rename` work too.
    - **Limits.**
      - A change of the layer by an operation in another workspace (for
        example `jj op restore` there) shows at the next command in this
        workspace, in `finish`. That command snapshots first, with the old
        layer, so edits made before it map with the old rules.
-     - The attribute key uses the workspace name. After
-       `jj workspace rename`, the walk finds no attribute for the new
-       name and keeps the cache; undo across the rename does not restore
-       the layer.
-     - `jj op restore --what remote-tracking` to an operation with the
-       same head commits counts as a full restore. `jj op revert --what`
-       is not checked.
-     - jj-cli could change its descriptions of undo, redo, restore and
-       revert. The pins of jj-cli (`=0.48.0`) and the tests catch that.
+     - An undo (or `op restore`) of `jj workspace rename` itself does
+       not bring back the old name. The View after it has no workspace
+       with the new name, so jj-cli 0.48 does not touch the working copy
+       ("The current workspace 'ws2' no longer exists", also with jj's
+       own working copy). The working copy keeps the new name and its
+       layer; `jj redo` brings back the workspace. Only jj could fix
+       this: the working copy gets no call there.
+     - If a full restore puts back an `@` that is immutable now, jj-cli
+       makes a new `@` on it. The walk sees a different `@` and keeps the
+       layer of the parent.
+     - A former name that a new workspace takes again can confuse the
+       name lookup of a revert or a merge (rare).
      - A walk after an undo can read many operations of a workspace
        that never switched: it stops only at an attribute or at "add
        workspace". Each read is one small file.
@@ -385,7 +410,14 @@ jj API surface used:
    `op_restore_brings_back_the_layer_of_the_operation`,
    `layer_switch_toggles_remap`, `layer_switch_refusals`,
    `layers_of_two_workspaces_are_separate`,
-   `concurrent_operation_keeps_the_switched_layer`).
+   `concurrent_operation_keeps_the_switched_layer`,
+   `walk_follows_a_workspace_rename`,
+   `undo_of_a_rename_leaves_the_working_copy`,
+   `op_revert_of_a_switch_brings_back_the_old_layer`,
+   `op_revert_of_an_unrelated_operation_keeps_the_layer`,
+   `op_restore_what_selects_the_layer`,
+   `op_revert_what_moves_the_layer_with_at`, `op_descriptions_match_jj`)
+   and `crates/jj-layer/src/op_desc.rs` (one unit test per pattern).
 5. **Cost: DONE (2026-12-26) for daily work.** A snapshot with edits and
    a switch between commits now cost O(edits) in the layer code: they
    patch the view tree at the changed paths (§7.5). At 1M files they
