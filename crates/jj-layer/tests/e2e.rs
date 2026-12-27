@@ -1067,6 +1067,10 @@ fn commit_id(ws: &Ws, rev: &str) -> String {
     )
 }
 
+/// `layer-add --from` clones only on macOS (APFS); elsewhere it falls back
+/// to a normal check-out with the same result.
+const CLONES: bool = cfg!(target_os = "macos");
+
 #[test]
 fn layer_add_from_clones_a_clean_workspace() {
     let ws = Ws::new("product");
@@ -1079,7 +1083,7 @@ fn layer_add_from_clones_a_clean_workspace() {
         "a layer that differs from the source"
     );
     let err = add_from(&ws);
-    assert!(err.contains("(cloned "), "{err}");
+    assert_eq!(err.contains("(cloned "), CLONES, "{err}");
     let status = ws.ok(&ws.dir(), &["status"]);
     assert!(
         status.contains("The working copy has no changes"),
@@ -1153,7 +1157,7 @@ fn layer_add_from_keeps_the_sparse_patterns() {
             ws.write("product/main.txt", "v2");
         }
         let err = add_from(&ws);
-        assert_eq!(err.contains("(cloned "), !changes, "{err}");
+        assert_eq!(err.contains("(cloned "), CLONES && !changes, "{err}");
         assert_eq!(ws.ok(&ws.dir(), &["sparse", "list"]), "product\n");
         let files: Vec<String> = ws.files().into_keys().collect();
         assert_eq!(files, ["product/LAYER.toml", "product/main.txt"]);
