@@ -216,6 +216,36 @@ pub fn layer_file_id(path: &str) -> Option<String> {
     }
 }
 
+/// The other paths whose blobs `Repo::check` reads, given `meta`: the
+/// `LAYER.toml` and `.layer/` files of a tree. These are the targets of the
+/// `.layer/tree/` files and the paths of the `contrib.toml` records. Load
+/// `meta` plus the blobs at these paths, and `check` gives the same result
+/// as with the full file list. Extra paths do no harm.
+pub fn check_paths(
+    meta: &BTreeMap<String, Oid>,
+    blobs: &mut dyn Blobs,
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for (path, oid) in meta {
+        for (i, _) in path.match_indices(".layer/") {
+            if i > 0 && !path[..i].ends_with('/') {
+                continue;
+            }
+            let rest = &path[i + ".layer/".len()..];
+            if let Some(target) = rest.strip_prefix("tree/") {
+                out.insert(target.to_string());
+            } else if rest == "contrib.toml"
+                && let Ok(c) =
+                    toml::from_str::<ContribToml>(&String::from_utf8_lossy(&blobs.read(oid)?))
+            {
+                out.extend(c.overrides.into_iter().map(|r| r.path));
+                out.extend(c.whiteouts.into_iter().map(|r| r.path));
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Repo {
     pub fn load(files: BTreeMap<String, Oid>, blobs: &mut dyn Blobs) -> Result<Self> {
         let mut repo = Repo {

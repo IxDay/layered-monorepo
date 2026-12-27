@@ -475,10 +475,16 @@ update. S1 keeps the state (errors, contribution targets) of each commit it
 has read. A commit with one parent that changes no `LAYER.toml`, no path
 under `.layer/` and no contribution target keeps its parent's state: it
 costs one `git diff`. Every other commit (merge, root, or a change to such
-a path) costs one full load and `layer check` of its tree. The first parent
-outside the push costs one full check too. `LAYER_MAX_CHECKS` (default
-200) limits the full checks per push; above it the hook refuses with
-`push it in parts, or raise LAYER_MAX_CHECKS`.
+a path) costs one `layer check` of its tree. The first parent outside the
+push costs one check too. `LAYER_MAX_CHECKS` (default 200) limits these
+checks per push; above it the hook refuses with `push it in parts, or
+raise LAYER_MAX_CHECKS`.
+
+The hook does not load the full file list. The rules need only the
+`LAYER.toml` files, the `.layer/` files and the blobs at the contribution
+targets (`docs/scale.md`, "Hooks, 2026-12-27"). The first commit that the
+hook reads costs one filtered tree walk; each next commit costs the diff
+from the commit before.
 
 One manual run on the 1M-file repo (200 layers), hook only: a bare copy of
 the repo; commits made with `git commit-tree` on top of `main`; then
@@ -489,6 +495,16 @@ pre-receive`. One run each:
 |---|---|
 | 20 commits, each changes `group3/l173/conf.d/00-base.conf` (not a target) | 2.1 s: about 1.7 s fixed (S2 loads, first parent check), then about 20 ms per commit |
 | 5 commits, each changes a `.layer/tree/` file | 4.2 s: about 0.6 s per commit |
+
+Same pushes after the change above (2026-12-27), CPU s / max RSS MiB,
+best of 3 (`layer hook ci` costs the same):
+
+| Push | Before | After |
+|---|---|---|
+| 1 commit, 1 own file | 1.73 / 800 | 0.42 / 57 |
+| 1 commit, a `.layer/tree/` file | 2.15 / 798 | 0.61 / 57 |
+| 20 commits, `group3/l173/conf.d/00-base.conf` | 1.93 / 800 | 0.64 / 57 |
+| 5 commits, a `.layer/tree/` file | 4.44 / 881 | 1.62 / 57 |
 
 Tests (`tests/cli.rs`): `pre_receive_*`: cross-layer push, new E4, old
 errors and new W1 pass, bad commit then fix in one push, sealed and

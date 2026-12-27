@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use layer::explicit::{self, Op};
-use layer::model::{Blobs, Repo};
+use layer::model::{Blobs, Repo, check_paths, is_reserved, layer_file_id};
 use layer::rebase;
 
 struct Mem;
@@ -84,6 +84,66 @@ fn e5_whiteout_of_missing_path() {
     let contrib = "[[whiteout]]\npath = \"core/gone\"\nbase = \"x\"";
     let r = repo(&[CORE, TOP, ("top/.layer/contrib.toml", contrib)]);
     assert_eq!(codes(&r), ["E5 top core/gone"]);
+}
+
+/// The hooks load only the `LAYER.toml` and `.layer/` files plus the
+/// `check_paths`. `check` must give the same result as with all files.
+#[test]
+fn check_needs_only_layer_files_and_check_paths() {
+    let over = "[[override]]\npath = \"core/a\"\nbase = \"a\"\n\
+                [[override]]\npath = \"core/old\"\nbase = \"old\"\n\
+                [[override]]\npath = \"core/norec\"\nbase = \"x\"\n\
+                [[whiteout]]\npath = \"core/b\"\nfrom = \"core\"\nbase = \"b\"\n\
+                [[whiteout]]\npath = \"core/gone\"\nbase = \"x\"\n\
+                [[whiteout]]\npath = \"./core/c\"\nbase = \"c\"\n\
+                [[whiteout]]\npath = \"core/../core/c\"\nbase = \"c\"";
+    let all = [
+        ("LAYER.toml", ""),
+        (".layer/tree/core/d/root.conf", "r"),
+        CORE,
+        TOP,
+        ("mid/LAYER.toml", "include = [\"core\"]"),
+        ("top/sub/LAYER.toml", "include = [\"mid\"]"),
+        ("core/a", "a"),
+        ("core/b", "b"),
+        ("core/c", "c"),
+        ("core/old", "changed"),
+        ("core/slot", "default"),
+        ("core/sealed", "s"),
+        ("core/d/1.conf", "1"),
+        ("core/src/x.txt", "x"),
+        ("top/own.txt", "own"),
+        ("top/.layer/contrib.toml", over),
+        ("top/.layer/tree/core/a", "<<<<<<< ours\n"),
+        ("top/.layer/tree/core/old", "mine"),
+        ("top/.layer/tree/core/slot", "fill"),
+        ("top/.layer/tree/core/sealed", "x"),
+        ("top/.layer/tree/core/d/2.conf", "2"),
+        ("top/.layer/tree/core/d/1.conf", "x"),
+        ("top/.layer/tree/core/new", "x"),
+        ("top/.layer/tree/top/own.txt", "x"),
+        ("mid/.layer/tree/core/slot", "mid"),
+        ("top/sub/.layer/tree/core/slot", "sub"),
+        ("top/sub/.layer/contrib.toml", "bad = ["),
+    ];
+    let full = repo(&all);
+    let meta: BTreeMap<String, String> = all
+        .iter()
+        .filter(|(p, _)| layer_file_id(p).is_some() || is_reserved(p))
+        .map(|(p, c)| (p.to_string(), c.to_string()))
+        .collect();
+    let mut files = meta.clone();
+    for p in check_paths(&meta, &mut Mem).unwrap() {
+        if let Some((_, c)) = all.iter().find(|(q, _)| *q == p) {
+            files.insert(p, c.to_string());
+        }
+    }
+    assert!(!files.contains_key("core/src/x.txt"));
+    let mut part = Repo::load(files, &mut Mem).unwrap();
+    part.load_contribs(&mut Mem).unwrap();
+    let got = full.check();
+    assert!(got.len() > 10, "{got:?}");
+    assert_eq!(part.check(), got);
 }
 
 #[test]
