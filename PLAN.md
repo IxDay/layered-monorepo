@@ -185,9 +185,9 @@ Status (2026-12-27), from `docs/phase4.md` §3 and `docs/jj-vfs-eval.md`:
 | Our own VFS (NFS front-end) | Not started. Only if the target scale needs it and jj-vfs does not reach macOS | `docs/phase4.md` §2.c |
 
 - On jj-server, a layer workspace downloads only closure objects, with
-  the same tree IDs as on the Git backend. The spike code is on the
-  branch `phase4/jj-server-spike`, not merged: its Git dependency in
-  `Cargo.lock` makes each default build fetch jj-server.
+  the same tree IDs as on the Git backend. The code is the crate
+  `crates/jj-layer-server`, outside the root workspace, with its own
+  `Cargo.lock`. The default build does not fetch jj-server.
 - Left: the first check-out (file writes, bound by the APFS create
   rate) and the full view build after a `sealed` or `include` change.
 

@@ -15,8 +15,8 @@ and the template clone of `docs/phase4.md` §3 first), measure jj-server
 as our store in a short spike, and ask the maintainers the questions of
 §5.
 
-Spike result (§6): `jj-layer` runs on jj-server behind a cargo feature,
-with the same tree IDs as the Git backend, and a layer workspace reads
+Spike result (§6): `jj-layer` runs on jj-server (as `jj-layer-server`,
+a separate crate), with the same tree IDs as the Git backend, and a layer workspace reads
 only closure objects. Go as an optional store; not yet as the main one.
 
 Status of external facts: checked on 2026-12-27 with `gh api` and the
@@ -325,19 +325,17 @@ field is not layer-specific. jj-server needs a CLA (§1.1).
 
 ## 6. Spike results: jj-server as the store, 2026-12-27
 
-The spike code (the `jj-server` cargo feature, `scripts/jj-server-spike.nu`,
-the byte-counting proxy and the e2e jj-server mode) is on the branch
-`phase4/jj-server-spike` and is not merged. Reason: a Git dependency in
-`Cargo.lock`, even behind a feature that is off, can make every default
-build fetch the jj-server source. Before a merge, move the integration to a
-crate outside the default workspace. The fix that the spike found (diff
-only the closure directories) is merged on its own.
+The spike ran with a cargo feature `jj-server` in `crates/jj-layer`. The
+merged code is a separate crate instead (§6.8): a Git dependency in the
+root `Cargo.lock`, even behind a feature that is off, can make every
+default build fetch the jj-server source. The rows below are the spike
+measurements; the code that made them is the same.
 
 Question: can `jj-layer` keep its repo on jj-server, and what does a
 layer workspace download?
 
-Short answer: yes. With the cargo feature `jj-server`, `jj-layer` opens
-a repo on a local jj-server (SQLite and a disk blob store). The scripted
+Short answer: yes. `jj-layer-server` (the `jj-layer` CLI plus the
+jj-server store) opens a repo on a local jj-server (SQLite and a disk blob store). The scripted
 commits get the same tree IDs as on the Git backend. After one fix in
 our code (§6.3), `layer-add` and the first check-out read only objects
 of the include closure. Our view trees go to the server (question 6:
@@ -349,12 +347,8 @@ first check-out cheaper: that still needs a VFS.
 ### 6.1 Setup
 
 - jj-server at commit `44ce9be` (2026-12-23), on jj-lib 0.48.0.
-  `crates/jj-layer` gets `jj-server-lib` as a Git dependency, pinned by
-  `rev` and recorded in `Cargo.lock`, behind the feature `jj-server`.
-  The feature is off by default. The default build does not change:
-  the 459 old `Cargo.lock` entries stay, 160 entries are added, and
-  the default `cargo test` compiles no jj-server crate.
-- `jj-layer` registers `add_jj_server()` in its `CliRunner` and flushes
+  `jj-server-lib` is a Git dependency, pinned by `rev` (§6.8).
+- `jj-layer-server` registers `add_jj_server()` in its `CliRunner` and flushes
   the staged writes at exit, as the jj-server CLI does. The `mono`
   workspace uses the `local` working copy (`jj server init
   --working-copy-type local`), and the layer workspace uses our `layer`
@@ -366,14 +360,14 @@ first check-out cheaper: that still needs a VFS.
   script of `jj-server-common` runs `protoc` from the crate
   `protoc-bin-vendored` 3.3.0 when no `protoc` is on `PATH`. That is a
   prebuilt binary inside a crates.io crate; `Cargo.lock` pins its
-  checksum. The same applies to the `jj-layer` build with the feature.
+  checksum. The same applies to the `jj-layer-server` build.
 - `scripts/jj-server-spike.nu` generates the 100k repo
   (`gen-large.nu --files 100000 --layers 50 --seed 1`) and a branch
   `big5000` that changes 5,000 view files. It runs the steps of
   `jj-scale.nu` on the Git backend, then on jj-server, and compares the
   tree IDs of `one` and `hundred` (on jj-server through `export-git`).
-- Counters: the client talks to `count-proxy` (a Rust example, built
-  only with the feature), which forwards to jj-server and counts bytes.
+- Counters: the client talks to `count-proxy` (a Rust example of
+  `crates/jj-layer-server`), which forwards to jj-server and counts bytes.
   jj-server's `/metrics` gives the read RPCs: one `ReadTree` or
   `ReadFile` per object (a tree page holds 5,000 entries; our trees
   have fewer). The SQLite store gives the new trees and blobs. The
@@ -471,7 +465,8 @@ to skip trees that no commit names.
 ### 6.5 Tests
 
 `JJ_LAYER_TEST_SERVER=<url>` and `JJ_LAYER_TEST_SERVER_CLI=<jj-server
-CLI>` switch the e2e harness to jj-server: it imports the fixture,
+CLI>` switch the e2e harness to jj-server, and `JJ_LAYER_TEST_BIN`
+makes it run `jj-layer-server` instead of `jj-layer`. The harness imports the fixture,
 makes `mono` with `jj server init --working-copy-type local`, and reads
 the oracle commit from an `export-git` of a bookmark `e2e-oracle` (set
 with `--ignore-working-copy`, so no snapshot). `nu
@@ -511,7 +506,7 @@ back, and `status` shows no changes.
 | Tests | 43 of 44 e2e tests pass with `JJ_LAYER_VERIFY_VIEW=1`; the failure comes from the test oracle (§6.5) | Go |
 | Version | jj 0.48.0 came out on 2026-12-03; jj-server moved to it on 2026-12-10 (7 days). The bump before went from 0.43 to 0.47.1 on 2026-11-28, 23 days after 0.47.1, and skipped 0.44-0.46 ([history](https://github.com/jj-vcs/jj-server/commits/main/lib/Cargo.toml)) | Go, at the edge |
 
-Verdict: **go for jj-server as an optional store** behind the feature,
+Verdict: **go for jj-server as an optional store** (`jj-layer-server`),
 for evaluation and for agent sandboxes that must not clone. **No-go as
 the main store today**, for reasons outside the checks: no server-side
 enforcement of layer rules (no pre-receive hook; policy gates are
@@ -523,3 +518,53 @@ Next steps: measure with the caching daemon on (a second workspace and
 the snapshot reads should hit the cache); run the 1M repo (import time
 estimate: about 2 hours at the 100k rate); send question 6 as "can a
 client skip the upload of trees that no commit names?".
+
+### 6.8 Code layout: a crate outside the root workspace
+
+A Git dependency in the root `Cargo.lock` can make every default build
+fetch its source, even when a feature that is off guards it. So the
+jj-server code is not in `crates/jj-layer`:
+
+- `crates/jj-layer` is a library and a binary. The library gives
+  `jj_layer::runner()`: the jj `CliRunner` with the `layer` working copy
+  and the `layer-*` commands. The binary `jj-layer` only runs it.
+- `crates/jj-layer-server` is its own workspace: the root `Cargo.toml`
+  excludes it, and it has its own `Cargo.lock`. It depends on
+  `jj-layer` by path and on `jj-server-lib` by Git, pinned by `rev`
+  (`44ce9be3a2942893346a251dad0661abb235ab9b`). Its binary
+  `jj-layer-server` adds the jj-server store factories to
+  `jj_layer::runner()` and flushes the staged writes at exit. Its
+  example `count-proxy` is the byte-counting proxy of §6.1. Its
+  `Cargo.lock` started as a copy of the root one, so the shared
+  crates have the same versions.
+- Build: `cargo build --locked --manifest-path
+  crates/jj-layer-server/Cargo.toml`. `mise run jj-server-spike`
+  builds it (release) and runs `scripts/jj-server-spike.nu`; CI does
+  not build it.
+- The e2e harness runs `JJ_LAYER_TEST_BIN` when it is set, so `nu
+  scripts/jj-server-spike.nu e2e` runs the normal `jj-layer` tests with
+  `jj-layer-server`.
+
+Check that the default build does not change: with an empty
+`CARGO_HOME`, `cargo metadata --locked` at the root fetches 460
+crates.io crates, none from jj-server, and makes no `git/` directory.
+The root `Cargo.lock` does not change.
+
+One fix was needed in `jj-layer` for this layout. Since the spike, the
+layer working copy reads its layer from the operation log, and it
+opened the operation store with jj's default factories only. On
+jj-server that fails (`Unsupported operation backend type
+'jj_server'`), first in `layer-add`. `jj_layer::runner()` now takes the
+extra store factories as a `fn() -> StoreFactories` and gives them to
+the CLI and to the working copy factory. `jj-layer` passes none.
+
+Smoke test (2026-12-27, debug build, `--files 2000 --layers 10
+--verify`): all steps of §6.2 run on the Git backend and on jj-server.
+The tree IDs of `one` and `hundred` are equal, no step names a layer
+directory outside the closure, and both view trees are on the server.
+`layer-add` reads 9 trees and 4 files. In `e2e` mode, the harness runs
+the tests with `jj-layer-server`; `commit_and_new_keep_the_view` fails
+as in §6.5 (the `jj undo` meets the oracle's bookmark operation).
+Tests that read jj's Git store directly (`tests/sequences.rs`, and
+`parallel_check_out_never_writes_over_a_file` in `tests/e2e.rs`) do not
+have a jj-server mode.
