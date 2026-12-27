@@ -2087,3 +2087,139 @@ fn ci_refuses_unclear_non_utf8_paths() {
         assert_eq!(out.status.success(), passes, "{name}: {}", stderr(&out));
     }
 }
+
+/// `layer check` on a tree with a non-UTF-8 path: (name, path, index in
+/// the message). The full load refuses each tree (exit 2), so the partial
+/// load must too, with the same message. Case `c` seals `core/secret`.
+const CHECK_NON_UTF8: [(&str, &[u8], usize); 11] = [
+    ("dir name", b"platform/d\xff/x", 63),
+    ("file name", b"platform/x\xff", 63),
+    ("in .layer/tree", b"core/.layer/tree/x\xff", 71),
+    (
+        "contribution target",
+        b"platform/.layer/tree/core/conf.d/x\xff",
+        87,
+    ),
+    ("c: in a sealed dir", b"core/secret/x\xff", 66),
+    ("nested new layer", b"platform/sub\xff/LAYER.toml", 65),
+    ("layer dir", b"core\xff/LAYER.toml", 57),
+    ("LAYER.toml at depth", b"a/b\xff/c/LAYER.toml", 56),
+    (
+        "LAYER.toml in .layer<ff>",
+        b"core/.layer\xff/LAYER.toml",
+        64,
+    ),
+    (
+        "LAYER.toml<ff> in .layer",
+        b"core/.layer/LAYER.toml\xff",
+        75,
+    ),
+    ("root .layer<ff>", b".layer\xff/x", 59),
+];
+
+/// Environments that change how Git reads pathspecs.
+const PATHSPEC_ENVS: [&[(&str, &str)]; 3] = [
+    &[],
+    &[("GIT_LITERAL_PATHSPECS", "1")],
+    &[("GIT_ICASE_PATHSPECS", "1")],
+];
+
+fn check_at(repo: &Path, rev: &str, env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--repo").arg(repo).args(["--rev", rev, "check"]);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn check_refuses_unclear_non_utf8_paths() {
+    let (_tmp, repo) = fixture();
+    let main = rev(&repo, "main");
+    let sealed = raw_commit(&repo, &main, b"core/LAYER.toml", &sealed_dir_layer(&repo));
+    for (name, path, index) in CHECK_NON_UTF8 {
+        let base = if name.starts_with("c:") {
+            &sealed
+        } else {
+            &main
+        };
+        let c = raw_commit(&repo, base, path, "x\n");
+        for env in PATHSPEC_ENVS {
+            let out = check_at(&repo, &c, env);
+            assert_eq!(out.status.code(), Some(2), "{name} {env:?}");
+            assert_eq!(stdout(&out), "", "{name} {env:?}");
+            assert_eq!(
+                stderr(&out),
+                format!(
+                    "layer: non-UTF-8 path: invalid utf-8 sequence of 1 bytes from index {index}\n"
+                ),
+                "{name} {env:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn check_ignores_layer_files_under_dot_layer() {
+    let (_tmp, repo) = fixture();
+    let mut c = rev(&repo, "main");
+    for path in [
+        "core/.layer/LAYER.toml",
+        ".layer/LAYER.toml",
+        "platform/.layer/x/LAYER.toml",
+    ] {
+        c = raw_commit(&repo, &c, path.as_bytes(), "bad = [");
+    }
+    let want = fs::read_to_string(root().join("fixtures/expected/check.tsv")).unwrap();
+    for env in PATHSPEC_ENVS {
+        let out = check_at(&repo, &c, env);
+        assert!(out.status.success(), "{env:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), want, "{env:?}");
+    }
+}
+
+#[test]
+fn check_reads_non_ascii_targets_and_deep_layers() {
+    let (_tmp, repo) = fixture();
+    let mut c = rev(&repo, "main");
+    for (path, text) in [
+        ("core/café.txt", "c"),
+        ("platform/.layer/tree/core/café.txt", "x"),
+        ("a/b/c/d/LAYER.toml", "include = [\"core\"]"),
+        ("a/b/c/d/.layer/tree/core/ünknown.txt", "x"),
+    ] {
+        c = raw_commit(&repo, &c, path.as_bytes(), text);
+    }
+    for env in PATHSPEC_ENVS {
+        let out = check_at(&repo, &c, env);
+        assert_eq!(out.status.code(), Some(1), "{env:?}: {}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            "E3\tplatform\tcore/café.txt\toverride without a record\n\
+             E4\ta/b/c/d\tcore/ünknown.txt\tnew file in core outside a drop-in directory\n\
+             W1\tplatform\tcore/config.yaml\tstale override\n",
+            "{env:?}"
+        );
+    }
+}
+
+#[test]
+fn check_reports_e5_for_a_nul_whiteout_path() {
+    let (_tmp, repo) = fixture();
+    let contrib = stdout(&git(&repo, &["show", "main:platform/.layer/contrib.toml"]));
+    let text = format!("{contrib}\n[[whiteout]]\npath = \"core/a\\u0000b\"\nbase = \"x\"\n");
+    let c = raw_commit(
+        &repo,
+        &rev(&repo, "main"),
+        b"platform/.layer/contrib.toml",
+        &text,
+    );
+    let out = check_at(&repo, &c, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "E5\tplatform\tcore/a\0b\twhiteout of a path that does not exist\n\
+         W1\tplatform\tcore/config.yaml\tstale override\n"
+    );
+}
