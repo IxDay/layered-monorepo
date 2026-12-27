@@ -1180,6 +1180,9 @@ fn remapped_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
         ],
     );
     assert!(mv.status.success(), "{}", stderr(&mv));
+    // vault is not in the closure of product: the filter drops it.
+    let rm = git(&clone, &["rm", "-rq", "vault"]);
+    assert!(rm.status.success(), "{}", stderr(&rm));
     assert!(git(&clone, &["commit", "-qm", "remap"]).status.success());
     let filter = stdout(&layer(&repo, &["josh-filter", "--remap", "product"]));
     let url = format!("http://127.0.0.1:1/mono.git{}.git", filter.trim());
@@ -1735,7 +1738,7 @@ fn acl_lists_filters_of_readable_closures() {
     let reader = filters("alice, @vault-team");
     assert_eq!(
         reader.strip_prefix(&public).unwrap(),
-        "/mono.git:[::core/:exclude[::core/.layer/],::vault/].git\n"
+        "/mono.git:[::core/,::vault/].git\n"
     );
 }
 
