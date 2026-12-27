@@ -702,7 +702,11 @@ Test: each writer thread read its blobs with its own thread-local gix
 handle (`GitBackend::git_repo()`, the same lookup as `read_file`),
 without the mutex. Same disk tree for each thread count (100k:
 `57a5fc3`, 1M with a view of 420,091 files: `f9e4a97`), and a clean
-`status`. Sum of read time: 0.2-0.9 s at 100k, 7-13 s at 1M. But the
+`status`. Note: the 1M runs of this profile used `--files 1000000`
+without `--layers 200`, so the repo has 50 layers (1,000,751 files) and
+the biggest view is `group3/l38`. The 1M tables of `docs/jj.md` §7 use
+200 layers (view 385,312 files, tree `cd1651f`); see the inputs table
+in §7.1. Sum of read time: 0.2-0.9 s at 100k, 7-13 s at 1M. But the
 write wall time grew by about the same amount (1M, 8 threads: 312-381 s
 to 440-554 s), with the same write CPU (55-65 s). Wall s of the first
 check-out, median of the runs (100k: 5 to 8 runs, 1M: 1 to 2 runs):
