@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::{CommandError, user_error};
@@ -32,7 +32,7 @@ fn clone_entries(src: &Path, dst: &Path) -> std::io::Result<usize> {
     // <sys/clonefile.h>: do not follow a symlink at the source.
     const CLONE_NOFOLLOW: u32 = 0x0001;
 
-    let mut done: Vec<PathBuf> = Vec::new();
+    let mut done: Vec<std::path::PathBuf> = Vec::new();
     let result = (|| {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
