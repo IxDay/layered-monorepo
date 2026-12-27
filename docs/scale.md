@@ -145,3 +145,24 @@ the fixture (`docs/secret-layers.md` §8.7). CPU s / max RSS MiB, best of
 
 At 1M, the Git tree walk is most of what is left (0.17 s and 56 MiB for
 `git diff-tree` alone). The hooks still load the full file list.
+
+## Audience mirror refresh, 2026-12-27
+
+`mise run audience-mirror-scale` times the refresh of the mirror per
+audience (`docs/secret-layers.md` §8.7, §8.8). The refresh now filters
+all changed layers in one `josh-filter -g` (GraphQL) process, not in one
+process per layer. Each process costs about 36-60 ms to start. The
+filter of one new commit costs a few ms per layer. Same machine, load
+average 12-16. `serial` is the refresh before the change, `all` is the
+refresh after it. Both run in the same script run.
+
+| Repo | Commit in | Filter step before | Filter step after | Refresh before | Refresh after |
+|---|---|---|---|---|---|
+| 100k files, 50 layers | a layer that every layer includes | 4.8-5.4 s | 0.24-0.46 s | 5.3-6.5 s | 0.7-1.5 s |
+| 100k files, 50 layers | a leaf layer | 0.17-0.19 s | 0.18-0.22 s | 0.6-1.3 s | 0.6-1.0 s |
+| 1M files, 200 layers | a layer that every layer includes | 20.7-21.2 s | 0.50-0.68 s | 22.8-23.5 s | 2.35-2.57 s |
+| 1M files, 200 layers | a leaf layer | 0.26-0.29 s | 0.23-0.28 s | 1.8-2.1 s | 1.7-1.8 s |
+
+First build of a mirror of all layers: 6.1 s to 1.7 s at 100k, 34.0 s
+to 11.6 s at 1M. After each commit, the mirror refs of `full` (no skip,
+one process per layer), `serial` and `all` are equal.

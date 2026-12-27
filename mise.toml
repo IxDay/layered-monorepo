@@ -65,7 +65,7 @@ depends = ["release"]
 run = "nu scripts/audience-mirror-e2e.nu"
 
 [tasks.audience-mirror-scale]
-description = "Mirror refresh and push-back timings (docs/secret-layers.md §8.7): [--files N] [--layers N] [--verify] [--no-full]"
+description = "Mirror refresh and push-back timings (docs/secret-layers.md §8.7): [--files N] [--layers N] [--verify] [--no-full] [--no-serial]"
 depends = ["release"]
 run = "nu scripts/audience-mirror-scale.nu"
 

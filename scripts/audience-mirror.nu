@@ -213,6 +213,65 @@ def filter-layer [b: path, row: record] {
   }
 }
 
+# Filtered tips of many rows from one `josh-filter -g` (GraphQL) process,
+# as {src, hash}, or null if the query fails. josh-filter 26.8.28 prints
+# the tip of its positional filter first, then the JSON; an error in any
+# field gives `null` and exit 0. The query uses the same josh cache.
+def filter-query [b: path, rows: list] {
+  let fields = $rows | enumerate | each {|r|
+    $"f($r.index): rev\(at: ($"refs/heads/($r.item.branch)" | to json), filter: ($r.item.filter | to json)\) { hash }"
+  }
+  let q = $"query { ($fields | str join ' ') }"
+  let input = $"refs/heads/($rows.0.branch)"
+  let r = do { cd $b; ^josh-filter -g $q ':/' $input --update FILTERED_HEAD } | complete
+  if $r.exit_code != 0 { return null }
+  let json = $r.stdout | lines | skip until {|l| $l starts-with "{" } | str join "\n"
+  let data = try { $json | from json } catch { null }
+  if $data == null { return null }
+  let hashes = $rows | enumerate | each {|r| $data | get -o $"f($r.index)" | get -o hash }
+  if ($hashes | any {|h| $h == null or $h !~ '^[0-9a-f]{40}$' }) { return null }
+  $rows | zip $hashes | each {|p| {src: $p.0.src, hash: $p.1} }
+}
+
+# Filter many rows. One `josh-filter -g` process per chunk of rows instead
+# of one process per row: the start of a process (open the repo, load the
+# cache) costs more than the filter of a few new commits. A chunk keeps the
+# query far below the argument size limit. If a query fails, its rows run
+# one by one, which gives the error of the failing row. A zero tip (the
+# filter keeps no commit) leaves the ref as is, as `josh-filter --update`
+# does. AUDIENCE_MIRROR_NO_BATCH: one process per row (to compare).
+# Returns the number of josh-filter processes.
+def filter-batch [b: path, rows: list] {
+  if ($rows | is-empty) { return 0 }
+  if ($env.AUDIENCE_MIRROR_NO_BATCH? | is-not-empty) {
+    for row in $rows { filter-layer $b $row }
+    return ($rows | length)
+  }
+  mut chunks = []
+  mut cur = []
+  mut size = 0
+  for row in $rows {
+    if $size > 100000 { $chunks = $chunks | append [$cur]; $cur = []; $size = 0 }
+    $cur = $cur | append $row
+    $size += ($row.filter | str length) + ($row.branch | str length) + 40
+  }
+  $chunks = $chunks | append [$cur]
+  mut procs = 0
+  for chunk in $chunks {
+    let tips = filter-query $b $chunk
+    $procs += 1
+    if $tips == null {
+      print -e $"mirror: josh-filter -g failed for ($chunk | length) refs; filtering them one by one"
+      for row in $chunk { filter-layer $b $row }
+      $procs += ($chunk | length)
+      continue
+    }
+    let updates = $tips | where hash != $ZERO | each {|t| $"update ($t.src) ($t.hash)\n" } | str join
+    if ($updates | is-not-empty) { $updates | ^git -C $b update-ref --stdin }
+  }
+  $procs
+}
+
 # Path prefixes of a filter made only of `::<path>` and `:exclude[...]`
 # (the form of `layer acl --ids`), or null for any other filter.
 def filter-paths [filter: string] {
@@ -237,7 +296,9 @@ def changed-paths [b: path, from: string, to: string] {
 # the new commits are no merges and touch no path of the filter: josh drops
 # such commits, so the filtered tip stays the same. The record is written
 # after the runs, so a kill leaves an older record and the next refresh
-# runs more filters, never fewer. Returns the number of josh-filter runs.
+# runs more filters, never fewer. The rows that are not skipped go to one
+# batch (`filter-batch`). Returns {runs: filtered rows, procs: josh-filter
+# processes}.
 def filter-rows [state: path, rows: list] {
   let b = builder $state
   let file = $state | path join filtered.nuon
@@ -247,7 +308,7 @@ def filter-rows [state: path, rows: list] {
   let have = ^git -C $b for-each-ref "--format=%(refname)" refs/filtered | lines
   let verify = $env.AUDIENCE_MIRROR_VERIFY_SKIP? | is-not-empty
   mut ranges = []
-  mut runs = 0
+  mut run = []
   mut out = []
   for row in $rows {
     let tip = $tips | where branch == $row.branch | get 0.tip
@@ -270,15 +331,13 @@ def filter-rows [state: path, rows: list] {
       }
       ^git -C $b update-ref -d $check.src
     }
-    if not $skip {
-      filter-layer $b $row
-      $runs += 1
-    }
+    if not $skip { $run = $run | append $row }
     $out = $out | append {src: $row.src, filter: $row.filter, from: $tip}
   }
+  let procs = filter-batch $b $run
   $out | to nuon | save --force $"($file).tmp"
   mv --force $"($file).tmp" $file
-  $runs
+  {runs: ($run | length), procs: $procs}
 }
 
 # Fetch the upstream, filter each mirrored branch for each layer that an
@@ -324,7 +383,7 @@ def refresh [state: path, --skip: string = ""] {
   }
   if ($env.AUDIENCE_MIRROR_TIMING? | is-not-empty) {
     let ms = {|a, b| ($b - $a) / 1ms | math round }
-    print -e $"timing: fetch (do $ms $t0 $t1) ms, acl (do $ms $t1 $t2) ms, filter (do $ms $t2 $t3) ms \(($todo | length) refs, ($done) josh-filter runs\), push (do $ms $t3 (date now)) ms"
+    print -e $"timing: fetch (do $ms $t0 $t1) ms, acl (do $ms $t1 $t2) ms, filter (do $ms $t2 $t3) ms \(($todo | length) refs, ($done.runs) filtered, ($done.procs) josh-filter calls\), push (do $ms $t3 (date now)) ms"
   }
 }
 

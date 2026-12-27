@@ -552,6 +552,14 @@ record: the next refresh runs more filters, never fewer. `AUDIENCE_MIRROR_NO_SKI
 runs every filter; `AUDIENCE_MIRROR_VERIFY_SKIP=1` also runs each skipped
 filter and stops if its tip differs (used in §8.7).
 
+The layers that are not skipped are filtered in one `josh-filter -g`
+process (a GraphQL query with one `rev(at, filter) { hash }` field per
+layer and branch), not in one process per layer. The script sets the
+refs from the returned tips with one `git update-ref --stdin`. Same josh
+cache, same tips (§8.8). A query that fails makes the script filter its
+layers one by one, which gives the error of the failing layer.
+`AUDIENCE_MIRROR_NO_BATCH=1` uses one process per layer.
+
 **ACL per branch.** A layer is mirrored on a branch when `layer acl` at
 that branch allows it, and also at `main`. An old release branch, where a
 layer was still public, cannot open a layer that `main` made secret.
@@ -648,7 +656,7 @@ nu scripts/audience-mirror-scale.nu --files 100000 --layers 50   # §8.7
 | Item | Cost |
 |---|---|
 | Storage | One store per audience with the filtered histories of its layers (layers of one audience share objects). Worst case: audiences × the readable part of the repo. Plus the builder: a full copy and the josh cache. Fixture after the run: upstream 864 KiB, builder 864 KiB, each mirror about 1.6 MiB (loose objects, one 4 KiB block each; `git gc` packs them). Large repos: §8.7 (1M files, 200 layers: mirror of all layers 112 MiB, builder 140 MiB). |
-| Refresh latency | One refresh per upstream push: `josh-filter` per allowed layer whose filtered history the push can change (§8.2 skip), one push per mirror. 1M files: 3-7 s for a commit in a leaf layer, 43-45 s for a commit in a layer that all 200 layers include (§8.7). A polling refresh adds the poll interval. A direct upstream push (G5') reaches the mirrors before its `git push` returns, because the post-receive refresh runs in the push. |
+| Refresh latency | One refresh per upstream push: `josh-filter` per allowed layer whose filtered history the push can change (§8.2 skip), one push per mirror. All these layers go to one `josh-filter -g` process (§8.8). 1M files: 1.7-1.8 s for a commit in a leaf layer, 2.4-2.6 s for a commit in a layer that all 200 layers include (§8.8; 43-45 s before the batch, §8.7). A polling refresh adds the poll interval. A direct upstream push (G5') reaches the mirrors before its `git push` returns, because the post-receive refresh runs in the push. |
 | Push latency | Push-back: 2 `josh-filter` runs plus those of the refresh, the upstream push with its hook, and the refresh. Fixture: median 3.3-4.5 s, see L1. One-layer push-back: 7-10 s at 100k files, 23-26 s at 1M (§8.7). |
 | Concurrency | One lock per upstream serializes push-backs, refreshes and gc. Push throughput is at most 1 / (push-back time). A push on a mirror that is behind is refused with a clear message. A killed holder leaves the lock; the next waiter takes it over (K1-K4). |
 | Commit IDs | Synthetic, as option a. |
@@ -719,7 +727,7 @@ change; run 2 median 7.4 s (min 2.8 s, max 57 s), under load from other jobs.
 | Components on the read path | Gate and josh-proxy | `git http-backend` only |
 | Freshness | Live: josh filters on request | After the refresh (inside the push for push-backs and post-receive) |
 | Storage | One josh cache | Builder plus one store per audience |
-| Push cost | One proxy push | 2 + layers `josh-filter` runs plus refresh, serialized by one lock (median 3.3-4.5 s here) |
+| Push cost | One proxy push | 2 `josh-filter` runs plus the refresh (one batched `josh-filter` process), serialized by one lock (median 3.3-4.5 s here) |
 | Access control | Per user and per filter URL, in the gate | Per repo, in any Git host |
 | Cross-layer message leak | Yes (G5) | Yes (G5') |
 | Branches | All | Configured patterns, default `main` and `release/*` (B1-B4) |
@@ -727,8 +735,8 @@ change; run 2 median 7.4 s (min 2.8 s, max 57 s), under load from other jobs.
 Verdict: **go on the fixture** for the mirror. It meets G1', G2', G3',
 G4', G6' with no request parsing, and it removes §7.4 issues 2, 4 and 5.
 Measured on the large repos (§8.7): a refresh costs 1-7 s when a push
-changes a leaf layer, and grows with the number of layers that a push
-changes (43 s when all 200 change, at 1M files). The lock, branches and
+changes a leaf layer. With the batched filter (§8.8), a push that
+changes all 200 layers at 1M files costs 2.4-2.6 s (43 s before). The lock, branches and
 gc are in place (K1-K4, B1-B4, GC1).
 
 ### 8.6 Open issues
@@ -741,10 +749,28 @@ gc are in place (K1-K4, B1-B4, GC1).
    section measured is the first `build` at 1M files and 200 layers,
    104 s (§8.7), below the 600 s default. Across hosts, only the timeout
    detects a dead holder, and it trusts the clocks.
-2. **Scale.** Measured in §8.7. The refresh cost grows with the number of
-   layers that a commit touches, not with the history. Left: one
-   `josh-filter` process per changed layer and branch; a batch mode (many
-   filters in one process) would remove the start-up cost per layer.
+   Options for more push throughput (not built; the lock is unchanged):
+   - Refresh after the lock. The push-back holds the lock for the fetch,
+     the reverse filter and the upstream push only. The refresh of the
+     other mirrors runs after it, and refresh requests that wait
+     collapse into one (a marker file: the next holder refreshes once
+     for all). Gain: the refresh time per push (about 0.7-2.6 s at 1M
+     with §8.8). Cost: the other mirrors lag for one refresh.
+   - Compare-and-swap push. Compute the reverse filter without the lock,
+     on private refs, and push upstream with
+     `--force-with-lease=<branch>:<old tip>`. A push that loses the race
+     fails and runs again. The upstream push is then the only serial
+     step. Cost: the builder needs private refs per push-back, and the
+     josh cache must be safe for concurrent runs (not tested).
+   - One lock per upstream branch. Push-backs on `main` and on
+     `release/1.0` move different upstream refs. The refresh still takes
+     all branch locks. Same josh cache question.
+   - Batch the queue. One holder handles all waiting push-backs of one
+     branch, then refreshes once. Gain: one refresh for many pushes.
+2. **Scale.** Measured in §8.7 and §8.8. The refresh cost does not grow
+   with the history. Done: one `josh-filter -g` process filters all
+   changed layers and branches (§8.8): 21 s to 0.6 s for 200 layers at
+   1M. Left: the fixed cost of the fetch, `layer acl` and the push.
 3. **Branches.** Done for configured patterns (§8.2, B1-B4). Left: a
    mirror user cannot create or delete an upstream branch (by design:
    the branch also holds hidden layers); create it upstream. A layer ID
@@ -849,6 +875,75 @@ principal gives byte-identical output before and after (27 outputs per
 generated repo, 24 on the fixture). The 1.4-3.5 s in finding 5 was
 measured through `nu` at a load average of about 57; it includes the
 start of the process.
+
+### 8.8 Batched filter (2026-12-27)
+
+**What josh-filter 26.8.28 supports.** The CLI takes one filter and one
+input. It has no option for many filters with one ref each:
+
+- A second positional argument is the input, not a second filter.
+- A workspace filter (`:[a=::x/,b=::y/]`) gives one tree and one ref,
+  not one ref per part.
+- The josh cache (`josh/` in the repo) persists across calls, and the
+  builder already reuses it. A run without new commits still costs one
+  process: open the repo, load the cache, walk the refs.
+- `-g <query>` runs a GraphQL query in one process. Each field
+  `rev(at: "<ref>", filter: "<filter>") { hash }` gives the filtered tip.
+  The filtered commits go into the repo with the same cache as a normal
+  run. One query can have many fields (aliases `f0`, `f1`, ...). This is
+  the batch mode.
+
+Quirks of `-g`: the CLI also applies its positional filter to its
+positional input and prints that tip first (so the script passes `:/`
+and an existing branch: a builder `HEAD` that does not resolve stops the
+call); an error in any field (bad filter, unknown ref) gives `null` for
+the whole result and exit 0; a filter that keeps no commit gives the zero
+ID. The script checks each field, falls back to one call per layer if one
+is missing, and does not set a ref for a zero ID (as `--update` does).
+
+**Overhead vs work** (100k files, 50 layers, load average about 27):
+
+| Case | One process per layer | One `-g` process |
+|---|---|---|
+| 50 layers, no new commit (warm cache) | 1.8 s (36 ms per call) | 50-77 ms |
+| 50 layers, one new commit (4 commits; with a `git rev-parse` per call) | 3.9-12.4 s | 0.18-0.67 s |
+| 50 layers, cold cache, 402 commits | 3.4 s | 1.2 s |
+
+The cost per layer is almost all process start. The filter of one new
+commit is a few ms per layer. The tips of the two modes are equal in each
+case, the `-g` commits exist in the repo, and `git fsck
+--connectivity-only` passes.
+
+**Parallel calls** were not needed: the batch removes the per-process cost
+that parallel calls would only spread over cores. The safety of
+concurrent `josh-filter` runs on one cache was not tested.
+
+**Results.** `mise run audience-mirror-scale` now has four states:
+`full` (no skip, one process per layer: the refresh before §8.2 skip),
+`serial` (skip, one process per layer: the refresh before this change),
+`all` (skip and batch: now), and `pub`. All in the same run, load average
+12-16. 100k: 6 commits, 3 per kind; 1M: 4 commits, 2 per kind.
+
+| Repo | Commit in | Refs filtered | Filter step, `serial` | Filter step, `all` | Refresh, `serial` | Refresh, `all` |
+|---|---|---|---|---|---|---|
+| 100k / 50 | `group0/l0` | 50 | 4.8-5.4 s | 0.24-0.46 s | 5.3-6.5 s | 0.7-1.5 s |
+| 100k / 50 | leaf | 1 | 0.17-0.19 s | 0.18-0.22 s | 0.6-1.3 s | 0.6-1.0 s |
+| 1M / 200 | `group0/l0` | 200 | 20.7-21.2 s | 0.50-0.68 s | 22.8-23.5 s | 2.35-2.57 s |
+| 1M / 200 | leaf | 1 | 0.26-0.29 s | 0.23-0.28 s | 1.8-2.1 s | 1.7-1.8 s |
+
+| Repo | Build, `serial` (200 or 50 processes) | Build, `all` (1 process) |
+|---|---|---|
+| 100k / 50 | 6.1 s | 1.7 s |
+| 1M / 200 | 34.0 s | 11.6 s |
+
+Same output: after each commit, the refs of `full.git`, `serial.git` and
+`all.git` are equal (the script stops if not), at 100k and at 1M.
+
+What stays: a commit in a layer that every layer includes now costs about
+as much as a leaf commit. The refresh is now bound by the fetch, `layer
+acl` and the push (about 0.6 s each at 1M). Push-back through `pub` (one
+layer, no gain from the batch): 3.0-3.8 s at 100k, 12.1-13.0 s at 1M,
+lower than §8.7 because the load was lower.
 
 ## 9. Open questions for the project owner
 

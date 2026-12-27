@@ -4,15 +4,18 @@
 # (josh-filter), `cargo build --release -p layer --bins`.
 #
 # The generated repo has no secret layer. A first commit adds
-# `readers = ["@secret"]` to every layer outside `group0/`. Three states,
+# `readers = ["@secret"]` to every layer outside `group0/`. Four states,
 # one audience each, each with its own builder and josh cache:
-#   full  readers "@secret" (every layer), runs every josh-filter: the
-#         refresh before the skip of unchanged layers
-#   all   readers "@secret", skips unchanged layers
-#   pub   readers "" (the public layers)
+#   full    readers "@secret" (every layer), one josh-filter process per
+#           layer, no skip: the refresh before the skip and the batch
+#   serial  readers "@secret", skips unchanged layers, one josh-filter
+#           process per layer: the refresh before the batch
+#   all     readers "@secret", skips unchanged layers, one batched
+#           josh-filter process
+#   pub     readers "" (the public layers)
 # Each upstream commit changes one file; the script times `refresh` of
-# each state and checks that `full` and `all` give the same mirror refs.
-# Then it times push-backs through `pub`.
+# each state and checks that `full`, `serial` and `all` give the same
+# mirror refs. Then it times push-backs through `pub`.
 
 const MARKER = ".audience-mirror-scale"
 
@@ -30,8 +33,8 @@ def refresh [script: path, state: path] {
   let r = with-env {AUDIENCE_MIRROR_TIMING: "1"} { ^nu $script refresh --state $state | complete }
   if $r.exit_code != 0 { error make {msg: $"refresh failed: ($r.stderr)"} }
   let total = ((date now) - $t0) / 1sec | math round --precision 2
-  let t = $r.stderr | lines | where ($it | str starts-with "timing:") | last | parse "timing: fetch {fetch} ms, acl {acl} ms, filter {filter} ms ({refs} refs, {runs} josh-filter runs), push {push} ms" | first
-  {total_s: $total, fetch_ms: ($t.fetch | into int), acl_ms: ($t.acl | into int), filter_ms: ($t.filter | into int), refs: ($t.refs | into int), runs: ($t.runs | into int), push_ms: ($t.push | into int)}
+  let t = $r.stderr | lines | where ($it | str starts-with "timing:") | last | parse "timing: fetch {fetch} ms, acl {acl} ms, filter {filter} ms ({refs} refs, {runs} filtered, {procs} josh-filter calls), push {push} ms" | first
+  {total_s: $total, fetch_ms: ($t.fetch | into int), acl_ms: ($t.acl | into int), filter_ms: ($t.filter | into int), refs: ($t.refs | into int), runs: ($t.runs | into int), procs: ($t.procs | into int), push_ms: ($t.push | into int)}
 }
 
 def main [
@@ -42,7 +45,8 @@ def main [
   --commits: int = 4 # Upstream commits, one refresh of each state each
   --pushes: int = 3 # Push-backs through `pub`
   --verify # `all` also filters each skipped layer and compares the tips
-  --no-full # Leave out the `full` state (it doubles the build time)
+  --no-full # Leave out the `full` state
+  --no-serial # Leave out the `serial` state
   --keep # Keep the work directory
   --bin: path # Directory with layer. Default: <cargo target>/release
 ] {
@@ -83,14 +87,16 @@ def main [
 
     let auds = [
       [name, readers, env];
-      [full "@secret" {AUDIENCE_MIRROR_NO_SKIP: "1"}]
+      [full "@secret" {AUDIENCE_MIRROR_NO_SKIP: "1", AUDIENCE_MIRROR_NO_BATCH: "1"}]
+      [serial "@secret" {AUDIENCE_MIRROR_NO_BATCH: "1"}]
       [all "@secret" (if $verify { {AUDIENCE_MIRROR_VERIFY_SKIP: "1"} } else { {} })]
       [pub "" {}]
-    ] | where {|a| not $no_full or $a.name != full }
+    ] | where {|a| not ($no_full and $a.name == full) and not ($no_serial and $a.name == serial) }
+    let refs_of = $auds | where name in [full serial] | get name
     let builds = $auds | each {|a|
       let state = $work | path join $"state-($a.name)"
       let out = $work | path join $"($a.name).git"
-      let s = secs { let r = ^nu $script build $a.name --readers $a.readers --upstream $mono --state $state --out $out | complete; if $r.exit_code != 0 { error make {msg: $"build ($a.name): ($r.stderr)"} } }
+      let s = secs { let r = with-env $a.env { ^nu $script build $a.name --readers $a.readers --upstream $mono --state $state --out $out | complete }; if $r.exit_code != 0 { error make {msg: $"build ($a.name): ($r.stderr)"} } }
       let refs = ^git -C $out for-each-ref refs/heads/layer | lines | length
       print $"build ($a.name): ($refs) refs in ($s) s"
       {audience: $a.name, layers: $refs, build_s: $s, mirror_mib: ((du $out | get 0.physical) / 1MiB | math round), builder_mib: ((du ($state | path join builder.git) | get 0.physical) / 1MiB | math round)}
@@ -110,13 +116,13 @@ def main [
         print $"commit ($i) \(($lid)\) refresh ($a.name): ($r | to nuon)"
         $rows = $rows | append ({audience: $a.name, commit: $i, changed: $lid} | merge $r)
       }
-      if not $no_full {
-        let full = ^git -C ($work | path join full.git) for-each-ref | complete | get stdout
-        let all = ^git -C ($work | path join all.git) for-each-ref | complete | get stdout
-        if $full != $all { error make {msg: $"commit ($i): the refs of full.git and all.git differ"} }
+      let all = ^git -C ($work | path join all.git) for-each-ref | complete | get stdout
+      for n in $refs_of {
+        let other = ^git -C ($work | path join $"($n).git") for-each-ref | complete | get stdout
+        if $other != $all { error make {msg: $"commit ($i): the refs of ($n).git and all.git differ"} }
       }
     }
-    if not $no_full { print "refs of full.git = refs of all.git after each commit" }
+    for n in $refs_of { print $"refs of ($n).git = refs of all.git after each commit" }
     # Push-backs through the `pub` mirror, from a clone of group0/l0.
     let clone = $work | path join clone
     ^git clone -q -b layer/group0/l0/main ($work | path join pub.git) $clone
