@@ -24,7 +24,10 @@ use jj_lib::store::Store;
 use layer::explicit::{self, Op};
 use layer::model::Blobs as _;
 
-use crate::wc::{LayerWorkingCopy, check_metadata, load_repo, path_map, read_tree, repo_path};
+use crate::wc::{
+    LayerWorkingCopy, Selection, check_metadata, has_layer, load_repo, path_map, read_tree,
+    record_selection, repo_path, view_tree,
+};
 
 fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
@@ -214,6 +217,88 @@ fn split_log_args(argv: &[String]) -> Result<LogArgs, CommandError> {
     }
     let at = at.ok_or_else(|| user("no layer-log in the command line"))?;
     Ok((args, at, revs, print))
+}
+
+/// `jj layer-switch`: show another layer (or toggle remap) in this
+/// workspace. One operation records the new selection as an attribute and
+/// rewrites `@` with the same content. The rewrite makes the operation
+/// change the view, so `jj undo` has something to restore: without it, jj
+/// skips the undo as "Nothing changed". The working copy reads the
+/// selection of each operation in `finish`, so the switch, its undo and
+/// `jj op restore` all reach the disk the same way.
+pub async fn switch(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    layer: String,
+    remap: Option<bool>,
+) -> Result<(), CommandError> {
+    let mut ws = command.workspace_helper(ui).await?;
+    let wc = layer_wc(&ws)?;
+    let new = Selection {
+        layer,
+        remap: remap.unwrap_or(wc.remap()),
+    };
+    if !wc.disk_is_view() {
+        return Err(user(
+            "the workspace has refused edits: run `jj layer-restore` (or undo the edits) first",
+        ));
+    }
+    if new.layer == wc.layer() && new.remap == wc.remap() {
+        writeln!(ui.status(), "Nothing changed.")?;
+        return Ok(());
+    }
+    let commit = ws
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user("this workspace has no working-copy commit"))?;
+    ws.check_rewritable([commit.id()]).await?;
+    // Refuse what would fail in `finish`, before the operation exists.
+    let tree = commit.tree();
+    if !has_layer(&tree, &new.layer).await.map_err(user)? {
+        return Err(user(format!(
+            "unknown layer {0}: no {0}/LAYER.toml in @",
+            new.layer
+        )));
+    }
+    view_tree(&tree, &new.layer, new.remap)
+        .await
+        .map_err(user)?;
+
+    let name = ws.workspace_name().to_owned();
+    let mut tx = ws.start_transaction().into_inner();
+    let new_commit = tx.repo_mut().rewrite_commit(&commit).await.write().await?;
+    tx.repo_mut().rebase_descendants().await?;
+    if !tx.repo().has_changes() {
+        return Err(user("the rewrite of @ gave the same commit: run it again"));
+    }
+    record_selection(&mut tx, &name, &new);
+    let shown = if new.remap {
+        format!("{} (remapped)", new.layer)
+    } else {
+        new.layer.clone()
+    };
+    let repo = tx
+        .commit(format!(
+            "layer-switch: workspace {} shows {shown}",
+            name.as_symbol()
+        ))
+        .await
+        .map_err(user)?;
+    // As jj-cli does after a transaction: check out the new `@`, then
+    // `finish` at the new operation, which switches the view.
+    let (mut locked, _) = ws.start_working_copy_mutation().await?;
+    locked
+        .locked_wc()
+        .check_out(&new_commit)
+        .await
+        .map_err(user)?;
+    locked.finish(repo.op_id().clone()).await?;
+    writeln!(
+        ui.status(),
+        "Workspace {} now shows layer {shown}",
+        name.as_symbol()
+    )?;
+    Ok(())
 }
 
 /// `path` is a view path (relative to the current directory) of the

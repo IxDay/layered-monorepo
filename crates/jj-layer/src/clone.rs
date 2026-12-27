@@ -147,6 +147,11 @@ pub async fn layer_add_from(
     .await?;
     let mut tx = repo.start_transaction();
     tx.set_workspace_name(src.workspace_name());
+    let selection = wc::Selection {
+        layer: src_layer.clone(),
+        remap: src_wc.remap(),
+    };
+    wc::record_selection(&mut tx, ws.workspace_name(), &selection);
     let tree = merge_commit_trees(tx.repo(), &parents).await?;
     let parent_ids = parents.iter().map(|c| c.id().clone()).collect();
     let commit = tx.repo_mut().new_commit(parent_ids, tree).write().await?;
