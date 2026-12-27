@@ -129,3 +129,19 @@ limit), and "after" is the incremental update that the new limit
 selects (measured with `JJ_LAYER_PATCH_LIMIT`). Same CPU, 40% less
 memory at 1M. A switch of fewer than 10,000 paths was incremental
 before too.
+
+### `layer acl`, 2026-12-27
+
+`layer acl` loaded the full file list, but it needs only the
+`LAYER.toml` files. It now reads them with one `git diff-tree` from the
+empty tree with a `LAYER.toml` pathspec, so Git filters the tree walk.
+Same output for 9 principals and every flag form on both repos and on
+the fixture (`docs/secret-layers.md` §8.7). CPU s / max RSS MiB, best of
+3 runs, load average about 26:
+
+| Command | 100k before | 100k after | 1M before | 1M after |
+|---|---|---|---|---|
+| `layer acl <names> --ids` | 0.08-0.10 / 32 | 0.03-0.05 / 13 | 0.57-0.67 / 269 | 0.16-0.17 / 57 |
+
+At 1M, the Git tree walk is most of what is left (0.17 s and 56 MiB for
+`git diff-tree` alone). The hooks still load the full file list.

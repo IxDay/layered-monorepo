@@ -1747,6 +1747,56 @@ fn acl_lists_filters_of_readable_closures() {
 }
 
 #[test]
+fn acl_finds_layer_files_at_any_depth_only() {
+    let (_tmp, repo) = fixture();
+    for (path, text) in [
+        ("LAYER.toml", ""),
+        ("deep/a/b/LAYER.toml", ""),
+        ("core/notLAYER.toml", ""),
+        ("core/.layer/tree/x/LAYER.toml", ""),
+        (".layer/tree/y/LAYER.toml", ""),
+    ] {
+        fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+        fs::write(repo.join(path), text).unwrap();
+    }
+    assert!(git(&repo, &["add", "-A"]).status.success());
+    assert!(
+        git(&repo, &["commit", "-qm", "layers", "--no-verify"])
+            .status
+            .success()
+    );
+    // Pathspec settings of the caller must not change the layer list.
+    let out = Command::new(BIN)
+        .arg("--repo")
+        .arg(&repo)
+        .args(["acl", "", "--ids"])
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let ids: Vec<String> = stdout(&out)
+        .lines()
+        .map(|l| l.split('\t').next().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ".",
+            "core",
+            "deep/a/b",
+            "platform",
+            "platform/web",
+            "product"
+        ]
+    );
+    assert!(
+        stdout(&out).contains("deep/a/b\t:[::deep/a/b/]\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
 fn check_reports_public_layer_that_includes_secret_layer() {
     let (_tmp, repo) = fixture();
     fs::create_dir_all(repo.join("open")).unwrap();
