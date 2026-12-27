@@ -2,7 +2,9 @@
 
 Machine: Apple M4 Pro, macOS 27.2.1, git 2.56.1. Release build. Repos from the former Python generator (now `fixtures/gen-large.nu`: same shape and sizes, other random picks)
 (`--files 100000 --layers 50` and `--files 1000000 --layers 200`, seed 1).
-Each command was run once; times are wall clock.
+Each command was run once; times are wall clock. Input not recorded
+(generated commit, layer and binary commit); the repos are not the ones
+that `fixtures/gen-large.nu` makes now.
 
 | Command | 100k files, 50 layers | 1M files, 200 layers, before | 1M files, 200 layers, after |
 |---|---|---|---|
@@ -52,6 +54,15 @@ copy (`crates/jj-layer`) on the same generated repos. It uses the layer
 with the biggest view. Same machine (24 GB RAM), jj-lib 0.48.0, release
 build. Other builds ran at the same time, so wall times are high. Full
 table, method and analysis: `docs/jj.md` §7.
+
+Inputs: the script prints an `input:` line (worktree commit, generator
+options, generated `main` commit, layer, view files, view tree ID) and
+uses only the binaries of its own worktree (`docs/jj.md` §7.1). Give
+`--layers 200` with `--files 1000000`: the default is 50 layers, which
+gives another repo and a view of 420,091 files. The tables below used
+100k: `main` `a425ea9`, `group3/l38`, view tree `57a5fc3`; 1M:
+`--layers 200`, `main` `f497226`, `group1/l166/sub167`, view tree
+`cd1651f`. Their worktree commit was not recorded.
 
 | Command (wall, s) | 100k files, 50 layers (view: 42k files) | 1M files, 200 layers (view: 385k files) |
 |---|---|---|

@@ -1,6 +1,8 @@
 #!/usr/bin/env nu
 # Time jj-layer on a repo from fixtures/gen-large.nu. Results: docs/jj.md §7
-# and docs/scale.md. Needs the release build (`mise run release`).
+# and docs/scale.md. Needs the release build (`mise run release`) of this
+# worktree. It prints an input line (commit, generator options, generated
+# commit, layer, view size and view tree), so that runs can be compared.
 #
 # The script makes its work directory (with a marker file), generates the
 # repo there, and deletes the directory at the end (unless --keep).
@@ -35,21 +37,22 @@ def --wrapped jj [cwd: path, ...args: string] {
 
 # Each own source file of the layer in its view, as view paths.
 def own-files [repo: path, layer: string] {
-  ^layer --repo $repo view $layer
+  ^$env.LAYER_BIN --repo $repo view $layer
   | lines
   | parse "{path}\t{source}\t{kind}"
   | where kind == own and source == $layer and ($it.path | str contains "/src/")
   | get path
 }
 
-# The layer with the biggest view.
+# The layer with the biggest view. A tie goes to the last layer ID in sort
+# order, so the choice does not depend on the order of the list.
 def biggest [repo: path] {
   ^git -C $repo ls-tree -r --name-only main
   | lines
   | where ($it | str ends-with "/LAYER.toml")
   | each {|f| $f | path dirname }
-  | each {|l| {layer: $l, files: (^layer --repo $repo view $l | lines | length)} }
-  | sort-by files
+  | each {|l| {layer: $l, files: (^$env.LAYER_BIN --repo $repo view $l | lines | length)} }
+  | sort-by files layer
   | last
   | get layer
 }
@@ -62,7 +65,7 @@ def edit [ws: path, files: list<string>, tag: string] {
 
 # Each file of the layer's view: path, source layer, kind.
 def view-rows [repo: path, layer: string] {
-  ^layer --repo $repo view $layer | lines | parse "{path}\t{source}\t{kind}"
+  ^$env.LAYER_BIN --repo $repo view $layer | lines | parse "{path}\t{source}\t{kind}"
 }
 
 # The include closure of a layer at `main`, from the LAYER.toml files.
@@ -96,6 +99,24 @@ def branch [repo: path, name: string, paths: list<string>] {
   $head + $body | ^git -C $repo fast-import --quiet
 }
 
+# Stop unless `bin` was built from the sources of `root`, after their last
+# change. Cargo's `<bin>.d` file lists the sources of the binary. A shared
+# target dir can hold a binary of another worktree.
+def check-bin [bin: path, root: path] {
+  let dep = $"($bin).d"
+  if not ($bin | path exists) or not ($dep | path exists) {
+    error make {msg: $"no ($bin) or ($dep); run `mise run release`"}
+  }
+  let srcs = open --raw $dep | str trim | split row -r ':\s' | get 1 | split row -r '(?<!\\)\s+' | str replace --all '\ ' ' '
+  let other = $srcs | where not ($it | str starts-with $"($root)/")
+  if ($other | is-not-empty) {
+    error make {msg: $"($bin) is built from another tree \(($other | first)\); set CARGO_TARGET_DIR or --bin to a target dir of ($root)"}
+  }
+  let built = ls -l $bin | get 0.modified
+  let newer = $srcs | where {|p| not ($p | path exists) or (ls -l $p | get 0.modified) > $built }
+  if ($newer | is-not-empty) { error make {msg: $"($bin) is older than ($newer | first); run `mise run release`"} }
+}
+
 def du-mb [dir: path] {
   ^du -sk $dir | split row "\t" | first | into int | $in / 1024 | math round
 }
@@ -105,7 +126,7 @@ def main [
   --files: int = 100000 # Own files in the generated repo
   --layers: int = 50 # Layers in the generated repo
   --seed: int = 1
-  --layer: string # Layer to measure. Default: the layer with the biggest view
+  --layer: string # Layer to measure. Default: the layer with the biggest view (tie: last layer ID)
   --keep # Keep the work directory
   --bin: path # Directory with jj-layer and layer. Default: <cargo target>/release
   --switch: string = "5000,20000" # Changed view files of the switch steps, comma-separated
@@ -118,9 +139,13 @@ def main [
   let root = $env.FILE_PWD | path dirname
   let target = $env.CARGO_TARGET_DIR? | default ($root | path join target)
   let bin = $bin | default ($target | path join release) | path expand
-  $env.PATH = $env.PATH | prepend $bin
   $env.JJ_LAYER_BIN = $bin | path join jj-layer
-  if not ($env.JJ_LAYER_BIN | path exists) { error make {msg: "no release jj-layer; run `mise run release`"} }
+  $env.LAYER_BIN = $bin | path join layer
+  check-bin $env.JJ_LAYER_BIN $root
+  check-bin $env.LAYER_BIN $root
+  let head = ^git -C $root rev-parse --short=12 HEAD | str trim
+  let dirty = if (^git -C $root status --porcelain --untracked-files=no | is-empty) { "" } else { "+dirty" }
+  let layer_note = if $layer == null { "default: biggest view" } else { "from --layer" }
 
   let work = $work | default ($root | path join .work jj-scale) | path expand
   if ($work | path exists) { error make {msg: $"($work) exists; remove it first"} }
@@ -145,6 +170,7 @@ def main [
     let gen = $work | path join gen
     let secs_gen = (timeit { ^nu ($root | path join fixtures gen-large.nu) $gen --files $files --layers $layers --seed $seed }) / 1sec | math round
     let n = ^git -C $gen ls-tree -r main | lines | length
+    let gen_commit = ^git -C $gen rev-parse --short=12 main | str trim
     let layer = $layer | default { biggest $gen }
     let own = own-files $gen $layer
     if ($own | length) < 100 { error make {msg: $"($layer) has fewer than 100 own files"} }
@@ -163,6 +189,10 @@ def main [
     $rows ++= [({step: "baseline: status, default ws, no files"} | merge (jj $mono status))]
     $rows ++= [({step: $"layer-add ws ($layer)"} | merge (jj $mono layer-add ../ws $layer))]
     $rows ++= [({step: "new main (initial check-out)"} | merge (jj $ws new main))]
+    # The view tree of main, from the layer state of the workspace.
+    let view_tree = open --raw ($ws | path join .jj working_copy layer_state) | lines | where ($it | str starts-with "view ") | first | str substring 5..16
+    let input = $"input: worktree ($head)($dirty); gen --files ($files) --layers ($layers) --seed ($seed) -> main ($gen_commit), ($n) files; layer ($layer) \(($layer_note)\); view ($view_files) files, tree ($view_tree)"
+    print $input
     let on_disk = glob $"($ws)/**/*" --no-dir --exclude [".jj/**"] | length
     $rows ++= [({step: "status, no edits"} | merge (jj $ws status))]
     $rows ++= [({step: "status, no edits (again)"} | merge (jj $ws status))]
@@ -198,6 +228,7 @@ def main [
         jj $mono workspace forget $name | ignore
         rm -r $w
       }
+      print $input
       print ($disk_trees | table)
       print ($rows | select step secs cpu rss_mb view)
       if ($disk_trees | get disk_tree | uniq | length) != 1 { error make {msg: "the disk trees differ"} }
@@ -282,6 +313,7 @@ def main [
         $rows ++= [({step: $"new main \(switch, ($k) paths, ($mode.name)\)"} | merge (jj $ws new main))]
       }
     }
+    print $input
     print $"repo: ($n) files, ($layers) layers; layer ($layer): view ($view_files) files, ($on_disk) on disk; generated in ($secs_gen) s"
     print $"disk: gen (du-mb $gen) MB, mono/.jj (du-mb ($mono | path join .jj)) MB, ws (du-mb $ws) MB"
     if $wm != null {
