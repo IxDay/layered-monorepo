@@ -345,20 +345,24 @@ async fn closure_ids(tree: &MergedTree, layer: &str) -> Result<BTreeSet<String>,
     Ok(seen)
 }
 
-/// Read the part of a repo tree that the view of `layer` needs: the
-/// directories of the layers in its include closure. Nested layers and
-/// all files that the closure layers own or contribute to are in them.
-pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree, BoxError> {
-    let store = tree.store();
-    let dirs = closure_ids(tree, layer)
-        .await?
+/// A matcher for the directories of the layers `ids`.
+fn closure_matcher(ids: &BTreeSet<String>) -> Result<PrefixMatcher, BoxError> {
+    let dirs = ids
         .iter()
         .map(|id| match id.as_str() {
             ROOT => Ok(RepoPathBuf::root()),
             _ => repo_path(id),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let matcher = PrefixMatcher::new(&dirs);
+    Ok(PrefixMatcher::new(&dirs))
+}
+
+/// Read the part of a repo tree that the view of `layer` needs: the
+/// directories of the layers in its include closure. Nested layers and
+/// all files that the closure layers own or contribute to are in them.
+pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree, BoxError> {
+    let store = tree.store();
+    let matcher = closure_matcher(&closure_ids(tree, layer).await?)?;
     let mut values = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
     let mut blobs = HashMap::new();
@@ -750,10 +754,14 @@ async fn patch_view(
     let Some(ids) = patch_closure(new, layer).await? else {
         return Ok(Err("conflict or no layer"));
     };
+    // Only the closure dirs can change the view (`read_tree` reads no
+    // more), so the diff skips the rest of the repo. A closure change
+    // changes the `include` of a layer in both closures: a full build.
+    let matcher = closure_matcher(&ids)?;
     let limit = patch_limit();
     let mut targets = BTreeSet::new();
     let mut metadata = Vec::new();
-    let mut diff = old.diff(new, &EverythingMatcher);
+    let mut diff = old.diff(new, &matcher);
     while let Some(entry) = diff.next().await {
         entry.values?;
         let p = entry.path.as_internal_file_string();
