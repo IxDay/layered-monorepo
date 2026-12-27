@@ -1575,3 +1575,164 @@ fn concurrent_operation_keeps_the_switched_layer() {
     ws.ok(&ws.dir(), &["layer-switch", "product"]);
     ws.assert_shows("product", false);
 }
+
+#[test]
+fn walk_follows_a_workspace_rename() {
+    let ws = Ws::new("product");
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let switch = ws.op();
+    ws.ok(&ws.dir(), &["workspace", "rename", "ws2"]);
+    ws.assert_shows("platform", false);
+    // The undo goes back to the rename. The attribute before it has the
+    // old name.
+    ws.ok(&ws.dir(), &["layer-switch", "core"]);
+    ws.ok(&ws.dir(), &["undo"]);
+    ws.assert_shows("platform", false);
+    // The reverted switch has the old name too.
+    ws.ok(&ws.dir(), &["op", "revert", &switch]);
+    ws.assert_shows("product", false);
+    ws.assert_edits_map_as_product();
+}
+
+#[test]
+fn undo_of_a_rename_leaves_the_working_copy() {
+    // jj 0.48: after an undo of `jj workspace rename`, the view has no
+    // workspace with the new name, so jj does not touch the working copy
+    // (also with jj's own working copy). A redo brings it back.
+    let ws = Ws::new("product");
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    ws.ok(&ws.dir(), &["workspace", "rename", "ws2"]);
+    let err = stderr_of(&ws, &["undo", "--allow-cross-workspace"]);
+    assert!(err.contains("no longer exists"), "{err}");
+    assert_eq!(ws.state(), ("platform".to_string(), false));
+    ws.ok(&ws.dir(), &["redo"]);
+    ws.assert_shows("platform", false);
+}
+
+#[test]
+fn op_revert_of_a_switch_brings_back_the_old_layer() {
+    let ws = Ws::new("product");
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let switch = ws.op();
+    ws.ok(&ws.dir(), &["op", "revert", &switch]);
+    ws.assert_shows("product", false);
+    ws.assert_edits_map_as_product();
+}
+
+#[test]
+fn op_revert_of_an_unrelated_operation_keeps_the_layer() {
+    let ws = Ws::new("product");
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let first = ws.op();
+    ws.ok(&ws.mono(), &["new", "main", "-m", "unrelated"]);
+    let unrelated = ws.op();
+    ws.ok(&ws.dir(), &["op", "revert", &unrelated]);
+    ws.assert_shows("platform", false);
+    // A switch that a later switch replaced: the later one stays.
+    ws.ok(&ws.dir(), &["layer-switch", "core"]);
+    ws.ok(&ws.dir(), &["op", "revert", &first]);
+    ws.assert_shows("core", false);
+}
+
+#[test]
+fn op_restore_what_selects_the_layer() {
+    let ws = Ws::new("product");
+    let start = ws.op();
+    // A remote-tracking change, so that a restore of only that part
+    // writes an operation.
+    ws.ok(
+        &ws.dir(),
+        &["bookmark", "untrack", "main", "--remote", "origin"],
+    );
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let switch = ws.op();
+    ws.ok(
+        &ws.dir(),
+        &["op", "restore", "--what", "remote-tracking", &start],
+    );
+    assert_ne!(ws.op(), switch, "the restore wrote an operation");
+    ws.assert_shows("platform", false);
+    ws.ok(&ws.dir(), &["op", "restore", "--what", "repo", &start]);
+    ws.assert_shows("product", false);
+}
+
+#[test]
+fn op_revert_what_moves_the_layer_with_at() {
+    let ws = Ws::new("product");
+    let start = ws.op();
+    ws.ok(
+        &ws.dir(),
+        &["bookmark", "untrack", "main", "--remote", "origin"],
+    );
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let switched = commit_id(&ws, "@");
+    // This restore changes both parts: `@` (with the layer) and the
+    // tracking.
+    ws.ok(&ws.dir(), &["op", "restore", &start]);
+    let restore = ws.op();
+    ws.assert_shows("product", false);
+    // jj 0.48 puts back `@` also for `--what remote-tracking`: the merge
+    // of the operation's rewrites moves it. The layer moves with `@`.
+    ws.ok(
+        &ws.dir(),
+        &["op", "revert", "--what", "remote-tracking", &restore],
+    );
+    assert_eq!(commit_id(&ws, "@"), switched);
+    ws.assert_shows("platform", false);
+    ws.ok(&ws.dir(), &["undo"]);
+    ws.assert_shows("product", false);
+    ws.ok(&ws.dir(), &["op", "revert", "--what", "repo", &restore]);
+    assert_eq!(commit_id(&ws, "@"), switched);
+    ws.assert_shows("platform", false);
+}
+
+// The operation descriptions that the walk reads (src/op_desc.rs). A jj
+// bump that changes one fails this test.
+#[path = "../src/op_desc.rs"]
+mod op_desc;
+
+#[test]
+fn op_descriptions_match_jj() {
+    use op_desc::{OpDesc, PATTERNS, parse};
+    let ws = Ws::new("product");
+    let last = |ws: &Ws| {
+        ws.ok(
+            &ws.dir(),
+            &["op", "log", "--no-graph", "-n1", "-T", "description"],
+        )
+    };
+    let mut seen = Vec::new();
+    let mut check = |desc: &str, want: OpDesc| {
+        assert_eq!(parse(desc), want, "{desc:?}");
+        let (prefix, _) = PATTERNS.iter().find(|(p, _)| desc.starts_with(p)).unwrap();
+        seen.push(*prefix);
+    };
+
+    let log = ws.ok(
+        &ws.mono(),
+        &["op", "log", "--no-graph", "-T", "description ++ \"\\n\""],
+    );
+    let add = log
+        .lines()
+        .find(|l| l.starts_with("add workspace"))
+        .unwrap();
+    check(add, OpDesc::AddWorkspace("ws"));
+
+    let start = ws.op();
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let switch = ws.op();
+    ws.ok(&ws.dir(), &["undo"]);
+    check(&last(&ws), OpDesc::Undo(&start));
+    ws.ok(&ws.dir(), &["redo"]);
+    check(&last(&ws), OpDesc::Redo(&switch));
+    ws.ok(&ws.dir(), &["op", "restore", &start]);
+    check(&last(&ws), OpDesc::Restore(&start));
+    ws.ok(&ws.dir(), &["op", "revert", &switch]);
+    check(&last(&ws), OpDesc::Revert(&switch));
+    ws.ok(&ws.dir(), &["workspace", "rename", "ws2"]);
+    check(&last(&ws), OpDesc::Rename);
+
+    for (prefix, _) in PATTERNS {
+        assert!(seen.contains(&prefix), "no jj command checks {prefix:?}");
+    }
+}

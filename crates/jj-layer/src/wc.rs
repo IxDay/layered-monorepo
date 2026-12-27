@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{AsyncReadExt as _, StreamExt as _};
-use jj_lib::backend::{CopyId, FileId, MergedTreeValue, TreeId, TreeValue};
+use jj_lib::backend::{CommitId, CopyId, FileId, MergedTreeValue, TreeId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::default_backend_factories::default_backend_factories;
@@ -54,6 +54,7 @@ use layer::model::{
 use layer::remap::Remap;
 use layer::writeback::{Change, RepoChange, contrib_file, tree_path, write_back};
 
+use crate::op_desc::{self, OpDesc};
 use crate::par_checkout;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -93,6 +94,10 @@ struct LayerState {
     remap: bool,
     op: OperationId,
     workspace: WorkspaceNameBuf,
+    /// Former names of the workspace (`jj workspace rename`), oldest
+    /// first. The operation walk needs them: the attribute key holds the
+    /// name.
+    former: Vec<WorkspaceNameBuf>,
     tree: TreeRef,
     /// View of `tree`. It differs from jj's `tree_state` tree only at
     /// refused edits. `None` in a state file from before this field.
@@ -154,6 +159,9 @@ impl LayerState {
             self.op.hex(),
             self.workspace.as_str(),
         );
+        for name in &self.former {
+            text.push_str(&format!("former {}\n", name.as_str()));
+        }
         let mut put = |key: &str, (ids, labels): &TreeRef| {
             for id in ids.iter() {
                 text.push_str(&format!("{key} {}\n", id.hex()));
@@ -230,6 +238,10 @@ impl LayerState {
             remap,
             op: OperationId::try_from_hex(get("op")?).ok_or_else(|| bad("bad hex", "op"))?,
             workspace: get("workspace")?.into(),
+            former: kv
+                .get("former")
+                .map(|v| v.iter().map(|n| (*n).into()).collect())
+                .unwrap_or_default(),
             tree: tree("tree")?.ok_or_else(|| bad("missing", "tree"))?,
             view: tree("view")?,
             refused,
@@ -878,49 +890,57 @@ impl Selection {
     }
 }
 
-// Descriptions of the jj-cli operations that restore the view of an older
-// operation. jj-cli 0.48 keeps the target only in the description.
-const RESTORES: [&str; 3] = [
-    "undo: restore to operation ",
-    "redo: restore to operation ",
-    "restore to operation ",
-];
-const REVERT: &str = "revert operation ";
-
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// Finds the selection of one workspace at an operation, from the
-/// operation log. The rules follow how jj-cli makes each view:
+/// operation log. The rules follow how jj-cli makes each view (the
+/// descriptions are in `op_desc.rs`). The selection moves only with `@`:
+/// `jj layer-switch` always rewrites `@`.
 ///
 /// - An operation with the attribute: its value.
-/// - `undo`, `redo`, `op restore`: the selection at the restored
-///   operation. For `op restore`, only if it restored the commits (`--what
-///   repo`): its head commits equal those of the target.
-/// - `op revert <S>`: a 3-way merge. If the parent has the selection of
-///   `S`, the selection of the parent of `S`; else the selection of the
+/// - `undo`, `redo`: the selection at the restored operation.
+/// - `op restore`: the selection at the restored operation if it put back
+///   its `@` (`--what repo`), else at the parent (`--what
+///   remote-tracking`).
+/// - `op revert <S>`: if it put back the `@` of the parent of `S` (`--what
+///   repo`), a 3-way merge: if the parent has the selection of `S`, the
+///   selection of the parent of `S`; else the selection of the parent.
+///   Else (`--what remote-tracking`, or `@` changed after `S`): the
 ///   parent.
+/// - `workspace rename`: the parent, under the old name.
 /// - A merge of concurrent operations: the selection that differs from the
 ///   one at the common ancestor.
 /// - Any other operation: the selection at its parent.
+///
+/// The attribute key holds the workspace name, so the walk carries the
+/// name that the workspace has at each operation.
 ///
 /// `None`: the walk found no attribute (a workspace from before
 /// attributes, or an abandoned history).
 struct OpLayers {
     ops: Arc<dyn OpStore>,
-    workspace: WorkspaceNameBuf,
-    key: String,
-    /// Known selections. Seeded with the operation of the working copy.
-    known: HashMap<OperationId, Option<Selection>>,
+    /// The operation of the working copy and its selection.
+    seed: (OperationId, Selection),
+    /// Known selections, by operation and workspace name at it.
+    known: HashMap<(OperationId, WorkspaceNameBuf), Option<Selection>>,
+    /// Former names of the workspace, newest first: from `layer_state` and
+    /// from the renames that the walk went through.
+    former: Vec<WorkspaceNameBuf>,
 }
 
 impl OpLayers {
-    fn at(&mut self, id: OperationId) -> BoxFuture<'_, Result<Option<Selection>, BoxError>> {
+    fn at(
+        &mut self,
+        id: OperationId,
+        name: WorkspaceNameBuf,
+    ) -> BoxFuture<'_, Result<Option<Selection>, BoxError>> {
         Box::pin(async move {
-            if let Some(s) = self.known.get(&id) {
+            let key = (id, name);
+            if let Some(s) = self.known.get(&key) {
                 return Ok(s.clone());
             }
-            let s = self.walk(id.clone()).await?;
-            self.known.insert(id, s.clone());
+            let s = self.walk(key.0.clone(), key.1.clone()).await?;
+            self.known.insert(key, s.clone());
             Ok(s)
         })
     }
@@ -934,11 +954,24 @@ impl OpLayers {
         }
     }
 
+    async fn view(&self, id: &OperationId) -> Result<Option<op_store::View>, BoxError> {
+        Ok(match self.read(id).await? {
+            Some(op) => Some(self.ops.read_view(&op.view_id).await?),
+            None => None,
+        })
+    }
+
     /// A loop along single parents, so a long log does not recurse.
-    async fn walk(&mut self, mut id: OperationId) -> Result<Option<Selection>, BoxError> {
-        let created = format!("add workspace '{}'", self.workspace.as_symbol());
+    async fn walk(
+        &mut self,
+        mut id: OperationId,
+        mut name: WorkspaceNameBuf,
+    ) -> Result<Option<Selection>, BoxError> {
         loop {
-            if let Some(s) = self.known.get(&id) {
+            if id == self.seed.0 {
+                return Ok(Some(self.seed.1.clone()));
+            }
+            if let Some(s) = self.known.get(&(id.clone(), name.clone())) {
                 return Ok(s.clone());
             }
             if id == *self.ops.root_operation_id() {
@@ -947,73 +980,168 @@ impl OpLayers {
             let Some(op) = self.read(&id).await? else {
                 return Ok(None);
             };
-            if let Some(v) = op.metadata.attributes.get(&self.key) {
+            if let Some(v) = op.metadata.attributes.get(&selection_key(&name)) {
                 return Selection::from_attribute(v).map(Some);
             }
-            let desc = &op.metadata.description;
-            if let Some(target) = RESTORES
-                .iter()
-                .find_map(|p| desc.strip_prefix(p))
-                .and_then(OperationId::try_from_hex)
-                && (!desc.starts_with(RESTORES[2]) || self.same_heads(&op, &target).await?)
-            {
-                id = target;
-                continue;
-            }
-            if let Some(reverted) = desc
-                .strip_prefix(REVERT)
-                .and_then(OperationId::try_from_hex)
-                && let [parent] = op.parents.as_slice()
-            {
-                return self.revert(parent.clone(), reverted).await;
-            }
-            // Created before this workspace had an attribute.
-            if *desc == created {
-                return Ok(None);
+            let parent = match op.parents.as_slice() {
+                [p] => Some(p.clone()),
+                _ => None,
+            };
+            match op_desc::parse(&op.metadata.description) {
+                OpDesc::Undo(target) | OpDesc::Redo(target) => {
+                    if let Some(target) = OperationId::try_from_hex(target) {
+                        id = target;
+                        continue;
+                    }
+                }
+                OpDesc::Restore(target) => {
+                    if let (Some(target), Some(parent)) =
+                        (OperationId::try_from_hex(target), &parent)
+                    {
+                        id = if self.restored(&op, &target, &name).await? {
+                            target
+                        } else {
+                            parent.clone()
+                        };
+                        continue;
+                    }
+                }
+                OpDesc::Revert(reverted) => {
+                    if let (Some(reverted), Some(parent)) =
+                        (OperationId::try_from_hex(reverted), parent)
+                    {
+                        return self.revert(&op, parent, reverted, name).await;
+                    }
+                }
+                OpDesc::Rename => {
+                    if let Some(parent) = &parent
+                        && let Some(old) = self.renamed_from(&op, parent, &name).await?
+                    {
+                        if !self.former.contains(&old) {
+                            self.former.push(old.clone());
+                        }
+                        name = old;
+                    }
+                }
+                // Created before this workspace had an attribute.
+                OpDesc::AddWorkspace(symbol) => {
+                    if symbol == name.as_symbol().to_string() {
+                        return Ok(None);
+                    }
+                }
+                OpDesc::Other => {}
             }
             match op.parents.as_slice() {
                 [] => return Ok(None),
                 [parent] => id = parent.clone(),
-                parents => return self.merge(parents.to_vec()).await,
+                parents => return self.merge(parents.to_vec(), name).await,
             }
         }
     }
 
-    /// `op restore` changed the commits: its heads are the target's heads.
-    async fn same_heads(
+    /// `op restore` put back the `@` of the target (`--what repo`).
+    /// `--what remote-tracking` keeps the parent's.
+    async fn restored(
         &self,
         op: &op_store::Operation,
         target: &OperationId,
+        name: &WorkspaceName,
     ) -> Result<bool, BoxError> {
-        let Some(target) = self.read(target).await? else {
-            return Ok(false);
+        let now = self.ops.read_view(&op.view_id).await?;
+        let target = self.view(target).await?;
+        Ok(target.is_some()
+            && self.wc_commit(Some(&now), name) == self.wc_commit(target.as_ref(), name))
+    }
+
+    /// The old name, if `op` renamed workspace `name`: the name in the
+    /// parent's view with the same working-copy commit.
+    async fn renamed_from(
+        &self,
+        op: &op_store::Operation,
+        parent: &OperationId,
+        name: &WorkspaceName,
+    ) -> Result<Option<WorkspaceNameBuf>, BoxError> {
+        let now = self.ops.read_view(&op.view_id).await?;
+        let Some(before) = self.view(parent).await? else {
+            return Ok(None);
         };
-        let a = self.ops.read_view(&op.view_id).await?;
-        let b = self.ops.read_view(&target.view_id).await?;
-        Ok(a.head_ids == b.head_ids)
+        let Some(commit) = now.wc_commit_ids.get(name) else {
+            return Ok(None);
+        };
+        if before.wc_commit_ids.contains_key(name) {
+            return Ok(None);
+        }
+        Ok(before
+            .wc_commit_ids
+            .iter()
+            .find(|(n, c)| *c == commit && !now.wc_commit_ids.contains_key(*n))
+            .map(|(n, _)| n.clone()))
+    }
+
+    /// The name of workspace `name` in `view`: `name` if the view has it,
+    /// else the newest former name that the view has.
+    fn name_in(&self, view: Option<&op_store::View>, name: &WorkspaceName) -> WorkspaceNameBuf {
+        let has = |n: &WorkspaceName| view.is_some_and(|v| v.wc_commit_ids.contains_key(n));
+        if has(name) {
+            return name.to_owned();
+        }
+        self.former
+            .iter()
+            .find(|n| has(n))
+            .cloned()
+            .unwrap_or_else(|| name.to_owned())
+    }
+
+    /// The working-copy commit of workspace `name` in `view`.
+    fn wc_commit(&self, view: Option<&op_store::View>, name: &WorkspaceName) -> Option<CommitId> {
+        let name = self.name_in(view, name);
+        view?.wc_commit_ids.get(&name).cloned()
     }
 
     async fn revert(
         &mut self,
+        op: &op_store::Operation,
         parent: OperationId,
         reverted: OperationId,
+        name: WorkspaceNameBuf,
     ) -> Result<Option<Selection>, BoxError> {
-        let now = self.at(parent).await?;
-        let Some(op) = self.read(&reverted).await? else {
+        let view = self.ops.read_view(&op.view_id).await?;
+        let parent_view = self.view(&parent).await?;
+        let now = self.at(parent, name.clone()).await?;
+        let Some(reverted_op) = self.read(&reverted).await? else {
             return Ok(now);
         };
-        let at_reverted = self.at(reverted).await?;
-        let [before] = op.parents.as_slice() else {
+        let [before] = reverted_op.parents.as_slice() else {
             return Ok(now);
         };
-        let before = self.at(before.clone()).await?;
+        let reverted_view = self.ops.read_view(&reverted_op.view_id).await?;
+        let before_view = self.view(before).await?;
+        // The layer moves only with `@`: the revert put back the `@` of
+        // the parent of `S`. Not so with `--what remote-tracking`, or after
+        // an operation that changed `@` again.
+        let wc = self.wc_commit(Some(&view), &name);
+        if wc == self.wc_commit(parent_view.as_ref(), &name)
+            || wc != self.wc_commit(before_view.as_ref(), &name)
+        {
+            return Ok(now);
+        }
+        let name = self.name_in(Some(&reverted_view), &name);
+        let at_reverted = self.at(reverted, name.clone()).await?;
+        let name = self.name_in(before_view.as_ref(), &name);
+        let before = self.at(before.clone(), name).await?;
         Ok(if now == at_reverted { before } else { now })
     }
 
-    async fn merge(&mut self, parents: Vec<OperationId>) -> Result<Option<Selection>, BoxError> {
+    async fn merge(
+        &mut self,
+        parents: Vec<OperationId>,
+        name: WorkspaceNameBuf,
+    ) -> Result<Option<Selection>, BoxError> {
         let mut sides = Vec::new();
         for p in &parents {
-            sides.push(self.at(p.clone()).await?);
+            let view = self.view(p).await?;
+            let n = self.name_in(view.as_ref(), &name);
+            sides.push(self.at(p.clone(), n).await?);
         }
         if sides.iter().all(|s| *s == sides[0]) {
             return Ok(sides.swap_remove(0));
@@ -1031,7 +1159,11 @@ impl OpLayers {
             .await?
             .first()
         {
-            Some(op) => self.at(op.id().clone()).await?,
+            Some(op) => {
+                let view = self.view(op.id()).await?;
+                let n = self.name_in(view.as_ref(), &name);
+                self.at(op.id().clone(), n).await?
+            }
             None => None,
         };
         Ok(sides.iter().find(|s| **s != base).cloned().unwrap_or(base))
@@ -1165,11 +1297,11 @@ impl LayerWorkingCopy {
         )?);
         let mut walk = OpLayers {
             ops,
-            workspace: self.state.workspace.clone(),
-            key: selection_key(&self.state.workspace),
-            known: HashMap::from([(self.state.op.clone(), Some(self.selection()))]),
+            seed: (self.state.op.clone(), self.selection()),
+            known: HashMap::new(),
+            former: self.state.former.iter().rev().cloned().collect(),
         };
-        walk.at(op.clone()).await
+        walk.at(op.clone(), self.state.workspace.clone()).await
     }
 
     fn selection(&self) -> Selection {
@@ -1304,6 +1436,7 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
             remap: self.remap,
             op: operation_id,
             workspace: workspace_name,
+            former: Vec::new(),
             tree: tree_ref(&store.empty_merged_tree()),
             view: Some(tree_ref(&store.empty_merged_tree())),
             refused: BTreeMap::new(),
@@ -1731,7 +1864,9 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
     }
 
     fn rename_workspace(&mut self, new_name: WorkspaceNameBuf) {
-        self.wc.state.workspace = new_name;
+        let old = std::mem::replace(&mut self.wc.state.workspace, new_name);
+        self.wc.state.former.retain(|n| *n != old);
+        self.wc.state.former.push(old);
         self.dirty = true;
     }
 
