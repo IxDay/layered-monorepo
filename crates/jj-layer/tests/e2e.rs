@@ -1386,3 +1386,192 @@ fn refused_edit_does_not_land_after_jj_edit_to_a_wider_closure() {
     assert_eq!(fs::read_to_string(copy).unwrap(), "core=2\n");
     ws.assert_disk_is_view("product");
 }
+
+// `jj layer-switch` and the layer in the operation log (docs/jj.md §5,
+// item 4).
+
+impl Ws {
+    /// `layer` and `remap` lines of `layer_state` in the current workspace.
+    fn state(&self) -> (String, bool) {
+        let text = fs::read_to_string(self.dir().join(".jj/working_copy/layer_state")).unwrap();
+        let get = |k: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k} ")))
+                .unwrap()
+                .to_string()
+        };
+        (get("layer"), get("remap") == "true")
+    }
+
+    /// The current operation ID.
+    fn op(&self) -> String {
+        self.ok(
+            &self.dir(),
+            &["op", "log", "--no-graph", "-n1", "-T", "id ++ \"\\n\""],
+        )
+        .trim()
+        .to_string()
+    }
+
+    /// The disk shows `layer` and `layer_state` agrees.
+    fn assert_shows(&self, layer: &str, remap: bool) {
+        assert_eq!(self.state(), (layer.to_string(), remap));
+        if remap {
+            self.assert_disk_is_remapped_view(layer);
+        } else {
+            self.assert_disk_is_view(layer);
+        }
+    }
+
+    /// An edit of the product slot fill: `product` maps it to its
+    /// contribution, `platform` (core is read-only) refuses it.
+    fn assert_edits_map_as_product(&self) {
+        self.write("core/branding/logo.txt", "new logo");
+        assert_eq!(
+            self.summary(),
+            ["M product/.layer/tree/core/branding/logo.txt"]
+        );
+    }
+}
+
+#[test]
+fn layer_switch_and_undo_bring_back_the_old_layer() {
+    let ws = Ws::new("product");
+    let before = ws.id(&ws.dir(), "@");
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    ws.assert_shows("platform", false);
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "default logo");
+    // Same change, new commit: the operation changes the view.
+    assert_eq!(ws.id(&ws.dir(), "@"), before);
+    assert!(ws.summary().is_empty());
+    let attrs = ws.ok(
+        &ws.dir(),
+        &["op", "log", "--no-graph", "-n1", "-T", "attributes"],
+    );
+    assert!(attrs.contains("jj-layer:ws"), "{attrs}");
+    assert!(attrs.contains("remap=false layer=platform"), "{attrs}");
+    // core is read-only in the platform view.
+    ws.write("core/branding/logo.txt", "new logo");
+    assert!(stderr_of(&ws, &["status"]).contains("refused"));
+    ws.ok(&ws.dir(), &["layer-restore"]);
+
+    ws.ok(&ws.dir(), &["undo"]);
+    ws.assert_shows("product", false);
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "product logo");
+    ws.ok(&ws.dir(), &["redo"]);
+    ws.assert_shows("platform", false);
+    ws.ok(&ws.dir(), &["undo"]);
+    ws.assert_shows("product", false);
+    ws.assert_edits_map_as_product();
+}
+
+#[test]
+fn op_restore_brings_back_the_layer_of_the_operation() {
+    let ws = Ws::new("product");
+    let start = ws.op();
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let on_platform = ws.op();
+    ws.ok(&ws.dir(), &["layer-switch", "product", "--remap"]);
+    ws.assert_shows("product", true);
+    assert_eq!(ws.read("main.txt").unwrap(), "product main");
+
+    ws.ok(&ws.dir(), &["op", "restore", &on_platform]);
+    ws.assert_shows("platform", false);
+    ws.ok(&ws.dir(), &["op", "restore", &start]);
+    ws.assert_shows("product", false);
+    ws.assert_edits_map_as_product();
+}
+
+#[test]
+fn layer_switch_toggles_remap() {
+    let ws = Ws::new("product");
+    ws.ok(&ws.dir(), &["layer-switch", "product", "--remap"]);
+    ws.assert_shows("product", true);
+    assert!(!ws.dir().join("product").exists());
+    ws.write("main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    // No flag keeps the remap choice.
+    let err = stderr_of(&ws, &["layer-switch", "product"]);
+    assert!(err.contains("Nothing changed."), "{err}");
+    ws.ok(&ws.dir(), &["layer-switch", "product", "--no-remap"]);
+    ws.assert_shows("product", false);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "v2");
+    ws.ok(&ws.dir(), &["undo"]);
+    ws.assert_shows("product", true);
+}
+
+#[test]
+fn layer_switch_refusals() {
+    let ws = Ws::new("product");
+    let out = ws.jj(&ws.dir(), &["layer-switch", "nope"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown layer nope"), "{err}");
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    let out = ws.jj(&ws.dir(), &["layer-switch", "platform"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("refused edits"), "{err}");
+    assert_eq!(ws.state(), ("product".to_string(), false));
+}
+
+#[test]
+fn layers_of_two_workspaces_are_separate() {
+    let ws = Ws::new("product");
+    ws.ok(&ws.mono(), &["layer-add", "../ws2", "platform"]);
+    ws.name.set("ws2");
+    ws.ok(&ws.dir(), &["new", "main"]);
+    ws.assert_shows("platform", false);
+    let before_switch = ws.op();
+
+    // A switch and its undo in ws do not touch ws2, and the reverse.
+    ws.name.set("ws");
+    ws.ok(&ws.dir(), &["layer-switch", "core"]);
+    ws.assert_shows("core", false);
+    ws.name.set("ws2");
+    assert!(ws.summary().is_empty());
+    ws.assert_shows("platform", false);
+    ws.name.set("ws");
+    ws.ok(&ws.dir(), &["undo"]);
+    ws.assert_shows("product", false);
+    ws.name.set("ws2");
+    ws.write("platform/server.txt", "v2");
+    assert_eq!(ws.summary(), ["M platform/server.txt"]);
+    ws.ok(&ws.dir(), &["layer-switch", "platform/web"]);
+    ws.assert_shows("platform/web", false);
+    ws.name.set("ws");
+    assert!(ws.summary().is_empty());
+    ws.assert_shows("product", false);
+
+    // An `op restore` in ws2 restores the layer of ws too. ws picks it up
+    // at its next command.
+    ws.name.set("ws");
+    ws.ok(&ws.dir(), &["layer-switch", "core"]);
+    ws.name.set("ws2");
+    ws.ok(&ws.dir(), &["op", "restore", &before_switch]);
+    ws.assert_shows("platform", false);
+    ws.name.set("ws");
+    assert!(ws.summary().is_empty());
+    ws.assert_shows("product", false);
+}
+
+#[test]
+fn concurrent_operation_keeps_the_switched_layer() {
+    let ws = Ws::new("product");
+    let start = ws.op();
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    // A sibling of the switch: the next command merges the two.
+    ws.ok(
+        &ws.mono(),
+        &["--at-op", &start, "new", "main", "-m", "concurrent"],
+    );
+    assert!(ws.summary().is_empty());
+    let parents = ws.ok(
+        &ws.dir(),
+        &["op", "log", "--no-graph", "-n1", "-T", "parents.len()"],
+    );
+    assert_eq!(parents.trim(), "2", "the head is a merge");
+    ws.assert_shows("platform", false);
+    ws.ok(&ws.dir(), &["layer-switch", "product"]);
+    ws.assert_shows("product", false);
+}

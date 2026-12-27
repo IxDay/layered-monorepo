@@ -26,6 +26,7 @@ use futures::{AsyncReadExt as _, StreamExt as _};
 use jj_lib::backend::{CopyId, FileId, MergedTreeValue, TreeId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
+use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::local_working_copy::{TreeState, TreeStateSettings};
 use jj_lib::lock::FileLock;
 use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
@@ -33,15 +34,19 @@ use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::op_store::OperationId;
+use jj_lib::op_store::{self, OpStore, OpStoreError, OperationId, RootOperationData};
+use jj_lib::op_walk::closest_common_ancestors;
+use jj_lib::operation::Operation;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
+use jj_lib::transaction::Transaction;
 use jj_lib::working_copy::{
     CheckoutError, CheckoutStats, LockedWorkingCopy, ResetError, SnapshotError, SnapshotOptions,
     SnapshotStats, UntrackedReason, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
 };
+use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, WorkspaceLoaderFactory as _};
 use layer::model::{
     Blobs, ContribToml, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, is_reserved, layer_file_id,
     prefix,
@@ -830,11 +835,215 @@ fn same(a: &MergedTree, b: &MergedTree) -> bool {
     a.tree_ids_and_labels() == b.tree_ids_and_labels()
 }
 
+/// What a workspace shows: a layer, remapped or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub layer: String,
+    pub remap: bool,
+}
+
+/// The operation attribute that records the selection of a workspace. Each
+/// operation that changes it (`jj layer-add`, `jj layer-switch`) sets it.
+/// One key per workspace, so workspaces do not share a selection.
+fn selection_key(workspace: &WorkspaceName) -> String {
+    format!("jj-layer:{}", workspace.as_str())
+}
+
+/// Record that `workspace` shows `s` from the operation of `tx` on.
+pub fn record_selection(tx: &mut Transaction, workspace: &WorkspaceName, s: &Selection) {
+    tx.set_attribute(selection_key(workspace), s.to_attribute());
+}
+
+impl Selection {
+    /// The attribute value: `remap=<bool> layer=<id>`.
+    fn to_attribute(&self) -> String {
+        format!("remap={} layer={}", self.remap, self.layer)
+    }
+
+    fn from_attribute(value: &str) -> Result<Self, BoxError> {
+        let bad = || other(format!("bad jj-layer operation attribute: {value:?}"));
+        let (remap, layer) = value
+            .strip_prefix("remap=")
+            .and_then(|v| v.split_once(" layer="))
+            .ok_or_else(bad)?;
+        let remap = match remap {
+            "true" => true,
+            "false" => false,
+            _ => return Err(bad()),
+        };
+        Ok(Self {
+            layer: layer.to_string(),
+            remap,
+        })
+    }
+}
+
+// Descriptions of the jj-cli operations that restore the view of an older
+// operation. jj-cli 0.48 keeps the target only in the description.
+const RESTORES: [&str; 3] = [
+    "undo: restore to operation ",
+    "redo: restore to operation ",
+    "restore to operation ",
+];
+const REVERT: &str = "revert operation ";
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Finds the selection of one workspace at an operation, from the
+/// operation log. The rules follow how jj-cli makes each view:
+///
+/// - An operation with the attribute: its value.
+/// - `undo`, `redo`, `op restore`: the selection at the restored
+///   operation. For `op restore`, only if it restored the commits (`--what
+///   repo`): its head commits equal those of the target.
+/// - `op revert <S>`: a 3-way merge. If the parent has the selection of
+///   `S`, the selection of the parent of `S`; else the selection of the
+///   parent.
+/// - A merge of concurrent operations: the selection that differs from the
+///   one at the common ancestor.
+/// - Any other operation: the selection at its parent.
+///
+/// `None`: the walk found no attribute (a workspace from before
+/// attributes, or an abandoned history).
+struct OpLayers {
+    ops: Arc<dyn OpStore>,
+    workspace: WorkspaceNameBuf,
+    key: String,
+    /// Known selections. Seeded with the operation of the working copy.
+    known: HashMap<OperationId, Option<Selection>>,
+}
+
+impl OpLayers {
+    fn at(&mut self, id: OperationId) -> BoxFuture<'_, Result<Option<Selection>, BoxError>> {
+        Box::pin(async move {
+            if let Some(s) = self.known.get(&id) {
+                return Ok(s.clone());
+            }
+            let s = self.walk(id.clone()).await?;
+            self.known.insert(id, s.clone());
+            Ok(s)
+        })
+    }
+
+    async fn read(&self, id: &OperationId) -> Result<Option<op_store::Operation>, BoxError> {
+        match self.ops.read_operation(id).await {
+            Ok(op) => Ok(Some(op)),
+            // `jj op abandon` removed it: no answer from this side.
+            Err(OpStoreError::ObjectNotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A loop along single parents, so a long log does not recurse.
+    async fn walk(&mut self, mut id: OperationId) -> Result<Option<Selection>, BoxError> {
+        let created = format!("add workspace '{}'", self.workspace.as_symbol());
+        loop {
+            if let Some(s) = self.known.get(&id) {
+                return Ok(s.clone());
+            }
+            if id == *self.ops.root_operation_id() {
+                return Ok(None);
+            }
+            let Some(op) = self.read(&id).await? else {
+                return Ok(None);
+            };
+            if let Some(v) = op.metadata.attributes.get(&self.key) {
+                return Selection::from_attribute(v).map(Some);
+            }
+            let desc = &op.metadata.description;
+            if let Some(target) = RESTORES
+                .iter()
+                .find_map(|p| desc.strip_prefix(p))
+                .and_then(OperationId::try_from_hex)
+                && (!desc.starts_with(RESTORES[2]) || self.same_heads(&op, &target).await?)
+            {
+                id = target;
+                continue;
+            }
+            if let Some(reverted) = desc
+                .strip_prefix(REVERT)
+                .and_then(OperationId::try_from_hex)
+                && let [parent] = op.parents.as_slice()
+            {
+                return self.revert(parent.clone(), reverted).await;
+            }
+            // Created before this workspace had an attribute.
+            if *desc == created {
+                return Ok(None);
+            }
+            match op.parents.as_slice() {
+                [] => return Ok(None),
+                [parent] => id = parent.clone(),
+                parents => return self.merge(parents.to_vec()).await,
+            }
+        }
+    }
+
+    /// `op restore` changed the commits: its heads are the target's heads.
+    async fn same_heads(
+        &self,
+        op: &op_store::Operation,
+        target: &OperationId,
+    ) -> Result<bool, BoxError> {
+        let Some(target) = self.read(target).await? else {
+            return Ok(false);
+        };
+        let a = self.ops.read_view(&op.view_id).await?;
+        let b = self.ops.read_view(&target.view_id).await?;
+        Ok(a.head_ids == b.head_ids)
+    }
+
+    async fn revert(
+        &mut self,
+        parent: OperationId,
+        reverted: OperationId,
+    ) -> Result<Option<Selection>, BoxError> {
+        let now = self.at(parent).await?;
+        let Some(op) = self.read(&reverted).await? else {
+            return Ok(now);
+        };
+        let at_reverted = self.at(reverted).await?;
+        let [before] = op.parents.as_slice() else {
+            return Ok(now);
+        };
+        let before = self.at(before.clone()).await?;
+        Ok(if now == at_reverted { before } else { now })
+    }
+
+    async fn merge(&mut self, parents: Vec<OperationId>) -> Result<Option<Selection>, BoxError> {
+        let mut sides = Vec::new();
+        for p in &parents {
+            sides.push(self.at(p.clone()).await?);
+        }
+        if sides.iter().all(|s| *s == sides[0]) {
+            return Ok(sides.swap_remove(0));
+        }
+        let mut heads = Vec::new();
+        for p in &parents {
+            if let Some(data) = self.read(p).await? {
+                heads.push(Operation::new(self.ops.clone(), p.clone(), data));
+            }
+        }
+        let (first, rest) = heads
+            .split_first()
+            .ok_or_else(|| other("no merge parents"))?;
+        let base = match closest_common_ancestors([first.clone()], rest.iter().cloned())
+            .await?
+            .first()
+        {
+            Some(op) => self.at(op.id().clone()).await?,
+            None => None,
+        };
+        Ok(sides.iter().find(|s| **s != base).cloned().unwrap_or(base))
+    }
+}
+
 pub struct LayerWorkingCopy {
     store: Arc<Store>,
     wc_path: PathBuf,
     state_path: PathBuf,
-    settings: TreeStateSettings,
+    /// To read the operation log in `finish`.
+    user_settings: UserSettings,
     state: LayerState,
     repo_tree: MergedTree,
     /// View of `repo_tree`. The disk can differ at refused edits.
@@ -921,25 +1130,62 @@ impl LayerWorkingCopy {
     ) -> Result<T, WorkingCopyStateError> {
         let _lock = FileLock::lock(self.state_path.join("working_copy.lock"))
             .map_err(|e| err("lock working copy", e))?;
-        let wc = Self::open(
-            self.store.clone(),
-            self.wc_path.clone(),
-            self.state_path.clone(),
-            self.settings.clone(),
-        )?;
+        let wc = self.reopen()?;
         Ok(f(&wc))
     }
 
-    fn settings(s: &UserSettings) -> Result<TreeStateSettings, WorkingCopyStateError> {
-        TreeStateSettings::try_from_user_settings(s).map_err(|e| err("tree state settings", e))
+    /// Read the state files again.
+    fn reopen(&self) -> Result<Self, WorkingCopyStateError> {
+        Self::open(
+            self.store.clone(),
+            self.wc_path.clone(),
+            self.state_path.clone(),
+            &self.user_settings,
+        )
+    }
+
+    /// The layer and remap of this workspace at operation `op`, from the
+    /// operation log (`OpLayers`). `None`: no operation sets them.
+    async fn selection_at(&self, op: &OperationId) -> Result<Option<Selection>, BoxError> {
+        if *op == self.state.op {
+            return Ok(Some(self.selection()));
+        }
+        let repo_path = DefaultWorkspaceLoaderFactory
+            .create(&self.wc_path)?
+            .repo_path()
+            .to_owned();
+        let root = RootOperationData {
+            root_commit_id: self.store.root_commit_id().clone(),
+        };
+        let ops: Arc<dyn OpStore> = Arc::from(default_backend_factories().load_op_store(
+            &self.user_settings,
+            &repo_path.join("op_store"),
+            root,
+        )?);
+        let mut walk = OpLayers {
+            ops,
+            workspace: self.state.workspace.clone(),
+            key: selection_key(&self.state.workspace),
+            known: HashMap::from([(self.state.op.clone(), Some(self.selection()))]),
+        };
+        walk.at(op.clone()).await
+    }
+
+    fn selection(&self) -> Selection {
+        Selection {
+            layer: self.state.layer.clone(),
+            remap: self.state.remap,
+        }
     }
 
     fn open(
         store: Arc<Store>,
         wc_path: PathBuf,
         state_path: PathBuf,
-        settings: TreeStateSettings,
+        user_settings: &UserSettings,
     ) -> Result<Self, WorkingCopyStateError> {
+        let settings = TreeStateSettings::try_from_user_settings(user_settings)
+            .map_err(|e| err("tree state settings", e))?;
         let state = LayerState::load(&state_path)?;
         let tree_state = TreeState::load(
             store.clone(),
@@ -957,7 +1203,7 @@ impl LayerWorkingCopy {
             store,
             wc_path,
             state_path,
-            settings,
+            user_settings: user_settings.clone(),
             state,
             repo_tree,
             view,
@@ -992,12 +1238,7 @@ impl WorkingCopy for LayerWorkingCopy {
         let lock = FileLock::lock(self.state_path.join("working_copy.lock"))
             .map_err(|e| err("lock working copy", e))?;
         // Re-read the state after taking the lock.
-        let wc = Self::open(
-            self.store.clone(),
-            self.wc_path.clone(),
-            self.state_path.clone(),
-            self.settings.clone(),
-        )?;
+        let wc = self.reopen()?;
         Ok(Box::new(LockedLayerWorkingCopy {
             old_op: wc.state.op.clone(),
             old_tree: wc.repo_tree.clone(),
@@ -1047,12 +1288,13 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
             .layer
             .clone()
             .ok_or_else(|| err("init layer working copy", other("no layer given")))?;
-        let settings = LayerWorkingCopy::settings(settings)?;
+        let tree_settings = TreeStateSettings::try_from_user_settings(settings)
+            .map_err(|e| err("tree state settings", e))?;
         TreeState::init(
             store.clone(),
             working_copy_path.clone(),
             state_path.clone(),
-            &settings,
+            &tree_settings,
         )
         .map_err(|e| err("init tree state", e))?;
         LayerState {
@@ -1080,7 +1322,6 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
         state_path: PathBuf,
         settings: &UserSettings,
     ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
-        let settings = LayerWorkingCopy::settings(settings)?;
         Ok(Box::new(LayerWorkingCopy::open(
             store,
             working_copy_path,
@@ -1293,6 +1534,19 @@ impl LockedLayerWorkingCopy {
             refused,
             kept,
         })
+    }
+
+    /// Show `s` for the repo tree: `finish` writes the new view to disk.
+    /// Refused edits are saved first, as a check-out does.
+    async fn switch(&mut self, s: Selection) -> Result<(), BoxError> {
+        let view = view_tree(&self.wc.repo_tree, &s.layer, s.remap).await?;
+        self.wc.save_refused(&EverythingMatcher).await?;
+        self.wc.state.layer = s.layer;
+        self.wc.state.remap = s.remap;
+        self.pending_view = Some(view.clone());
+        let tree = self.wc.repo_tree.clone();
+        self.set_trees(tree, view);
+        Ok(())
     }
 
     /// Set the repo tree and its view tree.
@@ -1520,6 +1774,22 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         mut self: Box<Self>,
         operation_id: OperationId,
     ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
+        // The selection lives in the operation log: `layer_state` caches
+        // the selection at its operation. jj gives the operation only here,
+        // so a change (`jj layer-switch`, `jj undo` of it, `jj op restore`)
+        // shows on disk here.
+        let selection = self
+            .wc
+            .selection_at(&operation_id)
+            .await
+            .map_err(|e| err("read the layer from the operation log", e))?;
+        if let Some(s) = selection
+            && s != self.wc.selection()
+        {
+            self.switch(s)
+                .await
+                .map_err(|e| err("switch the layer", e))?;
+        }
         if let Some(view) = self.pending_view.take() {
             self.wc
                 .tree_state

@@ -13,7 +13,7 @@ use jj_cli::ui::Ui;
 use jj_lib::workspace::{WorkingCopyFactories, Workspace};
 use layer::explicit::Op;
 
-use wc::{LayerWorkingCopy, LayerWorkingCopyFactory};
+use wc::{LayerWorkingCopy, LayerWorkingCopyFactory, Selection};
 
 // The variant names give the `layer-*` command names.
 #[allow(clippy::enum_variant_names)]
@@ -37,6 +37,22 @@ enum LayerCommand {
         /// or is on another volume
         #[arg(long, value_name = "WORKSPACE")]
         from: Option<String>,
+    },
+    /// Show another layer in this workspace, or toggle the remapped view
+    ///
+    /// One operation records the layer in the operation log and rewrites
+    /// `@` with the same content, so `jj undo` and `jj op restore` bring
+    /// back the previous layer. Refused if the workspace has refused edits.
+    LayerSwitch {
+        /// Layer ID, for example `platform`
+        layer: String,
+        /// Show the remapped view (spec §4.6). Default: keep the current
+        /// choice
+        #[arg(long, overrides_with = "no_remap")]
+        remap: bool,
+        /// Show the view at real paths
+        #[arg(long)]
+        no_remap: bool,
     },
     /// Copy a lower file into the current layer as an override (or slot
     /// fill), in the working-copy commit
@@ -85,6 +101,18 @@ async fn run(ui: &mut Ui, command: &CommandHelper, cmd: LayerCommand) -> Result<
             remap,
             from,
         } => layer_add(ui, command, destination, layer, remap, from).await,
+        LayerCommand::LayerSwitch {
+            layer,
+            remap,
+            no_remap,
+        } => {
+            let remap = match (remap, no_remap) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            cmd::switch(ui, command, layer, remap).await
+        }
         LayerCommand::LayerOverride { path } => {
             cmd::explicit(ui, command, &path, Op::Override).await
         }
@@ -137,18 +165,29 @@ async fn layer_add(
     }
     std::fs::create_dir_all(&dest)?;
     let factory = LayerWorkingCopyFactory {
-        layer: Some(layer),
+        layer: Some(layer.clone()),
         remap,
     };
-    Workspace::init_workspace_with_existing_repo(
+    let (mut ws, repo) = Workspace::init_workspace_with_existing_repo(
         &dest,
         old.repo_path(),
         old.repo(),
         &factory,
-        name.into(),
+        name.clone().into(),
         Some(old.workspace_name()),
     )
     .await?;
+    // jj-lib commits the "add workspace" operation itself, so the layer
+    // goes in an operation of its own.
+    let mut tx = repo.start_transaction();
+    tx.set_workspace_name(old.workspace_name());
+    wc::record_selection(&mut tx, ws.workspace_name(), &Selection { layer, remap });
+    let repo = tx
+        .commit(format!("layer-add: workspace {name}"))
+        .await
+        .map_err(|e| user_error(e.to_string()))?;
+    let locked = ws.start_working_copy_mutation().await?;
+    locked.finish(repo.op_id().clone()).await?;
     writeln!(ui.status(), "Created layer workspace in {}", dest.display())?;
     Ok(())
 }
