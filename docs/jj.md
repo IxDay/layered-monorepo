@@ -155,7 +155,8 @@ M platform/.layer/tree/core/config.yaml
 - State: jj's `tree_state` file (view tree and file stats) plus our
   `layer_state` file (layer ID, remap flag, operation ID, workspace name,
   repo tree ID, view tree ID) in `.jj/working_copy/`. A state file without
-  the remap line (from before remap) loads as no remap.
+  the remap line (from before remap) loads as no remap. The layer and
+  remap lines are a cache of the operation log (§5, item 4).
 
 jj API surface used:
 
@@ -309,11 +310,82 @@ jj API surface used:
    overrides the path (for example `core/config.yaml`, overridden by
    `platform`), the new override of `product` starts from the `core`
    content.
-4. **The layer is not in the operation log.** It is in `layer_state`, so a
-   layer switch is not undoable. Sparse patterns v2 (patterns in the View)
-   is not in jj 0.48.0. The `WorkingCopy` trait has no hook to store data
-   in the View. This is the only item that needs a change in jj. Draft
-   request: `docs/jj-upstream.md` §1.
+4. **The layer in the operation log: DONE (2026-12-27), no jj change.**
+   Before, the layer was only in `layer_state`, so a layer switch needed
+   a new workspace and was not undoable. Now the operation log holds the
+   layer, in operation attributes (jj 0.48 `OperationMetadata.attributes`,
+   `Transaction::set_attribute`), and `layer_state` is a cache.
+   - **Record.** Each operation that sets the layer of a workspace has
+     the attribute `jj-layer:<workspace>` = `remap=<bool> layer=<id>`.
+     One key per workspace, so workspaces do not share a layer.
+     `jj layer-add` and `jj layer-add --from` record it in an operation
+     after "add workspace" (jj-lib commits that operation itself).
+     `jj op log -T attributes` shows it.
+   - **`jj layer-switch <layer> [--remap|--no-remap]`.** One operation
+     sets the attribute and rewrites `@` with the same tree (new commit
+     ID, same change ID). The rewrite is necessary: an operation must
+     change the View, else `jj undo` of it prints "Nothing changed" and
+     writes no operation. Then the command checks out `@` and calls
+     `finish` at the new operation, as jj-cli does after a transaction.
+     No flag keeps the current remap choice. Refusals, before the
+     operation: refused edits (run `jj layer-restore`), an unknown layer,
+     a remap collision or a metadata conflict in `@`. Local changes are
+     no problem: the snapshot puts them in `@`, and the switch keeps `@`.
+   - **Read.** jj gives a working copy its operation only in
+     `LockedWorkingCopy::finish(operation_id)`. jj-cli calls `finish`
+     after every operation in the workspace: after a transaction (also
+     `jj undo`, `jj redo`, `jj op restore`, `jj op revert`, after their
+     `check_out`), after a snapshot, and in `jj workspace update-stale`.
+     There, if the operation is not the cached one, the working copy
+     opens the op store (`.jj/repo/op_store`, through jj-lib's default
+     factories) and finds the layer at that operation. If it differs from
+     the cache, it builds the view of the new layer, saves refused edits
+     (as a check-out does), writes the view to disk and updates
+     `layer_state`.
+   - **Walk rules** (`OpLayers` in `crates/jj-layer/src/wc.rs`). They
+     follow how jj-cli builds each View:
+     - an operation with the attribute: its value;
+     - `undo: restore to operation X`, `redo: restore to operation X`,
+       `restore to operation X`: the layer at X. jj-cli 0.48 keeps X only
+       in the description. For `jj op restore`, only if it restored the
+       commits (its head commits equal those of X), because
+       `--what remote-tracking` keeps the commits;
+     - `revert operation S`: a 3-way merge. If the parent has the layer
+       of S, the layer before S; else the layer of the parent (no e2e
+       test yet);
+     - a merge of concurrent operations: the side that differs from the
+       common ancestor;
+     - other operations: the parent. The walk stops at the cached
+       operation, at "add workspace '<name>'", at the root, or at an
+       abandoned operation. With no attribute found, the cache stays (a
+       workspace from before this change).
+   - **Result.** `jj layer-switch B` then `jj undo` shows the view of A on
+     disk, `layer_state` says A, and the next snapshot maps edits with
+     A's rules. `jj redo`, `jj op restore <op>` and an `op restore` from
+     another workspace work too.
+   - **Limits.**
+     - A change of the layer by an operation in another workspace (for
+       example `jj op restore` there) shows at the next command in this
+       workspace, in `finish`. That command snapshots first, with the old
+       layer, so edits made before it map with the old rules.
+     - The attribute key uses the workspace name. After
+       `jj workspace rename`, the walk finds no attribute for the new
+       name and keeps the cache; undo across the rename does not restore
+       the layer.
+     - `jj op restore --what remote-tracking` to an operation with the
+       same head commits counts as a full restore. `jj op revert --what`
+       is not checked.
+     - jj-cli could change its descriptions of undo, redo, restore and
+       revert. The pins of jj-cli (`=0.48.0`) and the tests catch that.
+     - A walk after an undo can read many operations of a workspace
+       that never switched: it stops only at an attribute or at "add
+       workspace". Each read is one small file.
+   Tests: `crates/jj-layer/tests/e2e.rs`
+   (`layer_switch_and_undo_bring_back_the_old_layer`,
+   `op_restore_brings_back_the_layer_of_the_operation`,
+   `layer_switch_toggles_remap`, `layer_switch_refusals`,
+   `layers_of_two_workspaces_are_separate`,
+   `concurrent_operation_keeps_the_switched_layer`).
 5. **Cost: DONE (2026-12-26) for daily work.** A snapshot with edits and
    a switch between commits now cost O(edits) in the layer code: they
    patch the view tree at the changed paths (§7.5). At 1M files they
@@ -357,8 +429,9 @@ jj API surface used:
    - **Limits.** jj commands that show commits (`jj diff`, `jj status`,
      `jj file show`, `jj log <path>`, `jj layer-log`) use repo paths: the
      commit is the full repo. A path argument of such a command is a repo
-     path (use `root-file:product/main.txt`), not a view path. The remap
-     cannot change after `layer-add`; make a new workspace instead.
+     path (use `root-file:product/main.txt`), not a view path. To change
+     the remap, run `jj layer-switch <layer> --remap` or `--no-remap`
+     (item 4).
    Tests: `tests/remap.rs` (7 tests), `tests/model.rs`
    (`josh_filter_remap_*`), `crates/jj-layer/tests/e2e.rs`
    (`remap_add_shows_own_files_at_the_root`,
@@ -407,9 +480,10 @@ jj API surface used:
 - Ask jj maintainers for a "refused path" reason in `UntrackedReason`
   with a message, so jj-cli prints the warning itself (limit 1). This is
   a nice-to-have: the current warning works with jj 0.48.
-- Talk to jj maintainers about sparse patterns v2 (limit 4). A layer
-  working copy is a concrete user of a per-workspace projection stored in
-  the View, with path remapping.
+- ~~Put the layer in the operation log (limit 4)~~ done 2026-12-27 with
+  operation attributes, no jj change. Sparse patterns v2 is still the
+  cleaner home: a per-workspace value in the View needs no description
+  parsing and no rewrite of `@` (`docs/jj-upstream.md` §1).
 - Josh (Phase 2) stays the answer for plain Git clients and model A. For
   model B, jj is the better base: the view is computed per commit, so no
   stored filter and no data loss.
