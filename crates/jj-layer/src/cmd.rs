@@ -43,15 +43,42 @@ pub(crate) fn user(e: impl ToString) -> CommandError {
 /// Repo view path of a view path argument (relative to the current
 /// directory), a file or a directory. `dir_to_repo` maps a file as
 /// `to_repo` does, and refuses a directory that would select paths shown
-/// outside it, as `layer rebase` does in a Git working tree.
+/// outside it, as `layer rebase` does in a Git working tree. The root of
+/// the view is no single path: an error.
 fn repo_path_arg(
     ws: &WorkspaceCommandHelper,
     map: &Remap,
     path: &str,
 ) -> Result<String, CommandError> {
     let view = ws.parse_file_path(path)?;
+    if view.is_root() {
+        return Err(user(format!(
+            "{path} is the root of the view, not a file: name a file"
+        )));
+    }
     map.dir_to_repo(view.as_internal_file_string())
         .map_err(user)
+}
+
+/// Repo view paths of view path arguments, as `repo_path_arg` maps them.
+/// The root of the view means the whole view (all layers of the closure):
+/// `None`, the same as no path. A remapped root is not the own directory
+/// of the layer.
+fn repo_path_args(
+    ws: &WorkspaceCommandHelper,
+    map: &Remap,
+    paths: &[String],
+) -> Result<Option<Vec<String>>, CommandError> {
+    for p in paths {
+        if ws.parse_file_path(p)?.is_root() {
+            return Ok(None);
+        }
+    }
+    paths
+        .iter()
+        .map(|p| repo_path_arg(ws, map, p))
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 /// The layer working copy of the workspace.
@@ -179,17 +206,14 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
     }
     let (mut args, at, revs, paths, print) = split_log_args(command.string_args())?;
     let closure = repo.closure_fileset(&layer);
-    let files = if paths.is_empty() {
-        format!("files({closure})")
-    } else {
-        // View paths: their repo view paths in the tree of `@`.
-        let map = path_map(&repo, &layer, remap).map_err(user)?;
-        let targets = paths
-            .iter()
-            .map(|p| repo_path_arg(&ws, &map, p))
-            .collect::<Result<Vec<_>, _>>()?;
-        let fileset = repo.target_fileset(&layer, &targets);
-        format!("files(({closure}) & ({fileset}))")
+    // View paths: their repo view paths in the tree of `@`.
+    let map = path_map(&repo, &layer, remap).map_err(user)?;
+    let files = match repo_path_args(&ws, &map, &paths)? {
+        Some(targets) if !targets.is_empty() => {
+            let fileset = repo.target_fileset(&layer, &targets);
+            format!("files(({closure}) & ({fileset}))")
+        }
+        _ => format!("files({closure})"),
     };
 
     let revset = if revs.is_empty() {
@@ -449,15 +473,7 @@ pub async fn rebase(
     }
     check_metadata(&repo, &rt, &layer).map_err(user)?;
     let map = path_map(&repo, &layer, remap).map_err(user)?;
-    let mut targets = Vec::new();
-    for p in paths {
-        // The root of the view holds all contributions.
-        if ws.parse_file_path(p)?.is_root() {
-            targets.clear();
-            break;
-        }
-        targets.push(repo_path_arg(&ws, &map, p)?);
-    }
+    let targets = repo_path_args(&ws, &map, paths)?.unwrap_or_default();
     let plan = rebase::plan(&repo, &layer, &targets, accept).map_err(user)?;
     for d in &plan.skipped {
         writeln!(ui.warning_default(), "{d}")?;
