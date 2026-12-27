@@ -76,6 +76,58 @@ impl Git {
         Ok(files)
     }
 
+    /// The `LAYER.toml` blobs of the tree at `rev` (with ones under
+    /// `.layer/`, which `layer_file_id` drops). Git filters the tree walk,
+    /// so a 1M-file tree costs a few hundred lines of output, not 1M.
+    pub fn layer_files(&self, rev: &str) -> Result<BTreeMap<String, Oid>> {
+        let empty = self.run(&["hash-object", "-t", "tree", "/dev/null"])?;
+        let empty = std::str::from_utf8(&empty)?.trim();
+        let mut cmd = self.cmd();
+        for var in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            cmd.env_remove(var);
+        }
+        let args = [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            empty,
+            rev,
+            "--",
+            ":(glob)LAYER.toml",
+            ":(glob)**/LAYER.toml",
+        ];
+        let out = cmd.args(args).output().context("run git")?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        // `-z` raw output: `:<mode> <mode> <oid> <oid> A` NUL `<path>` NUL.
+        let mut files = BTreeMap::new();
+        let mut fields = out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty());
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            let meta = std::str::from_utf8(meta).context("bad diff-tree line")?;
+            let path = std::str::from_utf8(path).context("non-UTF-8 path")?;
+            let parts: Vec<&str> = meta.split(' ').collect();
+            let [_, mode, _, oid, _] = parts[..] else {
+                bail!("bad diff-tree line {meta:?}");
+            };
+            // Blobs only, as `ls_tree`: skip a submodule (160000).
+            if mode != "160000" {
+                files.insert(path.to_string(), oid.to_string());
+            }
+        }
+        Ok(files)
+    }
+
     /// Paths staged for commit (added, changed or deleted).
     pub fn staged_paths(&self) -> Result<Vec<String>> {
         let out = self.run(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;

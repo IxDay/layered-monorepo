@@ -319,7 +319,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(exit(diags.iter().any(|d| d.is_error())))
         }
         Cmd::Acl { names, url, ids } => {
-            let (repo, _) = load(&git, &cli.rev, false)?;
+            // The model A filter needs only the layer configs: load the
+            // `LAYER.toml` files, not the full file list.
+            let repo = Repo::load(git.layer_files(&cli.rev)?, &mut git.cat_file()?)?;
             let names = name_set(&names);
             for id in repo.readable_layers(&names) {
                 let filter = repo.josh_filter(id, false, false, &mut Vec::new())?;

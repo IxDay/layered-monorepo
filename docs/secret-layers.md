@@ -385,7 +385,7 @@ What was built:
 |---|---|
 | `readers` in `LAYER.toml`; rule 8 and E11 | spec §2, §5; `src/model.rs`; `tests/model.rs` (`e11_*`, `nested_layer_of_a_secret_layer_is_secret`, `readable_layers_need_a_readable_closure`) |
 | Fixture layer `vault/` (`readers = ["@vault-team"]`, includes `core`, overrides `core/legacy.txt`) | `fixtures/build.nu`, `fixtures/expected/views/vault.tsv` |
-| `layer acl <names> [--url <base>]` | `src/main.rs`; `tests/cli.rs` (`acl_lists_filters_of_readable_closures`, `check_reports_public_layer_that_includes_secret_layer`) |
+| `layer acl <names> [--url <base>]` | `src/main.rs`; `tests/cli.rs` (`acl_lists_filters_of_readable_closures`, `acl_finds_layer_files_at_any_depth_only`, `check_reports_public_layer_that_includes_secret_layer`) |
 | Pre-receive S3 (E12), redacted messages, `LAYER_READERS` | spec §8 rule 9; `src/main.rs` (`Hidden`); `tests/cli.rs` (`pre_receive_hidden_*`, `pre_receive_public_push_keeps_hidden_layers`) |
 | Gate | `examples/josh-gate.rs`: std only, like `examples/git-http.rs`. Principal from Basic auth or `X-Layer-User`; allowlist file per principal from `layer acl`; exact path match after one percent-decode; only `info/refs`, `git-upload-pack`, `git-receive-pack`; client credentials dropped; each decision logged. With `--check-wants`: decodes a gzip request body (`zlib-rs`, already in `Cargo.lock` through gitoxide; a dev-dependency for the example only), at most 8 MiB decoded, else 413; forwards the original body. |
 | Cases G1-G7 | `scripts/josh-proxy-e2e.nu` (`gate-cases`, `g7`) |
@@ -825,7 +825,30 @@ Findings:
 5. What stays: `layer acl` (0.2-0.9 s at 100k, 1.4-3.5 s at 1M, once per
    audience and branch), the fetch, the push, and the start of `nu`. At
    1M the ACL step is the largest fixed cost. The push-back runs the ACL
-   twice (plan, then refresh).
+   twice (plan, then refresh). Fixed on 2026-12-27, see below.
+
+**`layer acl` reads only the `LAYER.toml` files (2026-12-27).** The
+cost of `layer acl` did not depend on the principal. It loaded the full
+file list (`git ls-tree -r`: 83 MB of output and a 1M-entry map at 1M
+files) and used only the `LAYER.toml` blobs. A model A filter needs
+only the layer configs (closure, nesting, `readers`). Now a
+`git diff-tree` from the empty tree with a `LAYER.toml` pathspec gives
+those blobs: Git walks the trees and prints one line per layer. Repos
+from `fixtures/gen-large.nu` (seed 1) with `readers` added to the
+layers outside `group0/` (four reader sets). 9 principals, best of 3
+runs, CPU s (`layer` and its `git` children) / wall s / max RSS MiB,
+load average about 26 from other jobs:
+
+| Repo | Before | After |
+|---|---|---|
+| 100k files, 50 layers | 0.08-0.10 / 0.14-0.31 / 32 | 0.03-0.05 / 0.06-0.10 / 13 |
+| 1M files, 200 layers | 0.57-0.67 / 0.68-0.98 / 269 | 0.16-0.17 / 0.18-0.23 / 57 |
+
+Same output: `layer acl` with no flag, `--ids` and `--url` for each
+principal gives byte-identical output before and after (27 outputs per
+generated repo, 24 on the fixture). The 1.4-3.5 s in finding 5 was
+measured through `nu` at a load average of about 57; it includes the
+start of the process.
 
 ## 9. Open questions for the project owner
 
