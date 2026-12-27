@@ -29,11 +29,26 @@ use jj_lib::store::Store;
 use layer::explicit::{self, Op};
 use layer::model::Blobs as _;
 use layer::rebase;
+use layer::remap::Remap;
 
 use crate::wc::{LayerWorkingCopy, check_metadata, load_repo, path_map, read_tree, repo_path};
 
 pub(crate) fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
+}
+
+/// Repo view path of a view path argument (relative to the current
+/// directory), a file or a directory. `dir_to_repo` maps a file as
+/// `to_repo` does, and refuses a directory that would select paths shown
+/// outside it, as `layer rebase` does in a Git working tree.
+fn repo_path_arg(
+    ws: &WorkspaceCommandHelper,
+    map: &Remap,
+    path: &str,
+) -> Result<String, CommandError> {
+    let view = ws.parse_file_path(path)?;
+    map.dir_to_repo(view.as_internal_file_string())
+        .map_err(user)
 }
 
 /// The layer working copy of the workspace.
@@ -143,7 +158,8 @@ async fn write_disk(
 /// `jj layer-log`: `jj log` of the commits that touch the closure of the
 /// workspace's layer. It runs this binary again as `jj log -r <revset>`,
 /// so all of `jj log` (templates, graph, pager) works as usual. jj-cli
-/// 0.48 has no public API to call its log command.
+/// 0.48 has no public API to call its log command. Each argument after
+/// `--` is a view path, not a fileset.
 pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandError> {
     // No snapshot here: the `jj log` child takes it.
     let ws = command.workspace_helper_no_snapshot(ui).await?;
@@ -165,11 +181,10 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
     } else {
         // View paths: their repo view paths in the tree of `@`.
         let map = path_map(&repo, &layer, remap).map_err(user)?;
-        let mut targets = Vec::new();
-        for p in &paths {
-            let view = ws.parse_file_path(p)?;
-            targets.push(map.to_repo(view.as_internal_file_string()).map_err(user)?);
-        }
+        let targets = paths
+            .iter()
+            .map(|p| repo_path_arg(&ws, &map, p))
+            .collect::<Result<Vec<_>, _>>()?;
         let fileset = repo.target_fileset(&layer, &targets);
         format!("files(({closure}) & ({fileset}))")
     };
@@ -248,8 +263,6 @@ pub async fn explicit(
     let mut ws = command.workspace_helper(ui).await?;
     let wc = layer_wc(&ws)?;
     let (layer, remap) = (wc.layer().to_string(), wc.remap());
-    let view_path = ws.parse_file_path(path)?;
-    let view_path = view_path.as_internal_file_string().to_string();
     let commit = ws
         .get_wc_commit()
         .await?
@@ -264,9 +277,8 @@ pub async fn explicit(
     }
     // A rewrite of a conflicted `contrib.toml` would drop the other sides.
     check_metadata(&repo, &rt, &layer).map_err(user)?;
-    let target = path_map(&repo, &layer, remap)
-        .and_then(|m| Ok(m.to_repo(&view_path)?))
-        .map_err(user)?;
+    let map = path_map(&repo, &layer, remap).map_err(user)?;
+    let target = repo_path_arg(&ws, &map, path)?;
     let plan = explicit::plan(&repo, &layer, &target, op).map_err(user)?;
 
     let mut builder = MergedTreeBuilder::new(tree.clone());
@@ -354,13 +366,12 @@ pub async fn rebase(
     let map = path_map(&repo, &layer, remap).map_err(user)?;
     let mut targets = Vec::new();
     for p in paths {
-        let view = ws.parse_file_path(p)?;
         // The root of the view holds all contributions.
-        if view.is_root() {
+        if ws.parse_file_path(p)?.is_root() {
             targets.clear();
             break;
         }
-        targets.push(map.to_repo(view.as_internal_file_string()).map_err(user)?);
+        targets.push(repo_path_arg(&ws, &map, p)?);
     }
     let plan = rebase::plan(&repo, &layer, &targets, accept).map_err(user)?;
     for d in &plan.skipped {
