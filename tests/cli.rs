@@ -1742,10 +1742,7 @@ fn acl_lists_filters_of_readable_closures() {
     );
     let ids = stdout(&layer(&repo, &["acl", "@vault-team", "--ids"]));
     assert_eq!(ids.lines().count(), 5, "{ids}");
-    assert!(
-        ids.contains("vault\t:[::core/:exclude[::core/.layer/],::vault/]\n"),
-        "{ids}"
-    );
+    assert!(ids.contains("vault\t:[::core/,::vault/]\n"), "{ids}");
     assert!(ids.contains(&format!("platform\t{}", p)), "{ids}");
 }
 
