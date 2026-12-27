@@ -16,7 +16,7 @@ use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::working_copy::CheckoutStats;
 use jj_lib::workspace::Workspace;
 
-use crate::wc::{self, LayerWorkingCopy, LayerWorkingCopyFactory};
+use crate::wc::{self, ExtraStores, LayerWorkingCopy, LayerWorkingCopyFactory};
 
 fn user(e: impl ToString) -> CommandError {
     user_error(e.to_string())
@@ -96,6 +96,7 @@ fn refuse(src: &LayerWorkingCopy, src_root: &Path, dest: &Path, commit: &Commit)
 /// `jj layer-add <dest> --from <src>`. The new `@` is a new commit on the
 /// parents of the source `@`, as `jj workspace add` does. Layer and remap
 /// come from the source; `layer` and `remap`, if given, must match.
+#[allow(clippy::too_many_arguments)]
 pub async fn layer_add_from(
     ui: &mut Ui,
     command: &CommandHelper,
@@ -104,6 +105,7 @@ pub async fn layer_add_from(
     layer: Option<String>,
     remap: bool,
     from: &str,
+    stores: ExtraStores,
 ) -> Result<(), CommandError> {
     let src_root = command.cwd().join(from);
     let src_ws = command.load_workspace_at(&src_root, command.settings())?;
@@ -135,6 +137,7 @@ pub async fn layer_add_from(
     let factory = LayerWorkingCopyFactory {
         layer: Some(src_layer.clone()),
         remap: src_wc.remap(),
+        stores,
     };
     let (mut ws, repo) = Workspace::init_workspace_with_existing_repo(
         dest,

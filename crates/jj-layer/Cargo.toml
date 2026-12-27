@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+# The library exists for crates/jj-layer-server; it has no doc examples.
+doctest = false
+
 [dependencies]
 layer = { path = "../.." }
 # Exact pins: the working-copy traits change between jj releases.
