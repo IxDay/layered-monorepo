@@ -14,12 +14,27 @@ use layer::git::Git;
 use layer::model::{Blobs, Repo};
 use layer::remap::Remap;
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_jj-layer");
+/// The `jj` binary under test: `JJ_LAYER_TEST_BIN` (for example
+/// `jj-layer-server`), else this crate's `jj-layer`.
+pub fn bin() -> PathBuf {
+    std::env::var_os("JJ_LAYER_TEST_BIN")
+        .map_or_else(|| env!("CARGO_BIN_EXE_jj-layer").into(), PathBuf::from)
+}
 
 /// `JJ_LAYER_TEST_WATCHMAN=1` (scripts/e2e-watchman.nu): snapshot with
 /// watchman.
 pub fn watchman() -> bool {
     std::env::var_os("JJ_LAYER_TEST_WATCHMAN").is_some_and(|v| v == "1")
+}
+
+/// `JJ_LAYER_TEST_SERVER=<url>` and `JJ_LAYER_TEST_SERVER_CLI=<jj-server
+/// CLI>` (`scripts/jj-server-spike.nu e2e`, with `JJ_LAYER_TEST_BIN` set to
+/// `jj-layer-server`): the repo lives on a jj-server, not in a local Git
+/// store.
+pub fn server() -> Option<(String, String)> {
+    let url = std::env::var("JJ_LAYER_TEST_SERVER").ok()?;
+    let cli = std::env::var("JJ_LAYER_TEST_SERVER_CLI").expect("JJ_LAYER_TEST_SERVER_CLI");
+    Some((url, cli))
 }
 
 pub struct Ws {
@@ -61,10 +76,20 @@ impl Ws {
             name: std::cell::Cell::new("ws"),
         };
         let fx = fixture.to_str().unwrap();
-        ws.ok(
-            ws.tmp.path(),
-            &["git", "clone", "--no-colocate", fx, "mono"],
-        );
+        if let Some((url, cli)) = server() {
+            let id = ws.repo_id();
+            let repo = ["--server", &url, "--repo-id", &id];
+            let import = ["server", "import-git", "--create", "--git-dir", fx];
+            ws.server_cli(&cli, &[&import[..], &repo].concat());
+            let init = ["server", "init", "--working-copy-type", "local"];
+            ws.server_cli(&cli, &[&init[..], &repo, &["mono"]].concat());
+            ws.ok(&ws.tmp.path().join("mono"), &["new", "main"]);
+        } else {
+            ws.ok(
+                ws.tmp.path(),
+                &["git", "clone", "--no-colocate", fx, "mono"],
+            );
+        }
         let mut add = vec!["layer-add", "../ws", layer];
         add.extend(add_args);
         ws.ok(&ws.tmp.path().join("mono"), &add);
@@ -83,6 +108,42 @@ impl Ws {
         ws
     }
 
+    /// A repo ID on the server, unique per test.
+    fn repo_id(&self) -> String {
+        let name = self.tmp.path().file_name().unwrap().to_string_lossy();
+        name.chars().filter(char::is_ascii_alphanumeric).collect()
+    }
+
+    fn server_cli(&self, cli: &str, args: &[&str]) {
+        let out = Command::new(cli)
+            .current_dir(self.tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// A Git repo with `commit`: jj's Git store, or on a jj-server an
+    /// export (through a bookmark, without a snapshot).
+    pub fn git(&self, commit: &str) -> Git {
+        let Some((url, cli)) = server() else {
+            return Git::new(self.tmp.path().join("mono/.jj/repo/store/git"));
+        };
+        let set = ["--ignore-working-copy", "bookmark", "set", "e2e-oracle"];
+        let mono = self.tmp.path().join("mono");
+        self.ok(
+            &mono,
+            &[&set[..], &["--allow-backwards", "-r", commit]].concat(),
+        );
+        let export = self.tmp.path().join("oracle.git");
+        let id = self.repo_id();
+        let repo = ["--server", &url, "--repo-id", &id];
+        let args = ["server", "export-git", "--bare", "--force", "--git-dir"];
+        let export_str = export.to_str().unwrap();
+        self.server_cli(&cli, &[&args[..], &[export_str], &repo].concat());
+        Git::new(export)
+    }
+
     pub fn dir(&self) -> PathBuf {
         self.tmp.path().join(self.name.get())
     }
@@ -93,7 +154,7 @@ impl Ws {
 
     /// `jj` with more environment variables.
     pub fn jj_env(&self, cwd: &Path, args: &[&str], env: &[(&str, String)]) -> Output {
-        Command::new(BIN)
+        Command::new(bin())
             .current_dir(cwd)
             .args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -154,7 +215,7 @@ impl Ws {
             &self.dir(),
             &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
         );
-        let git = Git::new(self.tmp.path().join("mono/.jj/repo/store/git"));
+        let git = self.git(commit.trim());
         let files = git.ls_tree(commit.trim()).unwrap();
         let mut blobs = git.cat_file().unwrap();
         let mut repo = Repo::load(files, &mut blobs).unwrap();

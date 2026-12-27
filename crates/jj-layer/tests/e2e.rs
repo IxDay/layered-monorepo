@@ -11,7 +11,6 @@ use std::path::Path;
 use std::process::Command;
 
 use common::*;
-use layer::git::Git;
 
 const W1: &str = "W1 platform core/config.yaml";
 
@@ -347,7 +346,7 @@ fn same_content_keeps_each_file_mode() {
         &ws.dir(),
         &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
     );
-    let git = Git::new(ws.tmp.path().join("mono/.jj/repo/store/git"));
+    let git = ws.git(commit.trim());
     let mode = |path: &str| {
         let out = git.run(&["ls-tree", commit.trim(), path]).unwrap();
         String::from_utf8(out).unwrap()[..6].to_string()
@@ -1309,7 +1308,7 @@ fn failed_parallel_write_cleans_up_and_falls_back() {
 fn one_thread_uses_the_jj_check_out() {
     let ws = Ws::new("product");
     add_ws(&ws, "ws2");
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .current_dir(ws.dir())
         .args(["new", "main"])
         .env("JJ_CONFIG", ws.tmp.path().join("jj.toml"))
