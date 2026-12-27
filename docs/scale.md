@@ -176,8 +176,27 @@ Kept on the full load, and why:
 - A push of a new ref when there is no `HEAD`, and `hook ci` on unrelated
   histories: the net change is the full tree, so S2 needs all paths.
 
-One change: a non-UTF-8 path outside the `LAYER.toml` and `.layer/` files
-no longer stops the hooks with `non-UTF-8 path` (exit 2).
+Non-UTF-8 paths: the old hooks stopped (exit 2) on any non-UTF-8 path in
+the tree. Now a changed non-UTF-8 path (staged, or in the diff of a push or
+a pull request) stops the hook (exit 2) if a directory name in it is not
+UTF-8, or if it is in a `.layer` directory: a lossy directory name could
+match a layer, a `.layer/` or a sealed entry that the real path is not. A
+non-UTF-8 file name in a UTF-8 directory has an exact owner, so the rules
+apply to it (E10 in a sealed directory) and an own file passes. A non-UTF-8
+`LAYER.toml` or `.layer/` path in the tree still stops the hook. Tests:
+`pre_receive_refuses_unclear_non_utf8_paths`,
+`ci_refuses_unclear_non_utf8_paths`. Old and new results, `@platform-team`
+pushes:
+
+| Path | Old | New |
+|---|---|---|
+| `core/.layer/tree/x\xff` | exit 2 | exit 2 |
+| `core/.layer\xff/x` | exit 2 | exit 2 |
+| `core\xff/LAYER.toml` | exit 2 | exit 2 |
+| `platform/sub\xff/LAYER.toml` | exit 2 | exit 2 |
+| `core/secret/x\xff`, `core/secret` sealed | exit 2 | E10 |
+| `platform/d\xff/x` | exit 2 | exit 2 |
+| `platform/x\xff` (own file) | exit 2 | passes |
 
 Same output: old and new binaries ran the three hooks on the same scripted
 commits (pre-receive also as a new branch), and gave the same stdout,
