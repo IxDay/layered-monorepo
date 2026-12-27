@@ -3,6 +3,7 @@
 
 mod clone;
 mod cmd;
+mod op_desc;
 mod par_checkout;
 mod wc;
 
