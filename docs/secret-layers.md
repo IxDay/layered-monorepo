@@ -380,7 +380,7 @@ What was built:
 | `readers` in `LAYER.toml`; rule 8 and E11 | spec §2, §5; `src/model.rs`; `tests/model.rs` (`e11_*`, `nested_layer_of_a_secret_layer_is_secret`, `readable_layers_need_a_readable_closure`) |
 | Fixture layer `vault/` (`readers = ["@vault-team"]`, includes `core`, overrides `core/legacy.txt`) | `fixtures/build.nu`, `fixtures/expected/views/vault.tsv` |
 | `layer acl <names> [--url <base>]` | `src/main.rs`; `tests/cli.rs` (`acl_lists_filters_of_readable_closures`, `check_reports_public_layer_that_includes_secret_layer`) |
-| Pre-receive S3 (E12), redacted messages, `LAYER_READERS` | spec §8 rule 8; `src/main.rs` (`Hidden`); `tests/cli.rs` (`pre_receive_hidden_*`, `pre_receive_public_push_keeps_hidden_layers`) |
+| Pre-receive S3 (E12), redacted messages, `LAYER_READERS` | spec §8 rule 9; `src/main.rs` (`Hidden`); `tests/cli.rs` (`pre_receive_hidden_*`, `pre_receive_public_push_keeps_hidden_layers`) |
 | Gate | `examples/josh-gate.rs`: std only, like `examples/git-http.rs`. Principal from Basic auth or `X-Layer-User`; allowlist file per principal from `layer acl`; exact path match after one percent-decode; only `info/refs`, `git-upload-pack`, `git-receive-pack`; client credentials dropped; each decision logged. |
 | Cases G1-G6 | `scripts/josh-proxy-e2e.nu` (`gate-cases`) |
 
