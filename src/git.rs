@@ -14,6 +14,19 @@ pub struct Git {
     dir: PathBuf,
 }
 
+const LAYER_GLOBS: [&str; 2] = [":(glob)LAYER.toml", ":(glob)**/LAYER.toml"];
+const META_GLOBS: [&str; 4] = [
+    ":(glob)LAYER.toml",
+    ":(glob)**/LAYER.toml",
+    ":(glob).layer/**",
+    ":(glob)**/.layer/**",
+];
+
+/// A `LAYER.toml` path of `layer_files` (glob `**/LAYER.toml`).
+pub fn is_layer_toml(path: &str) -> bool {
+    path.rsplit('/').next() == Some("LAYER.toml")
+}
+
 impl Git {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
@@ -80,8 +93,43 @@ impl Git {
     /// `.layer/`, which `layer_file_id` drops). Git filters the tree walk,
     /// so a 1M-file tree costs a few hundred lines of output, not 1M.
     pub fn layer_files(&self, rev: &str) -> Result<BTreeMap<String, Oid>> {
-        let empty = self.run(&["hash-object", "-t", "tree", "/dev/null"])?;
-        let empty = std::str::from_utf8(&empty)?.trim();
+        let mut files = BTreeMap::new();
+        self.apply_diff(&mut files, None, rev, &LAYER_GLOBS)?;
+        Ok(files)
+    }
+
+    /// The `LAYER.toml` and `.layer/` blobs of the tree at `rev`: all that
+    /// `Repo::check` reads, except the targets of the contributions
+    /// (`blobs_at`). With `from`, `files` holds them at commit `from`, and
+    /// only the diff to `rev` is read: much less than a tree walk when the
+    /// two commits are close.
+    pub fn meta_files(
+        &self,
+        files: &mut BTreeMap<String, Oid>,
+        from: Option<&str>,
+        rev: &str,
+    ) -> Result<()> {
+        self.apply_diff(files, from, rev, &META_GLOBS)
+    }
+
+    /// Apply to `files` the blob changes from `from` (`None`: the empty
+    /// tree) to `rev` at the paths that match a glob in `pathspecs`: one
+    /// `git diff-tree`. Git filters the tree walk.
+    fn apply_diff(
+        &self,
+        files: &mut BTreeMap<String, Oid>,
+        from: Option<&str>,
+        rev: &str,
+        pathspecs: &[&str],
+    ) -> Result<()> {
+        let empty;
+        let from = match from {
+            Some(f) => f,
+            None => {
+                empty = self.run(&["hash-object", "-t", "tree", "/dev/null"])?;
+                std::str::from_utf8(&empty)?.trim()
+            }
+        };
         let mut cmd = self.cmd();
         for var in [
             "GIT_LITERAL_PATHSPECS",
@@ -91,18 +139,9 @@ impl Git {
         ] {
             cmd.env_remove(var);
         }
-        let args = [
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
-            empty,
-            rev,
-            "--",
-            ":(glob)LAYER.toml",
-            ":(glob)**/LAYER.toml",
-        ];
-        let out = cmd.args(args).output().context("run git")?;
+        let mut args = vec!["diff-tree", "-r", "-z", "--no-renames", from, rev, "--"];
+        args.extend(pathspecs);
+        let out = cmd.args(&args).output().context("run git")?;
         if !out.status.success() {
             bail!(
                 "git {}: {}",
@@ -110,19 +149,84 @@ impl Git {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        // `-z` raw output: `:<mode> <mode> <oid> <oid> A` NUL `<path>` NUL.
-        let mut files = BTreeMap::new();
+        // `-z` raw output: `:<mode> <mode> <oid> <oid> <status>` NUL
+        // `<path>` NUL.
         let mut fields = out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty());
         while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
             let meta = std::str::from_utf8(meta).context("bad diff-tree line")?;
             let path = std::str::from_utf8(path).context("non-UTF-8 path")?;
             let parts: Vec<&str> = meta.split(' ').collect();
-            let [_, mode, _, oid, _] = parts[..] else {
+            let [_, mode, _, oid, status] = parts[..] else {
                 bail!("bad diff-tree line {meta:?}");
             };
-            // Blobs only, as `ls_tree`: skip a submodule (160000).
-            if mode != "160000" {
+            // Blobs only, as `ls_tree`: a submodule (160000) is none.
+            if status == "D" || mode == "160000" {
+                files.remove(path);
+            } else {
                 files.insert(path.to_string(), oid.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// The blobs at `paths` in the tree at `rev`, as `ls_tree` gives them:
+    /// a path with no blob (none, a tree, a submodule) is left out.
+    pub fn blobs_at(
+        &self,
+        rev: &str,
+        paths: impl IntoIterator<Item = String>,
+    ) -> Result<BTreeMap<String, Oid>> {
+        // Git reads `<tree>:./x` relative to the current directory. A tree
+        // entry has no such path, so do not ask for it.
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|p| {
+                !p.is_empty() && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+            })
+            .collect();
+        let mut files = BTreeMap::new();
+        if paths.is_empty() {
+            return Ok(files);
+        }
+        let tree = self
+            .tree_at(rev, ".")
+            .with_context(|| format!("no tree at {rev}"))?;
+        let mut input = Vec::new();
+        for p in &paths {
+            input.extend_from_slice(format!("{tree}:{p}").as_bytes());
+            input.push(0);
+        }
+        let mut child = self
+            .cmd()
+            .args([
+                "cat-file",
+                "--batch-check=%(objectname) %(objecttype)",
+                "-Z",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("run git cat-file")?;
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output()?;
+        writer.join().expect("cat-file writer")?;
+        if !out.status.success() {
+            bail!("git cat-file --batch-check failed");
+        }
+        // One NUL-terminated record per input: `<oid> <type>`, or
+        // `<input> missing`.
+        let records: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+        if records.len() != paths.len() + 1 {
+            bail!("git cat-file --batch-check: {} records", records.len());
+        }
+        for (path, rec) in paths.into_iter().zip(records) {
+            let rec = std::str::from_utf8(rec).context("bad cat-file line")?;
+            if let Some(oid) = rec.strip_suffix(" blob")
+                && !oid.is_empty()
+                && oid.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                files.insert(path, oid.to_string());
             }
         }
         Ok(files)

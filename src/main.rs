@@ -9,9 +9,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use layer::explicit::{self, Op};
-use layer::git::Git;
+use layer::git::{Git, is_layer_toml};
 use layer::model::{
-    Blobs, Diag, LAYER_FILE, ROOT, Repo, is_reserved, layer_file_id, prefix, under,
+    Blobs, Diag, LAYER_FILE, Oid, ROOT, Repo, check_paths, is_reserved, layer_file_id, prefix,
+    under,
 };
 use layer::rebase;
 use layer::remap::Remap;
@@ -163,6 +164,62 @@ fn main() -> ExitCode {
 fn load(git: &Git, rev: &str, contribs: bool) -> Result<(Repo, impl Blobs + use<>)> {
     let (repo, blobs, _) = load_mapped(git, rev, contribs, None)?;
     Ok((repo, blobs))
+}
+
+/// Load layers from the `LAYER.toml` files only, not the full file list.
+/// Enough for `owner`, `writable`, owners, readers and sealed entries.
+fn load_layers(git: &Git, rev: &str) -> Result<Repo> {
+    Repo::load(git.layer_files(rev)?, &mut git.cat_file()?)
+}
+
+/// The `LAYER.toml` and `.layer/` files of the commits that the server
+/// hooks read, not the full file list. The first commit costs a tree walk;
+/// each next one only the diff from the commit before.
+struct Meta<'a> {
+    git: &'a Git,
+    last: Option<(String, BTreeMap<String, Oid>)>,
+}
+
+impl<'a> Meta<'a> {
+    fn new(git: &'a Git) -> Self {
+        Self { git, last: None }
+    }
+
+    fn files(&mut self, rev: &str) -> Result<&BTreeMap<String, Oid>> {
+        if self.last.as_ref().is_none_or(|(r, _)| r != rev) {
+            let (from, mut files) = match self.last.take() {
+                Some((r, f)) => (Some(r), f),
+                None => (None, BTreeMap::new()),
+            };
+            self.git.meta_files(&mut files, from.as_deref(), rev)?;
+            self.last = Some((rev.to_string(), files));
+        }
+        Ok(&self.last.as_ref().expect("just set").1)
+    }
+
+    /// Layers only, as `load_layers`.
+    fn layers(&mut self, rev: &str) -> Result<Repo> {
+        let files = self
+            .files(rev)?
+            .iter()
+            .filter(|(p, _)| is_layer_toml(p))
+            .map(|(p, o)| (p.clone(), o.clone()))
+            .collect();
+        Repo::load(files, &mut self.git.cat_file()?)
+    }
+
+    /// What `Repo::check` reads: the metadata files plus the targets of the
+    /// contributions. `check` gives the same result as after
+    /// `load(git, rev, true)`.
+    fn for_check(&mut self, rev: &str) -> Result<Repo> {
+        let mut blobs = self.git.cat_file()?;
+        let mut files = self.files(rev)?.clone();
+        let paths = check_paths(&files, &mut blobs)?;
+        files.extend(self.git.blobs_at(rev, paths)?);
+        let mut repo = Repo::load(files, &mut blobs)?;
+        repo.load_contribs(&mut blobs)?;
+        Ok(repo)
+    }
 }
 
 /// `load` in a clone that shows the remapped view of `remap` (spec §4.6):
@@ -321,7 +378,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Acl { names, url, ids } => {
             // The model A filter needs only the layer configs: load the
             // `LAYER.toml` files, not the full file list.
-            let repo = Repo::load(git.layer_files(&cli.rev)?, &mut git.cat_file()?)?;
+            let repo = load_layers(&git, &cli.rev)?;
             let names = name_set(&names);
             for id in repo.readable_layers(&names) {
                 let filter = repo.josh_filter(id, false, false, &mut Vec::new())?;
@@ -508,7 +565,15 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
         .lines()
         .map(str::to_string)
         .collect();
-    let (repo, _, map) = load_mapped(git, rev, false, remapped(git)?.as_deref())?;
+    let (repo, map) = match remapped(git)? {
+        // Every path of a remapped clone must map to a repo path (else the
+        // load fails), so it keeps the full load. Its tree is one view.
+        Some(r) => {
+            let (repo, _, map) = load_mapped(git, rev, false, Some(&r))?;
+            (repo, map)
+        }
+        None => (load_layers(git, rev)?, Remap::identity()),
+    };
     known(&repo, layer)?;
     let writable = repo.writable(layer);
     const SHOWN: usize = 20;
@@ -601,8 +666,8 @@ struct State {
 }
 
 impl State {
-    fn load(git: &Git, rev: &str) -> Result<Self> {
-        let (repo, _) = load(git, rev, true)?;
+    fn load(meta: &mut Meta, rev: &str) -> Result<Self> {
+        let repo = meta.for_check(rev)?;
         let diags = repo.check();
         let mut targets: BTreeSet<String> = diags.iter().map(|d| d.path.clone()).collect();
         for l in repo.layers.values() {
@@ -625,6 +690,7 @@ impl State {
 /// Per-commit states, with a limit on full tree checks.
 struct States<'a> {
     git: &'a Git,
+    meta: Meta<'a>,
     map: BTreeMap<String, Rc<State>>,
     loads: usize,
     max: usize,
@@ -634,6 +700,7 @@ impl<'a> States<'a> {
     fn new(git: &'a Git, max: usize) -> Self {
         Self {
             git,
+            meta: Meta::new(git),
             map: BTreeMap::new(),
             loads: 0,
             max,
@@ -651,7 +718,7 @@ impl<'a> States<'a> {
                 self.max
             );
         }
-        let s = Rc::new(State::load(self.git, rev)?);
+        let s = Rc::new(State::load(&mut self.meta, rev)?);
         self.map.insert(rev.to_string(), s.clone());
         Ok(s)
     }
@@ -677,12 +744,12 @@ struct Change<'a> {
 }
 
 /// The repos of a change: at `base` (if any), then at `new`.
-fn change_repos(git: &Git, base: Option<&str>, new: &str) -> Result<Vec<Repo>> {
+fn change_repos(meta: &mut Meta, base: Option<&str>, new: &str) -> Result<Vec<Repo>> {
     let mut repos = Vec::new();
     if let Some(b) = base {
-        repos.push(load(git, b, false)?.0);
+        repos.push(meta.layers(b)?);
     }
-    repos.push(load(git, new, false)?.0);
+    repos.push(meta.layers(new)?);
     Ok(repos)
 }
 
@@ -766,7 +833,7 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             Some(b) => git.diff_paths(b, new)?,
             None => git.ls_tree(new)?.into_keys().collect(),
         };
-        let repos = change_repos(git, base.as_deref(), new)?;
+        let repos = change_repos(&mut states.meta, base.as_deref(), new)?;
         let hidden = Hidden::new(&repos, &readers);
         let change = Change {
             repos: &repos,
@@ -821,13 +888,13 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
     for mb in &bases {
         paths.extend(git.diff_paths(mb, &head)?);
     }
-    let repos = change_repos(git, Some(&base), &head)?;
+    let mut states = States::new(git, max_checks()?);
+    let repos = change_repos(&mut states.meta, Some(&base), &head)?;
     let change = Change {
         repos: &repos,
         paths: paths.into_iter().collect(),
         commits: git.commits_between(&base, &head)?,
     };
-    let mut states = States::new(git, max_checks()?);
     let findings = server_check(&mut states, &change, owners.as_ref(), &who)?;
     for f in &findings {
         let d = &f.diag;

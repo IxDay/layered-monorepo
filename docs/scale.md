@@ -44,7 +44,7 @@ Test: `checkout_fills_a_no_checkout_clone`. The hook also prints at most
   index. Cone mode is faster, but it cannot exclude nested layers that are
   not in the closure (spec §7.3).
 - The hook loads the full file list (1 s at 1M files). It could read only
-  the `LAYER.toml` files.
+  the `LAYER.toml` files. Done: "Hooks, 2026-12-27".
 - No test with deep history (only 2 commits) or large blobs.
 
 ## jj-layer, 2026-12-26
@@ -145,6 +145,75 @@ the fixture (`docs/secret-layers.md` §8.7). CPU s / max RSS MiB, best of
 
 At 1M, the Git tree walk is most of what is left (0.17 s and 56 MiB for
 `git diff-tree` alone). The hooks still load the full file list.
+
+### Hooks, 2026-12-27
+
+The three hooks loaded the full file list (`git ls-tree -r`, 1M entries
+at 1M files). They need much less:
+
+| Hook | Reads now |
+|---|---|
+| `hook pre-commit` | The `LAYER.toml` files (layers, closures, `readonly`), and the staged paths. |
+| `hook pre-receive`, `hook ci`: S2 (E10) | The `LAYER.toml` files at the base and at the new tip, and the changed paths. |
+| `hook pre-receive`, `hook ci`: S1 (errors that a commit adds) | The `LAYER.toml` and `.layer/` files of each commit that gets a check, and the blobs at the contribution targets. |
+| `hook pre-receive`: S3 (hidden layers) | Unchanged: one tree ID per hidden layer directory per commit. |
+
+`layer check` needs no full file list: no rule reads all paths. It reads
+the `.layer/` files of each layer, and for each contribution target it
+asks only "is there a file, and with which blob?" (E3, E4, E5, slot or
+drop-in, W1). The hook now gives `check` these files and blobs only
+(`check_paths`). Test: `check_needs_only_layer_files_and_check_paths`
+(`tests/model.rs`). One `git diff-tree` with a `LAYER.toml` and `.layer/`
+pathspec reads the metadata of the first commit. Each next commit costs
+the diff from the commit before, not another tree walk. A
+`git cat-file --batch-check` reads the target blobs.
+
+Kept on the full load, and why:
+
+- A remapped clone (`layer setup --remap`) in `hook pre-commit`: each path
+  of its tree must map to a repo path, else the load fails. Its tree is one
+  view, not the full repo.
+- A push of a new ref when there is no `HEAD`, and `hook ci` on unrelated
+  histories: the net change is the full tree, so S2 needs all paths.
+
+One change: a non-UTF-8 path outside the `LAYER.toml` and `.layer/` files
+no longer stops the hooks with `non-UTF-8 path` (exit 2).
+
+Same output: old and new binaries ran the three hooks on the same scripted
+commits (pre-receive also as a new branch), and gave the same stdout,
+stderr and exit code, byte for byte. Fixture, 20 cases: allowed edits,
+E9 on a read-only layer, E10 on a sealed path and on a `LAYER.toml`, E10
+without `LAYER_OWNERS`, E4, E3, E8, E5, E1 on a `./` whiteout path, E5 on
+a `..` whiteout path, a new layer and a new nested layer, edit and delete
+of a contribution target, a bad commit and its fix in one push, a chain of
+5 commits that add and delete `LAYER.toml` and `.layer/` files, and S3
+(E12, redacted errors, a reader). 1M repo, 9 cases: an edit of 1 and of
+100 own files, E9, E10, E4, a new nested layer, a `.layer/tree/` edit,
+20 commits, 5 commits of `.layer/tree/` edits.
+
+1M files, 200 layers (`main` `f497226`). Layer `group1/l116` (pre-commit),
+pusher owns the layer. CPU s / max RSS MiB, best of 3, load average 4-8.
+The server repo has no index, as a bare repo:
+
+| Hook | 1M before | 1M after |
+|---|---|---|
+| `hook pre-commit`, 1 staged file | 0.62 / 269 | 0.24 / 245 |
+| `hook pre-commit`, 100 staged files | 0.58 / 269 | 0.24 / 245 |
+| `hook pre-receive`, 1 commit, 1 file | 1.73 / 800 | 0.42 / 57 |
+| `hook pre-receive`, 1 commit, 100 files | 1.71 / 800 | 0.40 / 57 |
+| `hook pre-receive`, 1 commit, a `.layer/tree/` file | 2.15 / 798 | 0.61 / 57 |
+| `hook pre-receive`, 20 commits | 1.93 / 800 | 0.64 / 57 |
+| `hook pre-receive`, 5 commits of `.layer/tree/` edits | 4.44 / 881 | 1.62 / 57 |
+| `hook ci --base --head`, 1 commit, 1 file | 1.74 / 798 | 0.42 / 57 |
+
+What is left:
+
+- `hook pre-commit`: the 97 MB index of a 1M-file checkout. `git diff
+  --cached` reads it (245 MiB), and `git diff-tree` reads it too, though
+  it does not use it. The `LAYER.toml` tree walk is 0.14-0.17 s.
+- Each commit that gets a check costs about 0.2-0.25 s (5-commit row).
+- `layer check` itself still loads the full file list. It could use the
+  same partial load.
 
 ## Audience mirror refresh, 2026-12-27
 
