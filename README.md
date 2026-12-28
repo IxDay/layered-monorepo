@@ -12,6 +12,7 @@ spans several layers stays one atomic commit.
 |---|---|---|
 | `layer` CLI, Phase 1 sparse Git checkout | Done (model A) | `spec/layers.md`, `docs/scale.md` |
 | Josh per-layer clone, opt-in remap | Done for model A. Model B: use jj. | `docs/josh.md` |
+| Git view commands: `layer status`, `layer diff`, `layer switch` | Done. `switch`: Phase 1 only. | `docs/usage.md` §3.4 |
 | jj layer workspace (`jj-layer`) | Done (model B, live view) | `docs/jj.md` |
 | Server rules: `hook pre-receive`, `hook ci` | Done | `docs/josh.md` §8 |
 | Secret layers: mirror per audience | Go on the fixture | `docs/secret-layers.md` §8 |

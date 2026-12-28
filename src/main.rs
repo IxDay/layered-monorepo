@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use layer::explicit::{self, Op};
 use layer::git::{Git, is_layer_toml};
 use layer::model::{
-    Blobs, Diag, LAYER_FILE, Oid, ROOT, Repo, check_paths, is_reserved, layer_file_id, prefix,
-    under,
+    Blobs, Diag, Kind, LAYER_FILE, Oid, ROOT, Record, Repo, check_paths, is_reserved,
+    layer_file_id, prefix, under,
 };
 use layer::rebase;
 use layer::remap::Remap;
@@ -44,6 +44,34 @@ enum Cmd {
     },
     /// Set sparse-checkout to the closure of a layer and record it.
     Checkout { layer: String },
+    /// Show the layer of this checkout and its changed files at view paths:
+    /// own files, contributions, edits the pre-commit hook refuses, and
+    /// stale contributions (W1). Reports only.
+    Status,
+    /// Show the diff of the layer view between two revisions, at view
+    /// paths. No revision: HEAD against the working tree. One revision:
+    /// it against the working tree. The working tree includes untracked
+    /// files.
+    Diff {
+        #[arg(num_args = 0..=2, value_name = "REV")]
+        revs: Vec<String>,
+        /// Show a diffstat (`git diff --stat`).
+        #[arg(long)]
+        stat: bool,
+        /// Show the names and the status of the changed files.
+        #[arg(long, conflicts_with = "name_only")]
+        name_status: bool,
+        /// Show only the names of the changed files.
+        #[arg(long)]
+        name_only: bool,
+        /// View paths to diff (after `--`).
+        #[arg(last = true)]
+        paths: Vec<String>,
+    },
+    /// Show another layer in a Phase 1 sparse checkout: set sparse-checkout
+    /// to its closure and record it for the hooks. Refused with local
+    /// changes outside the new closure, and in a Josh clone.
+    Switch { layer: String },
     /// Record the layer of a per-layer (Josh) clone and install the
     /// pre-commit hook. No sparse-checkout.
     Setup {
@@ -248,7 +276,16 @@ fn load_mapped(
     contribs: bool,
     remap: Option<&str>,
 ) -> Result<(Repo, impl Blobs + use<>, Remap)> {
-    let mut files = git.ls_tree(rev)?;
+    load_tree(git, git.ls_tree(rev)?, contribs, remap)
+}
+
+/// `load_mapped` on a file list (clone paths), for example the working tree.
+fn load_tree(
+    git: &Git,
+    mut files: BTreeMap<String, Oid>,
+    contribs: bool,
+    remap: Option<&str>,
+) -> Result<(Repo, impl Blobs + use<>, Remap)> {
     let mut blobs = git.cat_file()?;
     let map = match remap {
         Some(layer) => Remap::from_clone(layer, &files, &mut blobs)?,
@@ -335,20 +372,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
             )?;
             let (repo, _) = load(&git, &cli.rev, false)?;
             known(&repo, &layer)?;
-            let patterns = repo.sparse_patterns(&layer).join("\n") + "\n";
-            // A `clone --no-checkout` has no index: sparse-checkout alone writes no files.
-            let unborn = !git.git_path("index")?.exists();
-            git.run_stdin(
-                &["sparse-checkout", "set", "--no-cone", "--stdin"],
-                patterns.as_bytes(),
-            )?;
-            if unborn {
-                git.run(&["checkout", "-q"])?;
-            }
-            setup(&git, &layer, false)?;
-            print!("{patterns}");
-            Ok(ExitCode::SUCCESS)
+            sparse_checkout(&git, &repo, &layer)
         }
+        Cmd::Status => status(&git, &cli.rev),
+        Cmd::Diff {
+            revs,
+            stat,
+            name_status,
+            name_only,
+            paths,
+        } => {
+            let mut flags = Vec::new();
+            for (on, flag) in [
+                (stat, "--stat"),
+                (name_status, "--name-status"),
+                (name_only, "--name-only"),
+            ] {
+                if on {
+                    flags.push(flag.to_string());
+                }
+            }
+            diff(&git, &revs, flags, &paths)
+        }
+        Cmd::Switch { layer } => switch(&git, &cli.rev, &layer),
         Cmd::Setup { layer, remap } => {
             // The remap of the root layer changes nothing (spec §4.6 rule 5).
             let remap = remap && layer != ROOT;
@@ -549,8 +595,13 @@ fn excluded_dir<'a>(entries: &'a [String], path: &str) -> Option<&'a str> {
         .map(|e| &e[1..])
 }
 
+const HOOK: &str = "#!/bin/sh\nexec layer hook pre-commit\n";
+
 fn install_hook(git: &Git) -> Result<()> {
     let hook = git.git_path("hooks/pre-commit")?;
+    if fs::read_to_string(&hook).is_ok_and(|h| h == HOOK) {
+        return Ok(());
+    }
     if hook.exists() {
         eprintln!(
             "layer: {} exists, not replaced; add `layer hook pre-commit` to it",
@@ -559,13 +610,67 @@ fn install_hook(git: &Git) -> Result<()> {
         return Ok(());
     }
     fs::create_dir_all(hook.parent().unwrap())?;
-    fs::write(&hook, "#!/bin/sh\nexec layer hook pre-commit\n")?;
+    fs::write(&hook, HOOK)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// The directories that the Josh filter of this clone excludes (from
+/// `layer setup`). Empty in a Phase 1 checkout.
+fn excluded_dirs(git: &Git) -> Result<Vec<String>> {
+    Ok(fs::read_to_string(git.git_path("layer-excluded")?)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
+/// The pre-commit rules of a checkout of `layer` (spec §3.3). Changed and
+/// excluded paths are clone paths; the rules use repo paths.
+struct Rules<'a> {
+    layer: &'a str,
+    repo: &'a Repo,
+    map: &'a Remap,
+    writable: BTreeSet<String>,
+    excluded: Vec<String>,
+}
+
+impl<'a> Rules<'a> {
+    fn new(git: &Git, layer: &'a str, repo: &'a Repo, map: &'a Remap) -> Result<Self> {
+        Ok(Self {
+            layer,
+            repo,
+            map,
+            writable: repo.writable(layer),
+            excluded: excluded_dirs(git)?,
+        })
+    }
+
+    /// The repo path of a changed clone path, or why the hook refuses it.
+    fn check(&self, path: &str) -> Result<String, String> {
+        if let Some(d) = excluded_dir(&self.excluded, path) {
+            return Err(format!("in {d}, which the filter of this clone drops"));
+        }
+        let rp = self.map.to_repo(path).map_err(|e| format!("{e:#}"))?;
+        let owner = self.repo.owner(&rp);
+        if owner.is_some_and(|o| self.writable.contains(o)) {
+            return Ok(rp);
+        }
+        let at = if rp == path {
+            String::new()
+        } else {
+            format!("; repo path {rp}")
+        };
+        Err(format!(
+            "not writable from {} (owned by {}{at})",
+            self.layer,
+            owner.unwrap_or("no layer")
+        ))
+    }
 }
 
 fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
@@ -576,11 +681,6 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     if git.run(&["rev-parse", "--verify", "-q", rev]).is_err() {
         return Ok(ExitCode::SUCCESS);
     }
-    let excluded: Vec<String> = fs::read_to_string(git.git_path("layer-excluded")?)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect();
     let (repo, map) = match remapped(git)? {
         // Every path of a remapped clone must map to a repo path (else the
         // load fails), so it keeps the full load. Its tree is one view.
@@ -591,32 +691,12 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
         None => (load_layers(git, rev)?, Remap::identity()),
     };
     known(&repo, layer)?;
-    let writable = repo.writable(layer);
+    let rules = Rules::new(git, layer, &repo, &map)?;
     const SHOWN: usize = 20;
     let mut refused = 0;
-    // Staged and excluded paths are clone paths; the rules use repo paths.
     for path in git.staged_paths()? {
-        let why = if let Some(d) = excluded_dir(&excluded, &path) {
-            format!("in {d}, which the filter of this clone drops")
-        } else {
-            match map.to_repo(&path) {
-                Err(e) => format!("{e:#}"),
-                Ok(rp) => {
-                    let owner = repo.owner(&rp);
-                    if owner.is_some_and(|o| writable.contains(o)) {
-                        continue;
-                    }
-                    let at = if rp == path {
-                        String::new()
-                    } else {
-                        format!("; repo path {rp}")
-                    };
-                    format!(
-                        "not writable from {layer} (owned by {}{at})",
-                        owner.unwrap_or("no layer")
-                    )
-                }
-            }
+        let Err(why) = rules.check(&path) else {
+            continue;
         };
         if refused < SHOWN {
             eprintln!("E9\t{layer}\t{path}\t{why}");
@@ -1249,4 +1329,279 @@ fn tempdir() -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("layer-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Set sparse-checkout to the closure of `layer` (spec §3.1), record the
+/// layer and install the hook. Prints the patterns.
+fn sparse_checkout(git: &Git, repo: &Repo, layer: &str) -> Result<ExitCode> {
+    let patterns = repo.sparse_patterns(layer).join("\n") + "\n";
+    // A `clone --no-checkout` has no index: sparse-checkout alone writes no files.
+    let unborn = !git.git_path("index")?.exists();
+    git.run_stdin(
+        &["sparse-checkout", "set", "--no-cone", "--stdin"],
+        patterns.as_bytes(),
+    )?;
+    if unborn {
+        git.run(&["checkout", "-q"])?;
+    }
+    setup(git, layer, false)?;
+    print!("{patterns}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `layer switch`: `layer checkout` of another layer in a Phase 1 sparse
+/// checkout. Sparse-checkout keeps a changed file that leaves the
+/// patterns, so a change in a layer outside the new closure stops it.
+fn switch(git: &Git, rev: &str, layer: &str) -> Result<ExitCode> {
+    if remapped(git)?.is_some() || !excluded_dirs(git)?.is_empty() {
+        bail!(
+            "layer switch does not work in a Josh clone: a Josh clone shows one layer. \
+             Clone again with the filter of `layer josh-filter {layer}`"
+        );
+    }
+    let Ok(old) = fs::read_to_string(git.git_path("layer")?) else {
+        bail!("no current layer: run `layer checkout {layer}` first");
+    };
+    let (repo, _) = load(git, rev, false)?;
+    known(&repo, layer)?;
+    let closure = repo.closure(layer);
+    let outside: Vec<(String, &str)> = Git::new(git.toplevel()?)
+        .status_paths()?
+        .into_iter()
+        .filter_map(|p| {
+            let o = repo.owner(&p).filter(|o| !closure.contains(*o))?;
+            Some((p, o))
+        })
+        .collect();
+    if !outside.is_empty() {
+        for (p, o) in outside.iter().take(20) {
+            eprintln!("{p}\towned by {o}, outside the closure of {layer}");
+        }
+        bail!(
+            "{} local changes outside the closure of {layer}: commit, stash or remove them first",
+            outside.len()
+        );
+    }
+    let code = sparse_checkout(git, &repo, layer)?;
+    eprintln!("layer: switched from {} to {layer}", old.trim());
+    Ok(code)
+}
+
+/// The working tree of a checkout, at clone paths: the tree at HEAD with
+/// the files that `git status` lists put in (untracked ones too). Only
+/// the changed files are read from the disk.
+struct Worktree {
+    files: BTreeMap<String, Oid>,
+    /// Each changed path, with `A`, `M` or `D` against HEAD.
+    changed: Vec<(char, String)>,
+}
+
+/// With `write_all`, store the blob of each changed file (to write a
+/// tree); else only of the `LAYER.toml` and `.layer/` files, which the
+/// model reads.
+fn worktree(git: &Git, write_all: bool) -> Result<Worktree> {
+    let top = Git::new(git.toplevel()?);
+    let mut files = top.ls_tree("HEAD")?;
+    let mut changed = Vec::new();
+    let (mut meta, mut other) = (Vec::new(), Vec::new());
+    for path in top.status_paths()? {
+        match fs::symlink_metadata(top.dir().join(&path)) {
+            // A nested repository: not a file of this one.
+            Ok(m) if m.is_dir() => {}
+            Ok(_) if write_all || layer_file_id(&path).is_some() || is_reserved(&path) => {
+                meta.push(path)
+            }
+            Ok(_) => other.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if files.remove(&path).is_some() {
+                    changed.push(('D', path));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for (paths, write) in [(meta, true), (other, false)] {
+        for (path, oid) in paths.iter().zip(top.hash_files(&paths, write)?) {
+            let c = match files.insert(path.clone(), oid.clone()) {
+                None => 'A',
+                Some(old) if old == oid => continue,
+                Some(_) => 'M',
+            };
+            changed.push((c, path.clone()));
+        }
+    }
+    changed.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(Worktree { files, changed })
+}
+
+/// What decides a change of a contribution: kind, content and record.
+type Sig = (Kind, Option<Oid>, Option<Record>);
+
+fn contribs_of<'r>(repo: &'r Repo, layer: &str) -> BTreeMap<&'r str, Sig> {
+    repo.layers
+        .get(layer)
+        .map(|l| {
+            l.contribs
+                .iter()
+                .map(|c| (c.target.as_str(), (c.kind, c.oid.clone(), c.record.clone())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `layer status`: the changes of the working tree against HEAD, grouped
+/// by what the hook and the view make of them. Rules come from `rev`, as
+/// in the pre-commit hook; kinds and staleness from the working tree.
+fn status(git: &Git, rev: &str) -> Result<ExitCode> {
+    let layer = current(git, None)?;
+    let remap = remapped(git)?;
+    let (head, _, map) = load_mapped(git, rev, true, remap.as_deref())?;
+    known(&head, &layer)?;
+    let rules = Rules::new(git, &layer, &head, &map)?;
+    let wt = worktree(git, false)?;
+    let (work, _, wmap) = load_tree(git, wt.files, true, remap.as_deref())?;
+    let shown = |p: &str| wmap.to_view(p).unwrap_or_else(|_| p.to_string());
+    let closure = head.closure(&layer);
+
+    let (mut own, mut refused) = (Vec::new(), Vec::new());
+    // (contributing layer, target) of each changed contribution.
+    let mut touched: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut records = BTreeSet::new();
+    for (c, path) in &wt.changed {
+        let rp = match rules.check(path) {
+            Ok(rp) => rp,
+            Err(mut why) => {
+                let owner = map.to_repo(path).ok().and_then(|rp| head.owner(&rp));
+                if !owner.is_some_and(|o| closure.contains(o)) {
+                    why += &format!("; outside the closure of {layer}");
+                }
+                refused.push(format!("{c} {path}\t{why}"));
+                continue;
+            }
+        };
+        let owner = head.owner(&rp).expect("a writable path has an owner");
+        match rp.strip_prefix(&format!("{}.layer/", prefix(owner))) {
+            Some("contrib.toml") => {
+                records.insert(owner.to_string());
+            }
+            Some(rest) if rest.starts_with("tree/") => {
+                touched.insert((owner.to_string(), rest["tree/".len()..].to_string()));
+            }
+            _ => own.push(format!("{c} {path}\t{owner}")),
+        }
+    }
+    // A record change without a file change: a whiteout, a new base.
+    for u in &records {
+        let (before, after) = (contribs_of(&head, u), contribs_of(&work, u));
+        for t in before.keys().chain(after.keys()) {
+            if before.get(t) != after.get(t) {
+                touched.insert((u.clone(), t.to_string()));
+            }
+        }
+    }
+    let winners = work.winners(&layer, &mut Vec::new());
+    let mut contribs = Vec::new();
+    for (u, t) in &touched {
+        let before = contribs_of(&head, u).remove(t.as_str());
+        let after = contribs_of(&work, u).remove(t.as_str());
+        let err = work
+            .diags
+            .iter()
+            .find(|d| d.is_error() && d.layer == *u && d.path == *t);
+        let added = if before.is_some() { 'M' } else { 'A' };
+        let (c, what) = match (&after, err, &before) {
+            (Some(a), _, _) => (added, a.0.to_string()),
+            (None, Some(d), _) => (added, format!("{} {}", d.code, d.msg)),
+            (None, None, Some(b)) => ('D', b.0.to_string()),
+            (None, None, None) => continue,
+        };
+        let mut line = format!("{c} {}\t{what}\t{u}", shown(t));
+        if after.is_some()
+            && let Some((w, _)) = winners.get(t.as_str())
+            && *w != u.as_str()
+        {
+            line += &format!("\thidden by {w}");
+        }
+        contribs.push(line);
+    }
+    let mut stale = Vec::new();
+    for l in work.closure(&layer) {
+        for c in work.layers.get(l).iter().flat_map(|l| &l.contribs) {
+            if c.stale {
+                stale.push(format!("{}\t{}\t{l}", shown(&c.target), c.kind));
+            }
+        }
+    }
+
+    let kind = match (&remap, rules.excluded.is_empty()) {
+        (Some(_), _) => "remapped Josh clone",
+        (None, false) => "Josh clone",
+        (None, true) => "checkout",
+    };
+    println!("Layer: {layer} ({kind})");
+    if own.is_empty() && contribs.is_empty() && refused.is_empty() {
+        println!("No changes.");
+    }
+    for (title, lines) in [
+        ("Own files:", own),
+        ("Contributions (view paths):", contribs),
+        ("Refused by the pre-commit hook:", refused),
+        ("Stale contributions (W1, `layer rebase`):", stale),
+    ] {
+        if !lines.is_empty() {
+            println!("{title}");
+            for l in lines {
+                println!("{l}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `layer diff`: `git diff` of two trees that hold the view of the layer
+/// at view paths. Only the paths that differ go into the trees.
+fn diff(git: &Git, revs: &[String], flags: Vec<String>, paths: &[String]) -> Result<ExitCode> {
+    let layer = current(git, None)?;
+    let remap = remapped(git)?;
+    let view = |rev: Option<&str>| -> Result<BTreeMap<String, Oid>> {
+        let files = match rev {
+            Some(r) => git.ls_tree(r)?,
+            None => worktree(git, true)?.files,
+        };
+        let (repo, _, map) = load_tree(git, files, true, remap.as_deref())?;
+        known(&repo, &layer)
+            .with_context(|| format!("in {}", rev.unwrap_or("the working tree")))?;
+        repo.view(&layer, &mut Vec::new())
+            .into_iter()
+            .map(|(p, e)| Ok((map.to_view(&p)?, e.oid)))
+            .collect()
+    };
+    let (from, to) = match revs {
+        [] => ("HEAD", None),
+        [a] => (a.as_str(), None),
+        [a, b] => (a.as_str(), Some(b.as_str())),
+        _ => bail!("at most two revisions"),
+    };
+    let (mut a, mut b) = (view(Some(from))?, view(to)?);
+    let same: Vec<String> = a
+        .iter()
+        .filter(|(p, o)| b.get(*p) == Some(*o))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for p in &same {
+        a.remove(p);
+        b.remove(p);
+    }
+    let tmp = tempdir()?;
+    let trees = (
+        git.write_tree(&a, &tmp.join("from.index")),
+        git.write_tree(&b, &tmp.join("to.index")),
+    );
+    fs::remove_dir_all(&tmp)?;
+    let mut args = vec!["diff".to_string()];
+    args.extend(flags);
+    args.extend([trees.0?, trees.1?, "--".to_string()]);
+    args.extend(paths.iter().cloned());
+    let code = git.run_inherit(&args)?;
+    Ok(ExitCode::from(u8::try_from(code).unwrap_or(2)))
 }
