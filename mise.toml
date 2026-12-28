@@ -16,6 +16,9 @@ nushell = "0.117.0"
 # node image (Kubernetes 1.37.0).
 "aqua:kubernetes-sigs/kind" = "0.33.0"
 "aqua:kubernetes/kubectl" = "1.37.4"
+# Replicates jj-server's SQLite file to S3 (docs/s3.md §6). mise.lock has
+# the asset SHA-256; it matches checksums.txt of the GitHub release.
+"aqua:benbjohnson/litestream" = "0.5.21"
 
 [settings]
 # Build cargo tools from source with their Cargo.lock, not prebuilt binaries.
@@ -92,7 +95,7 @@ description = "jj-layer e2e tests with fsmonitor.backend = watchman (docs/phase4
 run = "nu scripts/e2e-watchman.nu"
 
 [tasks.jj-server-spike]
-description = "jj-layer on a local jj-server (docs/jj-vfs-eval.md §6, docs/s3.md): --server-bin <dir> [--files N] [--keep] [--s3], or: e2e --server-bin <dir> [--s3]"
+description = "jj-layer on a local jj-server (docs/jj-vfs-eval.md §6, docs/s3.md): --server-bin <dir> [--files N] [--keep] [--s3 [--replicate]], or: e2e --server-bin <dir> [--s3]"
 depends = ["release"]
 run = "cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-spike.nu"
 
