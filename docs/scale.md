@@ -367,3 +367,23 @@ branches, 4 refresh rounds ran at the same time. The wall time gains
 less, because the push-back (6-11 s under its branch lock) now sets the
 pace. The loads were lower than in the table above, so compare pairs
 only. Same output: 8 of 8 runs equal a fresh build.
+
+### Cheaper push-back, 2026-12-28
+
+Same bench, same repo. "Before": `main` before the change. "After": the
+S3 check of `layer hook pre-receive` reads all hidden directories of a
+commit with one `git cat-file` (481 git processes per pushed commit
+before), and the copy of the pushed objects runs before the branch lock
+(`docs/secret-layers.md` §8.2, §8.4). Interleaved pairs, a run starts
+when the 1-minute load is under 9 (start 6.7-8.9, maximum 7.8-11.2).
+
+| Branches | Wall time before | Wall time after | Pushes/s before | Pushes/s after | Gain | Branch lock hold before | Branch lock hold after |
+|---|---|---|---|---|---|---|---|
+| 2 | 41.4 s; 35.3 s | 21.2 s; 19.8 s | 0.19; 0.23 | 0.38; 0.40 | 1.95x; 1.78x | 7.6 s; 5.9 s | 1.9 s; 1.7 s |
+| 4 | 25.6 s; 27.6 s | 15.5 s; 17.7 s | 0.31; 0.29 | 0.52; 0.45 | 1.65x; 1.56x | 8.0 s; 8.8 s | 1.9 s; 2.6 s |
+
+The upstream hook of one push-back takes 0.7 s instead of 5.0 s; a solo
+push takes 3.8-5.0 s instead of 7.4-8.6 s. With 4 branches the new
+script ran at the higher maximum load (2.1-2.6 more): a lower bound.
+Same output: 8 of 8 runs equal a fresh build. Same refusals: old and new
+hook give the same exit code and output on 29 push steps.

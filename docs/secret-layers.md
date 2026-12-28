@@ -756,7 +756,7 @@ nu scripts/audience-mirror-bench.nu <gen-large repo> --work <dir> --branches 4 [
 |---|---|
 | Storage | One store per audience with the filtered histories of its layers (layers of one audience share objects). Worst case: audiences × the readable part of the repo. Plus the builder: a full copy and the josh cache. Fixture after the run: upstream 864 KiB, builder 864 KiB, each mirror about 1.6 MiB (loose objects, one 4 KiB block each; `git gc` packs them). Large repos: §8.7 (1M files, 200 layers: mirror of all layers 112 MiB, builder 140 MiB). |
 | Refresh latency | One refresh per upstream push: `josh-filter` per allowed layer whose filtered history the push can change (§8.2 skip), one push per mirror. All these layers go to one `josh-filter -g` process (§8.8). 1M files: 1.7-1.8 s for a commit in a leaf layer, 2.4-2.6 s for a commit in a layer that all 200 layers include (§8.8; 43-45 s before the batch, §8.7). A polling refresh adds the poll interval. A direct upstream push (G5') reaches the mirrors before its `git push` returns, because the post-receive refresh runs in the push. |
-| Push latency | Push-back: 2 `josh-filter` runs plus those of the refresh, the upstream push with its hook, and the refresh. Fixture: median 3.3-4.5 s, see L1. One-layer push-back: 7-10 s at 100k files, 23-26 s at 1M (§8.7). |
+| Push latency | Push-back: 2 `josh-filter` runs plus those of the refresh, the upstream push with its hook, and the refresh. Fixture: median 3.3-4.5 s, see L1. One-layer push-back: 7-10 s at 100k files, 23-26 s at 1M (§8.7); a solo push at 1M 3.8-5.0 s after the S3 fix (§8.4). |
 | Concurrency | One lock per upstream branch serializes the push-backs to that branch; push-backs to other branches run at the same time (C2). The refresh runs per branch, outside the branch locks: rounds of different branches run at the same time (C5), and waiting requests of one branch share a round. Each `josh-filter` run takes a short josh lock; the pushes into one mirror take its lock. A push on a mirror that is behind is refused with a clear message (C3). A killed holder leaves its lock; the next waiter takes it over (K1-K4). Throughput: §8.4, T1. |
 | Commit IDs | Synthetic, as option a. |
 
@@ -993,6 +993,103 @@ Findings:
    acl` twice and josh-filter twice, all under its branch lock (§8.6
    item 1).
 
+**Cheaper push-back (branch `perf/mirror-pushback`, 2026-12-28).**
+Profile of one push-back at 1M files (repo and audiences as in T1, one
+push of `group0/l0` to `main` through `pub`, solo, load 8-11). Stage
+times come from the new `timing: push-back` line
+(`AUDIENCE_MIRROR_TIMING`); the upstream hook ran under `time` and
+`GIT_TRACE2_PERF`.
+
+| Stage | Before | After |
+|---|---|---|
+| Copy of the pushed objects from the quarantine | 175-270 ms, under the lock | 130-200 ms, before the lock |
+| Fetch of the upstream branch | 75-100 ms | 75-155 ms |
+| `layer acl` (two runs on a branch other than `main`) | 170-220 ms | 180-190 ms (the two runs at the same time) |
+| Forward filter | 60-75 ms | 55-90 ms |
+| Reverse filter and roundtrip check | 95-115 ms | 90-115 ms |
+| Upstream push | 4.8-5.5 s | 1.0-1.1 s |
+| of which the upstream pre-receive hook | 5.0 s | 0.67-0.69 s |
+| Branch lock hold | 5.6 s | 1.4-1.6 s |
+
+The top cost was S3 in `layer hook pre-receive`. It ran one `git
+rev-parse <rev>:<dir>` per hidden directory and commit (at the base, at
+each new commit and at its parent). `pub` has 199 hidden directories, so
+one pushed commit cost 481 git processes: 4.7 s of the 5.0 s hook. Now
+one `git cat-file --batch-check -Z` per commit reads all hidden
+directories (`Git::trees_at`). A record that starts with an object ID is
+a found entry, as `rev-parse` gives it (also a gitlink). The josh
+reverse filter already does the roundtrip check in the same process, so
+there was no separate check to skip.
+
+The second change moves the copy out of the lock (§8.2 step 1). The
+copy only adds objects to the trusted builder. Its ref is private to the
+push, because pushes to one branch now copy at the same time. With one
+ref per branch, the second update failed and the push failed with no
+message (e2e C1 and C3 failed in the first run). The copy also runs no
+auto gc: Git refused its `pack-refs` inside the quarantine on every push.
+
+What stays under the lock: fetch, ACL, forward filter, reverse filter
+(about 0.5 s together) and the upstream push (about 1 s: the hook 0.7 s,
+the receive-pack with its connectivity check 0.3 s). The hook still
+loads the layer state at the base for S1 (two walks of the tree for the
+`LAYER.toml` and contribution target blobs, about 0.25 s each).
+
+Enforcement parity: an old and a new `layer` binary as the upstream hook
+of two copies of the fixture upstream, 29 push steps. E10 on a sealed
+file, a sealed directory (edit and new file), `LAYER.toml`, a `.layer/`
+path and a root `LAYER.toml`; E12 on a hidden edit (with readers `""`,
+with no `LAYER_READERS`, and in a second secret layer), on `.layer/` of
+the hidden layer, a deleted hidden directory, a file or a gitlink in its
+place, an orphan, a merge of an orphan, a change and its revert, two
+commits, and a non-fast-forward revert; non-UTF-8 paths in a readable
+layer, in the hidden layer, in a directory name and in `.layer/`; and
+the accepted cases (owner, reader). Each step gives the same exit code
+and the same hook output with both binaries. New tests: `trees_at` equals
+`tree_at` (root, nested, non-ASCII name with a space, a blob, a gitlink,
+missing paths), and a gitlink in place of a hidden directory gives E12.
+
+e2e: two full runs of `audience-mirror-e2e.nu` (30-push loop) after the
+fix of the copy ref: all 28 cases PASS in both. Load 10-16 from other
+jobs. L1 median 2.9 s; 1.6 s. C2 overlap 2182 ms; 600 ms. C4 push exit
+0 after 4.1 s; 4.5 s. K4 waited 3.8 s; 3.0 s.
+
+T1 at 1M files, same bench as above. Old: script and `layer` binary of
+`main` before the change. Interleaved pairs (old-2, new-2, old-4, new-4,
+then again), a run starts when the 1-minute load is under 9; load
+sampled every 5 s:
+
+| Branches | Run | Script | Load start / max | Wall time | Pushes/s | Median push | Solo push | Median refresh | Median branch lock hold |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 1 | before | 8.2 / 10.9 | 41.4 s | 0.19 | 10.2 s | 7.7 s | 2.1 s | 7.6 s |
+| 2 | 1 | after | 8.1 / 9.4 | 21.2 s | 0.38 | 5.0 s | 3.8 s | 2.3 s | 1.9 s |
+| 2 | 2 | before | 8.9 / 8.9 | 35.3 s | 0.23 | 8.4 s | 7.4 s | 1.9 s | 5.9 s |
+| 2 | 2 | after | 6.7 / 7.8 | 19.8 s | 0.40 | 4.6 s | 4.1 s | 2.1 s | 1.7 s |
+| 4 | 1 | before | 8.7 / 8.7 | 25.6 s | 0.31 | 11.8 s | 8.1 s | 2.7 s | 8.0 s |
+| 4 | 1 | after | 7.3 / 11.2 | 15.5 s | 0.52 | 6.5 s | 3.9 s | 3.7 s | 1.9 s |
+| 4 | 2 | before | 7.4 / 8.6 | 27.6 s | 0.29 | 12.2 s | 8.6 s | 2.9 s | 8.8 s |
+| 4 | 2 | after | 7.4 / 10.7 | 17.7 s | 0.45 | 7.2 s | 5.0 s | 3.4 s | 2.6 s |
+
+The new script ran at the higher maximum load in both pairs with 4
+branches (2.1-2.6 more), so its gain there is a lower bound.
+
+Same output: after each run, every push landed once on its branch, no
+lock was left, and the refs of `pub.git` and `all.git` equal those of a
+fresh build from the same upstream (8 of 8 runs).
+
+Findings:
+
+1. The branch lock hold drops from 5.9-8.8 s to 1.7-2.6 s (3.4-4.2x),
+   and the solo push from 7.4-8.6 s to 3.8-5.0 s.
+2. Gain in wall time: 1.95x and 1.78x with 2 branches; 1.65x and 1.56x
+   with 4 branches.
+3. The refresh (2-4 s) now costs more than the push-back under its lock
+   (about 1.5-2.6 s). With 4 branches, the refresh rounds run at the
+   same time and share the josh and mirror locks and the CPU (median
+   3.4-3.7 s against 1.8-2.2 s solo).
+4. What would help next: the refresh in the push (a push that returns
+   before its refresh, §8.6 item 1), and the S1 state load at the base
+   in the hook (about 0.5 s).
+
 ### 8.5 Gate or mirror
 
 | | Gate in front of josh-proxy (§7.4) | Mirror per audience (§8) |
@@ -1039,9 +1136,11 @@ gc are in place (K1-K4, B1-B4, GC1).
      waits for one refresh round of its branch. A push could return
      before its refresh (the other mirrors then lag); R1 would need to
      wait.
-   - The push-back now sets the pace at 1M (6-11 s under its branch
-     lock, §8.4). Its fetch, two `layer acl` runs and two josh-filter
-     runs are the next target.
+   - The push-back held its branch lock 6-11 s at 1M. Done: one
+     `git cat-file` for the S3 lookups and the copy before the lock:
+     1.7-2.6 s, wall time 1.6-2.0x (§8.4, cheaper push-back). Left
+     under the lock: fetch, ACL, two josh-filter runs (about 0.5 s) and
+     the upstream push (about 1 s, of which the hook 0.7 s).
    - Compare-and-swap push (not built). Compute the reverse filter
      without the branch lock, on private refs, and push upstream with
      `--force-with-lease=<branch>:<old tip>`; a push that loses the race
