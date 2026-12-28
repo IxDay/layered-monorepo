@@ -1037,7 +1037,12 @@ files once. The daemon used 63 s CPU and 12 MB for the whole 1M run.
 Left: the first check-out (file writes) and the full builds of §7.6.
 Watchman picks the closest directory with a `.watchmanconfig` or a
 `.git` as its root, so a workspace inside another checkout makes it
-watch that whole checkout (`docs/phase4.md` §4, question 6).
+watch that whole checkout (`docs/phase4.md` §4, question 6). Since
+2026-12-28, `jj layer-add` with fsmonitor on writes `{}` to
+`.watchmanconfig` at the root of a workspace inside a checkout, so the
+watch root is the workspace. The layer working copy ignores an
+untracked `.watchmanconfig` at the root, so no commit gets it
+(`docs/phase4.md` §3.1, "Fix").
 
 ### 7.8 First check-out from a clone, 2026-12-26
 

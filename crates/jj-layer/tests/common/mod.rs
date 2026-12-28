@@ -261,7 +261,9 @@ impl Ws {
 pub fn disk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
     for e in fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
-        if p.file_name().unwrap() == ".jj" {
+        // `layer-add` can write an untracked `.watchmanconfig` at the root.
+        let name = p.file_name().unwrap();
+        if name == ".jj" || (dir == root && name == ".watchmanconfig") {
             continue;
         }
         if p.is_dir() {

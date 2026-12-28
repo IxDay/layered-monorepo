@@ -27,7 +27,7 @@ use jj_lib::working_copy::SnapshotOptions;
 use jj_local_working_copy::protos::local_working_copy as proto;
 use prost::Message as _;
 
-use crate::wc::BoxError;
+use crate::wc::{BoxError, WATCHMAN_CONFIG, ignores};
 
 /// The temporary state directory in `.jj/working_copy/`. `finish` moves
 /// its `tree_state` into place after jj commits the operation.
@@ -74,7 +74,8 @@ pub(crate) fn is_first(current: &TreeState) -> bool {
 }
 
 /// Why a plain first check-out is safer, or `None`. The directory must
-/// have only `.jj`, and the view only resolved files and symlinks.
+/// have only `.jj` (and the `.watchmanconfig` of `layer-add`), and the view
+/// only resolved files and symlinks.
 fn refuse(current: &TreeState, settings: &TreeStateSettings, view: &MergedTree) -> Option<String> {
     if !cfg!(unix) {
         return Some("not a Unix platform".into());
@@ -95,7 +96,8 @@ fn refuse(current: &TreeState, settings: &TreeStateSettings, view: &MergedTree) 
     let wc = current.working_copy_path();
     match fs::read_dir(wc) {
         Ok(mut dir) => {
-            if dir.any(|e| e.map_or(true, |e| e.file_name() != ".jj")) {
+            let own = |n: &std::ffi::OsStr| n == ".jj" || n == WATCHMAN_CONFIG;
+            if dir.any(|e| e.map_or(true, |e| !own(&e.file_name()))) {
                 return Some("the directory has files".into());
             }
         }
@@ -538,7 +540,7 @@ pub(crate) async fn first_check_out(
     if verify {
         // jj's own snapshot of the disk must give the view.
         let options = SnapshotOptions {
-            base_ignores: GitIgnoreFile::empty(),
+            base_ignores: ignores(&GitIgnoreFile::empty())?,
             progress: None,
             start_tracking_matcher: &EverythingMatcher,
             force_tracking_matcher: &NothingMatcher,
