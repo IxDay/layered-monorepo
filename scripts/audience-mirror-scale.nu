@@ -38,7 +38,7 @@ def refresh [script: path, state: path] {
 }
 
 def main [
-  --work: path # Work directory; must not exist. Default: .work/audience-mirror-scale
+  --work: path # Work directory; must not exist. Default: .work.noindex/audience-mirror-scale
   --files: int = 100000 # Own files in the generated repo
   --layers: int = 50 # Layers in the generated repo
   --seed: int = 1
@@ -58,7 +58,7 @@ def main [
     if (which $tool | is-empty) { error make {msg: $"($tool) not on PATH"} }
   }
   let script = $root | path join scripts audience-mirror.nu
-  let work = $work | default ($root | path join .work audience-mirror-scale) | path expand
+  let work = $work | default ($root | path join .work.noindex audience-mirror-scale) | path expand
   if ($work | path exists) { error make {msg: $"($work) exists; remove it first"} }
   mkdir $work
   touch ($work | path join $MARKER)

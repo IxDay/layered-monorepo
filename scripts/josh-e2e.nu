@@ -70,10 +70,10 @@ def commit-dir [dir: path] {
 }
 
 def main [
-  work?: path # Work directory. Default: .work/josh-e2e
+  work?: path # Work directory. Default: .work.noindex/josh-e2e
 ] {
   let root = $env.FILE_PWD | path dirname
-  let work = $work | default ($root | path join .work josh-e2e) | path expand
+  let work = $work | default ($root | path join .work.noindex josh-e2e) | path expand
   if ($work | path exists) {
     if not ($work | path join .josh-e2e | path exists) {
       error make {msg: $"refusing to delete ($work): this script did not create it"}

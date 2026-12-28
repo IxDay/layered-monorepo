@@ -12,7 +12,7 @@ binaries:
 ```sh
 mise install                 # rust, nushell, josh-cli, josh-proxy, watchman
 mise run release             # target/release/layer, jj-layer, examples/git-http
-mise run fixture             # small test repo in .work/fixture
+mise run fixture             # small test repo in .work.noindex/fixture
 ```
 
 The binaries:
@@ -310,7 +310,7 @@ view update and the check-out path.
 | `ci` | `lint` and `test`: what CI runs. | `mise run ci` |
 | `verify-branches` | Lint and test branches in parallel worktrees. | `mise run verify-branches -- feat/a feat/b --jobs 2` |
 | `fixture` | Build the small fixture repo. | `mise run fixture` |
-| `gen-large` | Generate a large repo. | `mise run gen-large -- .work/r100k --files 100000 --layers 50` |
+| `gen-large` | Generate a large repo. | `mise run gen-large -- .work.noindex/r100k --files 100000 --layers 50` |
 | `release` | Build the release binaries for the scripts. | `mise run release` |
 | `jj-scale` | jj-layer timings on a generated repo. | `mise run jj-scale -- --files 100000 --fsmonitor` |
 | `cross-client` | Phase 1, Josh and jj agree on the fixture. | `mise run cross-client -- --only platform` |
@@ -323,9 +323,35 @@ view update and the check-out path.
 | `audience-mirror-scale` | Mirror refresh timings. | `mise run audience-mirror-scale -- --files 100000 --layers 50` |
 | `jj-server-spike` | jj-layer on a local jj-server. | `mise run jj-server-spike -- --server-bin <dir>` |
 
-The e2e and scale scripts write to `.work/` by default.
+The e2e and scale scripts write to `.work.noindex/` by default.
 
-## 9. Where to read more
+## 9. Working on macOS
+
+On macOS, Spotlight (`mds`), `fseventsd` and `syspolicyd` react to each
+new file. A test run that makes many Git clones can push the machine
+load from 7 to 20 or more. These rules keep the load low:
+
+- Keep work folders in a folder whose name ends in `.noindex`. Spotlight
+  does not index it. All scripts write to `.work.noindex/` at the repo
+  top by default. `mise run test` and `verify-branches` set `TMPDIR` to
+  `.work.noindex/tmp` for the test binaries, unless `TMPDIR` is already
+  a `.noindex` path. If you give a script your own work folder, give it
+  a `.noindex` name too.
+- Build one target copy at a time. Each worktree with its own `target/`
+  makes Cargo build all crates again, and each build writes thousands
+  of files.
+- Limit the parallel compiler jobs with `CARGO_BUILD_JOBS`, for example
+  `CARGO_BUILD_JOBS=6 mise run test`. `verify-branches` uses 6 for each
+  branch.
+- Give each plain jj workspace inside a checkout its own watch root.
+  Watchman watches the closest directory above the workspace that has a
+  `.watchmanconfig` or a `.git`. Without a root file, it watches the
+  whole checkout. Write `{}` to `.watchmanconfig` at the workspace root
+  (`echo '{}' > <ws>/.watchmanconfig`). When `fsmonitor.backend` is
+  `watchman`, `jj layer-add` does this automatically for layer
+  workspaces (`docs/phase4.md` §3.1).
+
+## 10. Where to read more
 
 | Topic | File |
 |---|---|

@@ -122,7 +122,7 @@ def du-mb [dir: path] {
 }
 
 def main [
-  --work: path # Work directory; must not exist. Default: .work/jj-scale
+  --work: path # Work directory; must not exist. Default: .work.noindex/jj-scale
   --files: int = 100000 # Own files in the generated repo
   --layers: int = 50 # Layers in the generated repo
   --seed: int = 1
@@ -147,7 +147,7 @@ def main [
   let dirty = if (^git -C $root status --porcelain --untracked-files=no | is-empty) { "" } else { "+dirty" }
   let layer_note = if $layer == null { "default: biggest view" } else { "from --layer" }
 
-  let work = $work | default ($root | path join .work jj-scale) | path expand
+  let work = $work | default ($root | path join .work.noindex jj-scale) | path expand
   if ($work | path exists) { error make {msg: $"($work) exists; remove it first"} }
   mkdir $work
   touch ($work | path join $MARKER)

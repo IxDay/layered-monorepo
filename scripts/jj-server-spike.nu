@@ -19,6 +19,8 @@
 # The script makes its work directory (with a marker file), and deletes it
 # at the end (unless --keep). It stops only the processes it started.
 
+use noindex.nu
+
 const MARKER = ".jj-server-spike-work"
 
 # Each own source file of the layer in its view, as view paths.
@@ -237,7 +239,7 @@ def "main e2e" [
   if $server_bin == null { error make {msg: "--server-bin is required"} }
   let server_bin = $server_bin | path expand
   $env.PATH = $env.PATH | prepend ($client | path join examples)
-  let work = mktemp -d -t jj-server-e2e.XXXXXX
+  let work = mktemp -d -p (noindex tmp $root) jj-server-e2e.XXXXXX
   touch ($work | path join $MARKER)
   let started = start-server $work $server_bin
   $env.JJ_LAYER_TEST_BIN = $client | path join jj-layer-server
@@ -253,7 +255,7 @@ def "main e2e" [
 }
 
 def main [
-  --work: path # Work directory; must not exist. Default: .work/jj-server-spike
+  --work: path # Work directory; must not exist. Default: .work.noindex/jj-server-spike
   --files: int = 100000 # Own files in the generated repo
   --layers: int = 50 # Layers in the generated repo
   --seed: int = 1
@@ -278,7 +280,7 @@ def main [
     if not ($f | path exists) { error make {msg: $"($f) not found"} }
   }
 
-  let work = $work | default ($root | path join .work jj-server-spike) | path expand
+  let work = $work | default ($root | path join .work.noindex jj-server-spike) | path expand
   if ($work | path exists) { error make {msg: $"($work) exists; remove it first"} }
   mkdir $work
   touch ($work | path join $MARKER)

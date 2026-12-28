@@ -5,6 +5,8 @@
 # target dir: it shares the built dependencies and costs little disk, and
 # Cargo rebuilds only what the branch changed.
 
+use noindex.nu
+
 const MARKER = ".verify-branches"
 
 # Run lint and the parallel tests of each branch; print one row per branch.
@@ -12,17 +14,19 @@ def main [
   ...branches: string       # Branches (or commits) to verify
   --jobs (-j): int = 2      # Branches at the same time (each links jj: RAM)
   --base-target: string = "" # Warm target dir to clone (default: ./target)
-  --work: string = ""       # Work dir (default: .work/verify)
+  --work: string = ""       # Work dir (default: .work.noindex/verify)
   --no-lint                 # Skip fmt and clippy
   --keep-target             # Keep each branch target dir (disk: about 1-2 GB each)
 ] {
   let root = ($env.FILE_PWD | path dirname)
   cd $root
-  let work = if $work == "" { $root | path join .work verify } else { $work | path expand }
+  let work = if $work == "" { $root | path join .work.noindex verify } else { $work | path expand }
   let base = if $base_target == "" { $root | path join target } else { $base_target | path expand }
   mkdir $work
   touch ($work | path join $MARKER)
   let test_script = ($root | path join scripts test.nu)
+  # Temp files of the tests: in a folder that Spotlight skips.
+  let tmp = noindex tmp $root
   let results = (
     $branches | par-each --threads $jobs {|b|
       let name = ($b | str replace --all "/" "-")
@@ -38,7 +42,7 @@ def main [
         ^cp -c -R -p $base $target
       }
       let start = (date now)
-      let env_vars = {CARGO_TARGET_DIR: $target, CARGO_BUILD_JOBS: "6"}
+      let env_vars = {CARGO_TARGET_DIR: $target, CARGO_BUILD_JOBS: "6", TMPDIR: $tmp}
       let lint = if $no_lint { {exit_code: 0, stdout: "", stderr: ""} } else {
         with-env $env_vars {
           cd $wt
@@ -57,7 +61,10 @@ def main [
         with-env $env_vars {
           cd $wt
           mkdir scripts
-          if not ("scripts/test.nu" | path exists) { ^cp $test_script scripts/test.nu }
+          if not ("scripts/test.nu" | path exists) {
+            ^cp $test_script scripts/test.nu
+            ^cp ($root | path join scripts noindex.nu) scripts/noindex.nu
+          }
           ^nu scripts/test.nu | complete
         }
       )
@@ -87,7 +94,7 @@ def main [
 def "main clean" [--work: string = ""] {
   let root = ($env.FILE_PWD | path dirname)
   cd $root
-  let work = if $work == "" { $root | path join .work verify } else { $work | path expand }
+  let work = if $work == "" { $root | path join .work.noindex verify } else { $work | path expand }
   if not ($work | path join $MARKER | path exists) {
     error make {msg: $"($work) has no ($MARKER) marker: not made by this script"}
   }

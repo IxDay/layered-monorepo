@@ -197,7 +197,7 @@ def reduce [work: path, port: int, steps: list<record>, fail: int] {
 
 def main [
   seq?: string # Steps, comma-separated: <filter key>[@repo][!|~]. Default: the cross-client order
-  --work: path # Work directory. Default: .work/josh-proxy-repro
+  --work: path # Work directory. Default: .work.noindex/josh-proxy-repro
   --port: int = 8781 # josh-proxy port; the upstream uses port + 1
   --reduce # Then remove each step that the failure does not need
   --keep-going # Do not stop at the first failed step
@@ -205,7 +205,7 @@ def main [
   --repack: int = 0 # Experiment: `git repack -a -d --keep-unreachable` the overlay repo after every N steps
 ] {
   let root = $env.FILE_PWD | path dirname
-  let work = $work | default ($root | path join .work josh-proxy-repro) | path expand
+  let work = $work | default ($root | path join .work.noindex josh-proxy-repro) | path expand
   let target = $env.CARGO_TARGET_DIR? | default ($root | path join target)
   $env.PATH = $env.PATH | prepend [($target | path join release examples)]
   for tool in [git-http josh-proxy] {

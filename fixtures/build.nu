@@ -23,9 +23,9 @@ def blob [path: string] {
 }
 
 def main [
-  out?: path # Output directory. Default: .work/fixture
+  out?: path # Output directory. Default: .work.noindex/fixture
 ] {
-  let out = $out | default ($env.FILE_PWD | path join .. .work fixture) | path expand
+  let out = $out | default ($env.FILE_PWD | path join .. .work.noindex fixture) | path expand
   if ($out | path exists) {
     if not ($out | path join .git fixture | path exists) {
       error make {msg: $"refusing to delete ($out): this script did not create it"}

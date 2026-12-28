@@ -398,7 +398,7 @@ push. To repeat:
 
 ```sh
 cargo build --release -p layer --bins --examples
-nu scripts/josh-proxy-e2e.nu .work/gate-e2e --port 8831 --bin target/release
+nu scripts/josh-proxy-e2e.nu .work.noindex/gate-e2e --port 8831 --bin target/release
 ```
 
 | ID | Result | Evidence (one run) |
@@ -707,8 +707,8 @@ A real host can map `<host>/<audience>/<layer>.git` to these refs with
 ```sh
 cargo build --release -p layer --bins --examples
 nu scripts/audience-mirror.nu build public --readers "" --upstream <mono.git> --state <dir> --out <public.git>
-nu scripts/audience-mirror-e2e.nu .work/mirror-e2e --port 8901 --bin target/release
-nu scripts/audience-mirror-e2e.nu .work/mirror-t1 --port 8901 --bin target/release --only T --bench 10   # T1 only
+nu scripts/audience-mirror-e2e.nu .work.noindex/mirror-e2e --port 8901 --bin target/release
+nu scripts/audience-mirror-e2e.nu .work.noindex/mirror-t1 --port 8901 --bin target/release --only T --bench 10   # T1 only
 nu scripts/audience-mirror.nu gc --state <dir>
 nu scripts/audience-mirror-scale.nu --files 100000 --layers 50   # §8.7
 ```

@@ -1,7 +1,7 @@
 # Fixtures
 
 `build.nu [dir]` builds a small Git repo that uses every rule of
-`spec/layers.md`. Default output: `.work/fixture` (gitignored). The build is
+`spec/layers.md`. Default output: `.work.noindex/fixture` (gitignored). The build is
 deterministic: HEAD is always `97f8462`.
 
 | Layer | Includes | Shows |

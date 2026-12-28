@@ -25,7 +25,7 @@ the small fixture (`fixtures/build.nu`) only.
 
 ```sh
 mise install
-mise run cross-client                    # writes to .work/cross-client; exit 1 on a DIFF or FAIL
+mise run cross-client                    # writes to .work.noindex/cross-client; exit 1 on a DIFF or FAIL
 mise run cross-client -- --only platform # one layer (comma-separated list)
 ```
 
