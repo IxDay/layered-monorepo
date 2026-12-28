@@ -218,9 +218,9 @@ def s3-env [] {
 def s3-keys [s3: record] {
   let auth = $"user = \"($env.AWS_ACCESS_KEY_ID):($env.AWS_SECRET_ACCESS_KEY)\"\n"
   mut keys = []
-  mut token = null
+  mut token = ""
   loop {
-    let q = {list-type: 2, prefix: "blobs/"} | if $token == null { $in } else { $in | insert continuation-token $token }
+    let q = {list-type: 2, prefix: "blobs/"} | if $token == "" { $in } else { $in | insert continuation-token $token }
     let url = $"($s3.endpoint)/($s3.bucket)?($q | url build-query)"
     let xml = $auth | ^curl -sS --fail-with-body -K - --aws-sigv4 $"aws:amz:($s3.region):s3" $url | from xml
     let tags = $xml.content
