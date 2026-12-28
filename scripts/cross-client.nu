@@ -129,7 +129,6 @@ const NA = {
   no-lower: "the layer includes no layer: nothing to override or white out"
   overlay: "an overlay clone hides every .layer/: it cannot create a contribution (docs/josh.md §4, B5-B8) or run `layer` commands (B12)"
   no-stale: "the layer has no stale contribution in the fixture (only platform has one)"
-  remap-rebase: "`layer rebase` refuses a remapped clone: it writes repo paths"
 }
 
 def na-reason [layer: string, client: string, mode: string, kind: string] {
@@ -139,7 +138,7 @@ def na-reason [layer: string, client: string, mode: string, kind: string] {
       if $e.lower == null { "no-lower" } else if $mode == overlay { "overlay" } else { null }
     }
     rebase => {
-      if not $e.rebase { "no-stale" } else if $mode == overlay { "overlay" } else if $client == josh and $mode == remap { "remap-rebase" } else { null }
+      if not $e.rebase { "no-stale" } else if $mode == overlay { "overlay" } else { null }
     }
     _ => null
   }
@@ -405,6 +404,7 @@ def apply-edit [client: string, mode: string, layer: string, kind: string, ids: 
       if $client == jj {
         must "jj layer-rebase" { ^jj-layer layer-rebase } | ignore
       } else {
+        # A remapped clone rebases its own layer, at clone paths.
         must "layer rebase" { ^layer rebase } | ignore
       }
     }
