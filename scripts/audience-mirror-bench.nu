@@ -127,7 +127,12 @@ def main [
     for r in ($rows | where not ok) { print -e $"push failed on ($r.branch): ($r.err)" }
     let landed = $bs | each {|br| ^git -C $mono log --format=%s $br | lines | where ($it | str starts-with $"bench ($br) ") | length }
     let trace = $state | path join trace.tsv
-    let holds = if ($trace | path exists) { open --raw $trace | lines | parse "{b}\t{s}\t{e}" | each {|t| ($t.e | into int) - ($t.s | into int) } } else { [] }
+    let spans = if ($trace | path exists) { open --raw $trace | lines | parse "{b}\t{s}\t{e}" | update s { into int } | update e { into int } } else { [] }
+    # Branch lock holds, and refresh rounds (`refresh:<branch>`; scripts
+    # with a refresh per branch write them).
+    let holds = $spans | where not ($it.b | str starts-with "refresh:") | each {|t| $t.e - $t.s }
+    let rspans = $spans | where ($it.b | str starts-with "refresh:")
+    let par_refresh = $rspans | each {|x| $rspans | where s <= $x.s and e > $x.s | length } | append 0 | math max
     let rounds = $rows | get refresh | flatten
     let locks = ($state | path join lock | path exists) or (($state | path join locks | path exists) and (ls -a ($state | path join locks) | is-not-empty))
 
@@ -144,7 +149,7 @@ def main [
       median_push_ms: (do $med ($rows | get ms)), max_push_ms: ($rows | get ms | math max)
       solo_push_ms: (do $med ($solo | get ms)), solo_refresh_ms: (do $med ($solo | get refresh | flatten))
       refresh_rounds: ($rounds | length), median_refresh_ms: (do $med $rounds)
-      median_lock_hold_ms: (do $med $holds)
+      median_lock_hold_ms: (do $med $holds), max_parallel_refresh: $par_refresh
       landed: $landed, locks_left: $locks, refs_equal_fresh_build: $same, build_s: $build_s
     }
   } catch {|e|
