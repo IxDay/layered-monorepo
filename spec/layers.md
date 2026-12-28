@@ -269,8 +269,7 @@ paths move:
    view: all layers of the closure, not the own directory of L. A command
    that takes view paths treats the root as no path (for example the log
    of the closure, or all contributions of L). A command that needs one
-   file (override, whiteout) refuses the root. (PROPOSED: waits for the
-   owner's decision.)
+   file (override, whiteout) refuses the root. (Decided 2026-12-28.)
 
 Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 `core/`. So a Josh clone made with `layer josh-filter --remap` and a
