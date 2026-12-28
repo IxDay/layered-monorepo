@@ -130,7 +130,7 @@ description = "Deploy jj-server into the S3 kind cluster; builds the image if mi
 run = "nu scripts/jj-server-env.nu deploy"
 
 [tasks.jj-server-test]
-description = "Test jj-server in kind from the host: layer workspace, lag, pod restart, disaster (docs/s3.md §7): --server-bin <dir>"
+description = "Test jj-server in kind from the host: layer workspace, lag, pod restart, restart loop, disaster (docs/s3.md §7): --server-bin <dir>"
 run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins && nu scripts/jj-server-env.nu test"
 
 [tasks.jj-server-undeploy]

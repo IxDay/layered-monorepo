@@ -18,5 +18,12 @@ jj-lib = "=0.48.0"
 # jj-server is not on crates.io: pinned to one commit on jj-lib 0.48.0.
 # Bump `rev` and run `cargo update -p jj-server-lib` together.
 jj-server-lib = { git = "https://github.com/jj-vcs/jj-server", rev = "44ce9be3a2942893346a251dad0661abb235ab9b" }
+# For the retry wrapper (src/retry.rs). The versions of jj-server-lib's
+# Cargo.lock: tonic must match, so that its errors downcast.
+async-trait = "0.1"
+futures = "0.3"
+tokio = { version = "1", features = ["time"] }
+tonic = "0.12"
+tracing = "0.1"
 
 [workspace]

@@ -3585,9 +3585,14 @@ dependencies = [
 name = "jj-layer-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "futures 0.3.34",
  "jj-layer",
  "jj-lib",
  "jj-server-lib",
+ "tokio",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]

@@ -114,23 +114,91 @@ def wait-ready [old: string, --timeout: duration = 300sec] {
   secs-since $t0
 }
 
-# Pod Ready does not mean that the node port already routes to the new pod.
-# Wait until an authenticated read through the host port works (the layer
-# client in workspace `ws`, which reads the op heads from the server).
-# Returns the seconds and the errors of the failed tries.
-def wait-serving [ws: path, --timeout: duration = 60sec] {
+# Run the layer client in workspace `ws`, read-only. Its debug log counts
+# the calls it retried (crates/jj-layer-server/src/retry.rs).
+def layer-read [ws: path, args: list<string>] {
   let t0 = now-secs
-  mut errors = []
-  loop {
-    let r = do { cd $ws; ^$env.JJ_LAYER_BIN --ignore-working-copy log --no-graph -r "@-" -T commit_id } | complete
-    if $r.exit_code == 0 { break }
-    $errors = $errors | append ($r.stderr | lines | where $it =~ "(?i)error|status" | str join " | " | str substring 0..200)
-    if (now-secs) - $t0 > ($timeout / 1sec) {
-      error make {msg: $"server not serving through ($URL) after ($timeout): ($errors | last)"}
-    }
-    sleep 200ms
+  let r = with-env {JJ_LOG: "jj_layer_server=debug"} {
+    do { cd $ws; ^$env.JJ_LAYER_BIN --ignore-working-copy ...$args } | complete
   }
-  {serving_secs: (secs-since $t0), failed_reads: ($errors | length), first_error: ($errors | get -o 0)}
+  {
+    exit: $r.exit_code
+    secs: (secs-since $t0)
+    retries: ($r.stderr | lines | where $it =~ "; retrying" | length)
+    error: (if $r.exit_code != 0 { $r.stderr | lines | where $it =~ "(?i)error|status" | str join " | " | str substring 0..300 })
+  }
+}
+
+# The first client command after a restart. Pod Ready does not mean that
+# the node port already routes to the new pod (docs/s3.md §8); the client
+# must retry through that window itself, so the command must pass.
+def first-read [ws: path] {
+  let r = layer-read $ws [log --no-graph -r "@-" -T commit_id]
+  if $r.exit == 0 {
+    {first_read_secs: $r.secs, first_read_retries: $r.retries}
+  } else {
+    error make {msg: $"first read after the restart failed: ($r.error)"}
+  }
+}
+
+# (e) `n` pod restarts while one client runs reads without a pause. No read
+# may fail. Returns the restarts and the reads.
+# The reads: op heads, operation and view (log), all trees (file list), the
+# 100 edited files (diff --stat).
+def restart-loop [ws: path, n: int, work: path] {
+  let done = $work | path join restart-loop-done
+  let hundred = 'description(exact:"hundred\n")'
+  let reads = [
+    [log --no-graph -r "@-" -T commit_id]
+    [file list -r $hundred]
+    [diff --stat -r $hundred]
+  ]
+  for args in $reads {
+    let r = layer-read $ws $args
+    if $r.exit != 0 { error make {msg: $"\(e\) read ($args) fails before the restarts: ($r.error)"} }
+  }
+  let out = [restarter reader] | par-each {|role|
+    if $role == restarter {
+      let rows = try {
+        1..$n | each {|i|
+          let uid = (pod).metadata.uid
+          kc -n $NS delete pod $POD --wait=false | ignore
+          let ready = wait-ready $uid
+          # Let some reads reach the new pod before the next restart.
+          sleep 1sec
+          {restart: $i, ready_secs: $ready}
+        }
+      } catch {|e| touch $done; error make {msg: $e.msg} }
+      touch $done
+      {role: $role, rows: $rows}
+    } else {
+      mut rows = []
+      mut k = 0
+      let t0 = now-secs
+      while not ($done | path exists) and (now-secs) - $t0 < 900 {
+        $rows = $rows | append (layer-read $ws ($reads | get ($k mod ($reads | length))) | insert cmd ($reads | get ($k mod ($reads | length)) | first))
+        $k += 1
+      }
+      {role: $role, rows: $rows}
+    }
+  }
+  let restarts = $out | where role == restarter | get 0.rows
+  let rows = $out | where role == reader | get 0.rows
+  let failed = $rows | where exit != 0
+  let summary = {
+    restarts: ($restarts | length)
+    ready_secs: $"($restarts | get ready_secs | math min) to ($restarts | get ready_secs | math max)"
+    reads: ($rows | length)
+    failed_reads: ($failed | length)
+    reads_with_retries: ($rows | where retries > 0 | length)
+    retries: ($rows | get retries | math sum)
+    max_read_secs: ($rows | get secs | math max)
+    max_read_secs_without_retry: ($rows | where retries == 0 | get secs | append 0 | math max)
+  }
+  if ($failed | is-not-empty) {
+    error make {msg: $"\(e\) ($failed | length) of ($rows | length) reads failed: ($summary | to nuon)\n($failed | to md)"}
+  }
+  $summary
 }
 
 def pvc-uid [] {
@@ -308,8 +376,9 @@ def "main undeploy" [
 }
 
 # Tests from the host on a fresh deploy: (a) a layer workspace on the
-# in-cluster server, (d) the replication lag, (b) a pod restart, (c) the
-# loss of the pod and its volume, restored from S3.
+# in-cluster server, (d) the replication lag, (b) a pod restart, (e) pod
+# restarts while a client reads, (c) the loss of the pod and its volume,
+# restored from S3.
 def "main test" [
   --server-bin: path # Directory with the jj-server CLI `jj` (host build)
   --client-bin: path # Directory with jj-layer-server. Default: <crate target>/release
@@ -319,6 +388,7 @@ def "main test" [
   --layers: int = 10 # Layers in the generated repo
   --seed: int = 2
   --lag-samples: int = 5 # Writes for the lag measure
+  --restarts: int = 10 # Pod restarts in (e); 0 skips (e)
   --verify # Set JJ_LAYER_VERIFY_VIEW=1
   --keep # Keep the work directory
 ] {
@@ -441,7 +511,7 @@ def "main test" [
     let p1 = pod
     let pvc1 = pvc-uid
     if $pvc1 != $pvc0 { error make {msg: "(b) the new pod has a new volume"} }
-    let serve_b = wait-serving $ws
+    let serve_b = first-read $ws
     let c2 = new-client $work $server_bin $URL second $layer $own $view
     let ex_b = export-git $server_bin ($work | path join export-b.git)
     if $ex_b.trees != $git_trees { error make {msg: $"\(b\) trees ($ex_b.trees)"} }
@@ -456,6 +526,12 @@ def "main test" [
       lag_bookmarks: $ex_b.lag_bookmarks
     } | merge (restore-info $p1)
     print $"\n\(b\) pod restart: ($b)"
+
+    # (e) Pod restarts while a client reads.
+    if $restarts > 0 {
+      let e = restart-loop $ws $restarts $work
+      print $"\n\(e\) ($restarts) pod restarts while a client reads: ($e)"
+    }
 
     # (c) Disaster: the pod and its volume are lost.
     let drain_c = drain $h
@@ -476,7 +552,7 @@ def "main test" [
     if $again != $lost {
       error make {msg: $"\(c\) data in the bucket differs after the restore: ($lost | zip $again | where {|p| $p.0 != $p.1 } | to nuon)"}
     }
-    let serve_c = wait-serving $ws
+    let serve_c = first-read $ws
     let c3 = new-client $work $server_bin $URL third $layer $own $view
     let ex_c = export-git $server_bin ($work | path join export-c.git)
     if $ex_c.trees != $git_trees { error make {msg: $"\(c\) trees ($ex_c.trees)"} }
