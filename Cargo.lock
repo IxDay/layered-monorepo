@@ -2410,6 +2410,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures 0.3.34",
+ "gix",
  "jj-cli",
  "jj-lib",
  "jj-local-working-copy",
