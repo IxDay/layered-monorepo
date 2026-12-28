@@ -2,8 +2,9 @@
 //! §6). Layer workspaces keep the `layer` working copy, so the server gets
 //! no workspace record.
 
+mod retry;
+
 use jj_lib::store_factories::StoreFactories;
-use jj_server_lib::StoreFactoriesExt as _;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -12,7 +13,7 @@ fn main() -> ExitCode {
 
 fn jj_server_stores() -> StoreFactories {
     let mut stores = StoreFactories::empty();
-    stores.add_jj_server();
+    retry::add_jj_server(&mut stores);
     stores
 }
 
