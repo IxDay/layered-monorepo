@@ -16,8 +16,16 @@
 # bytes. jj-server's /metrics gives the read RPCs (one per object), and its
 # SQLite database the trees and blobs it stores.
 #
+# With --s3, jj-server keeps file contents in an S3-compatible bucket
+# instead of a disk directory (docs/s3.md). The S3 settings come from the
+# environment (`scripts/s3-env.nu env`): AWS_ENDPOINT_URL, AWS_REGION,
+# AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and S3_BUCKET. The script then
+# checks that each blob of the server is an object in the bucket, restarts
+# the server, and reads the state back with a second, new client.
+#
 # The script makes its work directory (with a marker file), and deletes it
-# at the end (unless --keep). It stops only the processes it started.
+# at the end (unless --keep). It stops only the processes it started. It
+# does not delete objects in the bucket.
 
 use noindex.nu
 
@@ -190,20 +198,82 @@ def steps [s: record, mono: path, ws: path, layer: string, own: list<string>, bi
   {rows: $rows, views: [$view1 $view2]}
 }
 
-# Start jj-server with SQLite and a disk blob store in <work>/server, and
-# count-proxy in front of it, on free ports. Clients use `url`.
-def start-server [work: path, server_bin: path] {
+# The S3 settings from the environment. The keys stay in the environment:
+# jj-server reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY itself.
+def s3-env [] {
+  let need = [AWS_ENDPOINT_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY S3_BUCKET]
+  let missing = $need | where ($env | get -o $it | default "" | is-empty)
+  if ($missing | is-not-empty) {
+    error make {msg: $"--s3 needs ($missing | str join ', ') in the environment \(scripts/s3-env.nu env\)"}
+  }
+  {
+    endpoint: ($env.AWS_ENDPOINT_URL | str trim --right --char "/")
+    region: ($env.AWS_REGION? | default "us-east-1")
+    bucket: $env.S3_BUCKET
+  }
+}
+
+# The jj-server blob objects in the bucket (keys under blobs/, with size),
+# by ListObjectsV2 with SigV4. curl reads the keys from stdin, not argv.
+def s3-keys [s3: record] {
+  let auth = $"user = \"($env.AWS_ACCESS_KEY_ID):($env.AWS_SECRET_ACCESS_KEY)\"\n"
+  mut keys = []
+  mut token = null
+  loop {
+    let q = {list-type: 2, prefix: "blobs/"} | if $token == null { $in } else { $in | insert continuation-token $token }
+    let url = $"($s3.endpoint)/($s3.bucket)?($q | url build-query)"
+    let xml = $auth | ^curl -sS --fail-with-body -K - --aws-sigv4 $"aws:amz:($s3.region):s3" $url | from xml
+    let tags = $xml.content
+    let text = {|t| $tags | where tag == $t | get -o 0.content.0.content | default "" }
+    $keys ++= ($tags | where tag == Contents | each {|c|
+      let f = {|t| $c.content | where tag == $t | get 0.content.0.content }
+      {key: (do $f Key), size: (do $f Size | into int)}
+    })
+    if (do $text IsTruncated) != "true" { break }
+    $token = do $text NextContinuationToken
+  }
+  $keys
+}
+
+# Check that each blob that the server keeps outside SQLite is an object in
+# the bucket (key blobs/<2 hex>/<2 hex>/<blob id>).
+def s3-check [s3: record, db: path, before: list] {
+  let keys = s3-keys $s3
+  let have = $keys | get key
+  let blobs = open $db | query db "select lower(hex(blob_id)) as id from blobs where inline_content is null and content_size > 0"
+  let missing = $blobs | where {|b| $"blobs/($b.id | str substring 0..<2)/($b.id | str substring 2..<4)/($b.id)" not-in $have }
+  let new = $keys | where key not-in $before
+  {
+    server_blobs: ($blobs | length)
+    missing_in_bucket: ($missing | length)
+    bucket_objects: ($keys | length)
+    new_objects: ($new | length)
+    new_mb: (($new | get size | math sum | default 0) / 1024 / 1024 | math round --precision 1)
+  }
+}
+
+# Start jj-server with SQLite in <work>/server, and file contents in a disk
+# directory there or, with `s3`, in that bucket. Put count-proxy in front of
+# it, on free ports. Clients use `url`. A second call reuses the database.
+def start-server [work: path, server_bin: path, s3: any = null] {
   let port = free-port 18100 18199
   let metrics = free-port 18200 18299
   let pport = free-port 18300 18399
   let srv = $work | path join server
-  mkdir ($srv | path join blobs)
+  mkdir $srv
   let db = $srv | path join meta.sqlite
+  let blob_args = if $s3 == null {
+    mkdir ($srv | path join blobs)
+    [--blob-store local --blob-path ($srv | path join blobs)]
+  } else {
+    # With an endpoint, jj-server uses path-style URLs.
+    [--blob-store s3 --s3-bucket $s3.bucket --s3-endpoint $s3.endpoint --s3-region $s3.region]
+  }
   job spawn {
     try {
       (^($server_bin | path join jj-server) --host 127.0.0.1 --port $port --store-type sqlite
-        --sqlite-path $db --blob-store local --blob-path ($srv | path join blobs)
-        --metrics-listen $"127.0.0.1:($metrics)" o+e> ($srv | path join server.log))
+        --sqlite-path $db ...$blob_args
+        --metrics-listen $"127.0.0.1:($metrics)" o+e>> ($srv | path join server.log))
     }
   } | ignore
   let proxy_stats = $srv | path join proxy.stats
@@ -227,11 +297,44 @@ def client-bin [root: path, dir: any] {
   $dir | default ($target | path join release) | path expand
 }
 
+# With --s3: check the bucket, restart the server on the same database and
+# bucket, and read the state back with a new client: a new `mono`
+# workspace and a new layer workspace at commit `hundred`. Its view tree
+# must equal `view` (the view of `hundred` in the first client), and its
+# files must have the edits.
+def second-client [work: path, server_bin: path, s3: record, before: list, db: path, layer: string, own: list<string>, view: string] {
+  let bucket = s3-check $s3 $db $before
+  if $bucket.missing_in_bucket > 0 {
+    error make {msg: $"($bucket.missing_in_bucket) blobs of the server are missing in the bucket"}
+  }
+  stop-server $work
+  sleep 500ms
+  let started = start-server $work $server_bin $s3
+  let mono = $work | path join mono-second
+  ^($server_bin | path join jj) server init --server $started.url --repo-id spike --workspace-name second --working-copy-type local $mono
+  jj $mono sparse set --clear | ignore
+  jj $mono new main | ignore
+  jj $mono layer-add ../ws-second $layer | ignore
+  let ws = $work | path join ws-second
+  let secs = jj $ws new 'description(exact:"hundred\n")'
+  let got = view-tree $ws
+  if $got != $view {
+    error make {msg: $"second client: view tree ($got), expected ($view)"}
+  }
+  let want = $own | first 100
+  let edited = $want | where {|f| open --raw ($ws | path join $f) | str contains "edit 100" } | length
+  if $edited != ($want | length) {
+    error make {msg: $"second client: ($edited) of ($want | length) edited files have the edit"}
+  }
+  $bucket | merge {second_client_checkout_secs: $secs, second_client_view_tree: "equal", second_client_edited_files: $edited}
+}
+
 # Run the jj-layer e2e tests against a local jj-server: the harness runs
 # jj-layer-server (JJ_LAYER_TEST_BIN) and reads JJ_LAYER_TEST_SERVER.
 def "main e2e" [
   --server-bin: path # Directory with jj-server and the jj-server CLI `jj`
   --client-bin: path # Directory with jj-layer-server and examples/count-proxy. Default: <crate target>/release
+  --s3 # Keep file contents in the S3 bucket of the environment (docs/s3.md)
   ...filter: string # Test name filter, passed to the test binary
 ] {
   let root = $env.FILE_PWD | path dirname
@@ -241,16 +344,23 @@ def "main e2e" [
   $env.PATH = $env.PATH | prepend ($client | path join examples)
   let work = mktemp -d -p (noindex tmp $root) jj-server-e2e.XXXXXX
   touch ($work | path join $MARKER)
-  let started = start-server $work $server_bin
+  let s3 = if $s3 { s3-env }
+  let before = if $s3 != null { s3-keys $s3 | get key } else { [] }
+  let started = start-server $work $server_bin $s3
   $env.JJ_LAYER_TEST_BIN = $client | path join jj-layer-server
   $env.JJ_LAYER_TEST_SERVER = $started.url
   $env.JJ_LAYER_TEST_SERVER_CLI = $server_bin | path join jj
   $env.JJ_SERVER_USE_DAEMON = "0"
   let r = do { cd $root; ^cargo test --locked -p jj-layer --test e2e -- ...$filter } | complete
+  let check = if $s3 != null { s3-check $s3 $started.db $before }
   stop-server $work
   if ($work | path join $MARKER | path exists) { rm -r $work }
   print $r.stdout
   print --stderr $r.stderr
+  if $check != null {
+    print $"bucket: ($check)"
+    if $check.missing_in_bucket > 0 { error make {msg: "blobs of the server are missing in the bucket"} }
+  }
   if $r.exit_code != 0 { error make {msg: "e2e tests failed on jj-server"} }
 }
 
@@ -266,6 +376,7 @@ def main [
   --server-bin: path # Directory with jj-server and the jj-server CLI `jj`
   --skip-git # Run the jj-server steps only
   --verify # Set JJ_LAYER_VERIFY_VIEW=1
+  --s3 # Keep file contents in the S3 bucket of the environment (docs/s3.md)
 ] {
   let root = $env.FILE_PWD | path dirname
   let target = $env.CARGO_TARGET_DIR? | default ($root | path join target)
@@ -326,7 +437,9 @@ def main [
       $r | insert trees {one: (do $tree one), hundred: (do $tree hundred)}
     }
 
-    let started = start-server $work $server_bin
+    let s3 = if $s3 { s3-env }
+    let before = if $s3 != null { s3-keys $s3 | get key } else { [] }
+    let started = start-server $work $server_bin $s3
     let url = $started.url
     let s = {server: ($started | insert closure (closure $gen $layer))}
     let db = $started.db
@@ -359,9 +472,10 @@ def main [
       one: (^git -C $export rev-parse "spike-one^{tree}" | str trim)
       hundred: (^git -C $export rev-parse "spike-hundred^{tree}" | str trim)
     }
+    let remote = if $s3 != null { second-client $work $server_bin $s3 $before $db $layer $own $r.views.1 }
     let disk = {
       server_db_mb: (^du -sk $db | split row "\t" | first | into int | $in / 1024 | math round)
-      server_blobs_mb: (^du -sk ($srv | path join blobs) | split row "\t" | first | into int | $in / 1024 | math round)
+      server_blobs_mb: (if $s3 == null { ^du -sk ($srv | path join blobs) | split row "\t" | first | into int | $in / 1024 | math round })
       mono_jj_kb: (^du -sk ($monos | path join .jj) | split row "\t" | first | into int)
       ws_jj_kb: (^du -sk ($wss | path join .jj) | split row "\t" | first | into int)
       git_repo_mb: (^du -sk ($gen | path join .git) | split row "\t" | first | into int | $in / 1024 | math round)
@@ -373,6 +487,9 @@ def main [
     print ($stored | to md)
     print $"server disk: ($disk)"
     print $"trees on jj-server: ($trees)"
+    if $remote != null {
+      print $"\nS3 bucket and second client: ($remote)"
+    }
     if $git_run != null {
       print "\nGit backend steps:"
       let both = $git_run.rows | zip ($r.rows) | each {|p| {step: $p.0.step, git_secs: $p.0.secs, server_secs: $p.1.secs} }
