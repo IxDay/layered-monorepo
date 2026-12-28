@@ -5,7 +5,7 @@ they show the same files for a layer, and does the same edit give the same
 monorepo tree from each client?
 
 Short answer: **yes, on the fixture, for 7 edit kinds.** 24 read cases
-(4 layers, 6 client modes) and 130 edit cases match. Each client
+(4 layers, 6 client modes) and 131 edit cases match. Each client
 shows the content that its model promises, with the same blob IDs. Each
 edit kind gives the same monorepo tree from each client that supports it.
 The unsupported combinations are N/A, with the reason (§2). The
@@ -14,6 +14,9 @@ differences between the clients are intended; they are listed in §4.
 Second run, same day: the model A Josh filter now keeps the `.layer/` of
 every closure layer (§3). The first run found that a Josh model A clone
 had only the `.layer/` of its own layer.
+
+Third run, 2026-12-28: the script now runs the rebase case in a remapped
+Josh clone (§4 item 3). It matches. No cell is "not run" now.
 
 ## 1. The check
 
@@ -91,10 +94,10 @@ and `crates/jj-layer/tests/e2e.rs` check the records.
 One run of `mise run cross-client` (read: files on disk in the client).
 M = MATCH. N/A keys: **L** no lower layer (core includes nothing), **S** no
 stale contribution in the fixture (only `platform` has one), **O** an
-overlay clone cannot create a contribution or run `layer` (B5-B8, B12),
-**R** not run: the script has no rebase case for a remapped Josh clone. At
-the time of the run, `layer rebase` refused a remapped clone. It now
-rebases the own layer of the clone (§4 item 3), but no run checks it.
+overlay clone cannot create a contribution or run `layer` (B5-B8, B12).
+The `platform` josh remap rebase cell runs `layer rebase` in the remapped
+clone, at clone paths (§4 item 3). The runs before 2026-12-28 did not run
+this case.
 
 | Layer | Client | Mode | Read | edit | new | delete | override | whiteout | rebase | e10 |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -106,7 +109,7 @@ rebases the own layer of the clone (§4 item 3), but no run checks it.
 | `core` | jj | remap | M (6) | M | M | M | N/A L | N/A L | N/A S | M |
 | `platform` | phase1 | sparse | M (10) | M | M | M | M | M | M | M |
 | `platform` | josh | filter | M (10) | M | M | M | M | M | M | M |
-| `platform` | josh | remap | M (10) | M | M | M | M | M | not run R | M |
+| `platform` | josh | remap | M (10) | M | M | M | M | M | M | M |
 | `platform` | josh | overlay | M (8) | M | M | M | N/A O | N/A O | N/A O | M |
 | `platform` | jj | view | M (8) | M | M | M | M | M | M | M |
 | `platform` | jj | remap | M (8) | M | M | M | M | M | M | M |
@@ -123,13 +126,13 @@ rebases the own layer of the clone (§4 item 3), but no run checks it.
 | `product` | jj | view | M (12) | M | M | M | M | M | N/A S | M |
 | `product` | jj | remap | M (12) | M | M | M | M | M | N/A S | M |
 
-Totals: 24 read cases and 130 edit cases MATCH, 37 cells N/A, 1 cell not run (R),
-no DIFF and no FAIL. The edit column includes the contribution edit in every
+Totals: 24 read cases and 131 edit cases MATCH, 37 cells N/A, no DIFF
+and no FAIL. The edit column includes the contribution edit in every
 layer except `core` (which has none): the `platform/web` Josh filter and
 remap clones now edit the `platform` override too (§3). Each e10 case
 fails on push with `E10 <layer> <layer>/LAYER.toml layer file needs an
-owner`, and `main` does not change. The run took 26 minutes on a loaded
-machine (most of it in jj clones).
+owner`, and `main` does not change. The second run took 26 minutes on a loaded
+machine (most of it in jj clones). The third run took about 4 minutes.
 
 ## 3. Decision: the model A filter keeps every closure `.layer/`
 
@@ -220,9 +223,11 @@ Follow-on change: `layer override --layer <X>` and `layer whiteout
    (false E9, B12), so `layer` commands do not run in it. The matrix shows
    N/A for those kinds.
 3. **`layer rebase` in a remapped Josh clone changes only the own layer
-   of the clone.** The paths are clone paths. At the time of the run
-   (§2), it refused a remapped clone, so the matrix has no result for
-   this case. To rebase a contribution of an included layer, use a clone
+   of the clone.** The paths are clone paths. The third run (§2) checks
+   it for `platform`: the push changes `platform/.layer/contrib.toml` and
+   `platform/.layer/tree/core/config.yaml`, and the tree matches the
+   reference. Until 2026-12-26, `layer rebase` refused a remapped clone.
+   To rebase a contribution of an included layer, use a clone
    with repo paths, a Phase 1 checkout or a jj workspace
    (`jj layer-rebase` works with remap).
 4. **Remap moves only the own files of L.** Included layers and
@@ -242,7 +247,9 @@ Follow-on change: `layer override --layer <X>` and `layer whiteout
   filter change of §3 for Josh.
 - `jj layer-rebase` and `layer rebase` give the same merged
   `platform/.layer/tree/core/config.yaml` and the same record: the jj
-  merge and `git merge-file` agree on this clean case.
+  merge and `git merge-file` agree on this clean case. `layer rebase` in
+  a remapped Josh clone gives the same result: Josh maps the `.layer/`
+  at the clone root back to `platform/.layer/`.
 - E10 is client-independent, as expected: the e10 push is refused for
   all 24 client modes, also from jj (`jj git push` shows the hook
   output).
