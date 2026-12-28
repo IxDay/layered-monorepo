@@ -16,7 +16,7 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap] [--from <workspace>]`, `layer-override`, `layer-whiteout`, `layer-rebase`, `layer-restore`, `layer-diff`, `layer-status`, `layer-file-show` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap] [--from <workspace>]`, `layer-switch [--remap] [--no-remap]`, `layer-override`, `layer-whiteout`, `layer-rebase`, `layer-restore`, `layer-diff`, `layer-status`, `layer-file-show` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. Remap: `layer::remap::Remap` (`src/remap.rs`), also pure. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
 | Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 68 tests), `crates/jj-layer/tests/sequences.rs` (random command sequences against a layer workspace, checked after each step; `JJ_LAYER_SEQ_SEED=<n>` replays a case, `JJ_LAYER_SEQ_CASES=<n>` runs more). All run in `mise run ci`. |

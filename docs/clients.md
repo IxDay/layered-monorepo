@@ -92,7 +92,9 @@ One run of `mise run cross-client` (read: files on disk in the client).
 M = MATCH. N/A keys: **L** no lower layer (core includes nothing), **S** no
 stale contribution in the fixture (only `platform` has one), **O** an
 overlay clone cannot create a contribution or run `layer` (B5-B8, B12),
-**R** `layer rebase` refuses a remapped clone (it writes repo paths).
+**R** not run: the script has no rebase case for a remapped Josh clone. At
+the time of the run, `layer rebase` refused a remapped clone. It now
+rebases the own layer of the clone (§4 item 3), but no run checks it.
 
 | Layer | Client | Mode | Read | edit | new | delete | override | whiteout | rebase | e10 |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -104,7 +106,7 @@ overlay clone cannot create a contribution or run `layer` (B5-B8, B12),
 | `core` | jj | remap | M (6) | M | M | M | N/A L | N/A L | N/A S | M |
 | `platform` | phase1 | sparse | M (10) | M | M | M | M | M | M | M |
 | `platform` | josh | filter | M (10) | M | M | M | M | M | M | M |
-| `platform` | josh | remap | M (10) | M | M | M | M | M | N/A R | M |
+| `platform` | josh | remap | M (10) | M | M | M | M | M | not run R | M |
 | `platform` | josh | overlay | M (8) | M | M | M | N/A O | N/A O | N/A O | M |
 | `platform` | jj | view | M (8) | M | M | M | M | M | M | M |
 | `platform` | jj | remap | M (8) | M | M | M | M | M | M | M |
@@ -121,8 +123,8 @@ overlay clone cannot create a contribution or run `layer` (B5-B8, B12),
 | `product` | jj | view | M (12) | M | M | M | M | M | N/A S | M |
 | `product` | jj | remap | M (12) | M | M | M | M | M | N/A S | M |
 
-Totals: 24 read cases and 130 edit cases MATCH, 38 cells N/A, no DIFF
-and no FAIL. The edit column includes the contribution edit in every
+Totals: 24 read cases and 130 edit cases MATCH, 37 cells N/A, 1 cell not run (R),
+no DIFF and no FAIL. The edit column includes the contribution edit in every
 layer except `core` (which has none): the `platform/web` Josh filter and
 remap clones now edit the `platform` override too (§3). Each e10 case
 fails on push with `E10 <layer> <layer>/LAYER.toml layer file needs an
@@ -217,9 +219,12 @@ Follow-on change: `layer override --layer <X>` and `layer whiteout
    whiteout: B5-B8 in `docs/josh.md` §4), and `layer setup` does not apply
    (false E9, B12), so `layer` commands do not run in it. The matrix shows
    N/A for those kinds.
-3. **`layer rebase` refuses a remapped Josh clone.** It writes repo
-   paths. Use a clone with repo paths, a Phase 1 checkout or a jj
-   workspace (`jj layer-rebase` works with remap).
+3. **`layer rebase` in a remapped Josh clone changes only the own layer
+   of the clone.** The paths are clone paths. At the time of the run
+   (§2), it refused a remapped clone, so the matrix has no result for
+   this case. To rebase a contribution of an included layer, use a clone
+   with repo paths, a Phase 1 checkout or a jj workspace
+   (`jj layer-rebase` works with remap).
 4. **Remap moves only the own files of L.** Included layers and
    contribution targets keep their repo paths (spec §4.6), so a josh remap
    clone and a jj remap workspace show the same paths for model A and
