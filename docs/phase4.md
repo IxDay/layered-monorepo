@@ -401,6 +401,38 @@ The first `jj git init` then waited 1,118 s and failed (EINTR).
 directory. A layer workspace inside another checkout has the same
 problem (open question 6).
 
+Fix, 2026-12-28 (default for question 6): `jj layer-add` and `jj
+layer-add --from` write `{}` to `.watchmanconfig` at the root of the new
+workspace when both of these are true:
+
+- The settings of the command have `fsmonitor.backend = "watchman"`.
+- A directory above the workspace has one of watchman's root files:
+  `.watchmanconfig`, `.git`, `.hg` or `.svn`.
+
+The command then prints one line:
+`Wrote <ws>/.watchmanconfig: watchman watches this workspace, not
+<dir>`. It never writes over an existing file. With `--from`, a
+`.watchmanconfig` that the clone copied from the source stays. Without
+fsmonitor, the command writes nothing.
+
+The file stays out of commits. The layer working copy adds the pattern
+`/.watchmanconfig` to the ignores of each snapshot, so jj never starts
+to track an untracked file at the workspace root. A tracked
+`.watchmanconfig` in the view stays tracked. Without this ignore, the
+first snapshot refused the new file (the root belongs to no layer), and
+the check-out moved it to `.jj/working_copy/refused/`. In a remapped
+view, the root is the layer's own directory: a `.watchmanconfig` written
+after the first check-out went into the commit as
+`product/.watchmanconfig`. The parallel first check-out (§3.4) accepts a directory that
+has only `.jj` and `.watchmanconfig`.
+
+Checked with a private daemon: after the fix, the watch root of a new
+layer workspace inside a Git checkout is the workspace. Watchman reuses
+an existing watch of a directory above the workspace (for example, a
+jj workspace in the outer checkout with fsmonitor on). The file then
+does not change the root, but that outer watch has done its crawl
+already.
+
 Tests: all 41 e2e tests pass with watchman on and
 `JJ_LAYER_VERIFY_VIEW=1`. Each test also checks with `--debug` that jj
 queried watchman, because jj falls back to a full scan when the query
@@ -775,4 +807,9 @@ check-out does; the next snapshot sees them as new files.
    read ACLs anyway.
 6. Watch root (§3.1 result): should `layer-add` write a
    `.watchmanconfig` next to the workspace, or document where layer
-   workspaces may live? Inside the workspace, jj would track the file.
+   workspaces may live? Default since 2026-12-28: with fsmonitor on,
+   `layer-add` writes `.watchmanconfig` at the workspace root when a
+   directory above has a watchman root file, and the layer working copy
+   ignores the file (§3.1, "Fix"). Layer workspaces may live anywhere.
+   Open: should a non-layer jj workspace (for example the main clone)
+   get the same default?

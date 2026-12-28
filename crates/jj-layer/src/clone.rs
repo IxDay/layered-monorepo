@@ -235,5 +235,6 @@ pub async fn layer_add_from(
             stats.added_files
         )?,
     }
-    Ok(())
+    // After the clone: a cloned `.watchmanconfig` of the source stays.
+    crate::write_watchmanconfig(ui, command.settings(), &dest)
 }

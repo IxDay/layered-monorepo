@@ -9,11 +9,16 @@ mod par_checkout;
 mod view;
 mod wc;
 
+use std::io::Write as _;
+use std::path::Path;
+
 use jj_cli::cli_util::CliRunner;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::{CommandError, user_error};
 use jj_cli::diff_util::DiffFormatArgs;
 use jj_cli::ui::Ui;
+use jj_lib::fsmonitor::FsmonitorSettings;
+use jj_lib::settings::UserSettings;
 use jj_lib::workspace::{WorkingCopyFactories, Workspace};
 use layer::explicit::Op;
 
@@ -274,6 +279,52 @@ async fn layer_add(
     let locked = ws.start_working_copy_mutation().await?;
     locked.finish(repo.op_id().clone()).await?;
     writeln!(ui.status(), "Created layer workspace in {}", dest.display())?;
+    write_watchmanconfig(ui, command.settings(), ws.workspace_root())
+}
+
+/// Files that make watchman pick a directory as its watch root (its
+/// default `root_files`).
+const WATCH_ROOT_FILES: [&str; 4] = [wc::WATCHMAN_CONFIG, ".git", ".hg", ".svn"];
+
+/// With `fsmonitor.backend = "watchman"`, watchman watches the closest
+/// directory above the workspace that has one of `WATCH_ROOT_FILES`: for
+/// a workspace inside a Git checkout, the whole checkout. A
+/// `.watchmanconfig` at the workspace root makes the workspace the watch
+/// root. The working copy ignores it (`wc::ignores`). An existing file
+/// stays as it is.
+fn write_watchmanconfig(
+    ui: &mut Ui,
+    settings: &UserSettings,
+    root: &Path,
+) -> Result<(), CommandError> {
+    let fsmonitor =
+        FsmonitorSettings::from_settings(settings).map_err(|e| user_error(e.to_string()))?;
+    if !matches!(fsmonitor, FsmonitorSettings::Watchman(_)) {
+        return Ok(());
+    }
+    let Some(outer) = root.ancestors().skip(1).find(|dir| {
+        WATCH_ROOT_FILES
+            .iter()
+            .any(|f| dir.join(f).symlink_metadata().is_ok())
+    }) else {
+        return Ok(());
+    };
+    let file = root.join(wc::WATCHMAN_CONFIG);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+    {
+        Ok(mut f) => f.write_all(b"{}\n")?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    writeln!(
+        ui.status(),
+        "Wrote {}: watchman watches this workspace, not {}",
+        file.display(),
+        outer.display()
+    )?;
     Ok(())
 }
 

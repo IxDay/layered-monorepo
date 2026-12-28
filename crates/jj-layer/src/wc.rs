@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -27,6 +27,7 @@ use jj_lib::backend::{CommitId, CopyId, FileId, MergedTreeValue, TreeId, TreeVal
 use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::local_working_copy::{TreeState, TreeStateSettings};
 use jj_lib::lock::FileLock;
 use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
@@ -69,6 +70,17 @@ fn err(message: impl Into<String>, e: impl Into<BoxError>) -> WorkingCopyStateEr
 
 fn other(message: impl Into<String>) -> BoxError {
     message.into().into()
+}
+
+/// The watchman config that `layer-add` can write at the workspace root
+/// (`crate::write_watchmanconfig`).
+pub(crate) const WATCHMAN_CONFIG: &str = ".watchmanconfig";
+
+/// `base` plus an ignore of the untracked `.watchmanconfig` at the root,
+/// so no snapshot adds it to a commit. A tracked one stays tracked.
+pub(crate) fn ignores(base: &Arc<GitIgnoreFile>) -> Result<Arc<GitIgnoreFile>, BoxError> {
+    let pattern = format!("/{WATCHMAN_CONFIG}\n");
+    Ok(base.chain(RepoPath::root(), Path::new(""), pattern.as_bytes())?)
 }
 
 /// A tree as jj stores it: one tree ID per term, and the conflict labels.
@@ -1798,7 +1810,11 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         &mut self,
         options: &SnapshotOptions,
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
-        let (changed, mut stats) = self.wc.tree_state.snapshot(options).await?;
+        let options = SnapshotOptions {
+            base_ignores: ignores(&options.base_ignores).map_err(snap_err)?,
+            ..options.clone()
+        };
+        let (changed, mut stats) = self.wc.tree_state.snapshot(&options).await?;
         self.dirty |= changed;
         // The disk differs from the view at new edits and at edits refused
         // before, so a refusal shows again on each snapshot.

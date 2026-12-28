@@ -2443,3 +2443,104 @@ fn remap_layer_log_maps_view_paths_from_a_subdirectory() {
         "touch core\nfixture: initial layers\n"
     );
 }
+
+/// `layer-add` with `fsmonitor.backend = "watchman"` from `ws`. The socket
+/// does not exist, so no daemon starts: jj falls back to a full scan.
+fn add_with_watchman(ws: &Ws, args: &[&str]) -> String {
+    let sock = ws.tmp.path().join("no-watchman.sock");
+    let config = ["--config", "fsmonitor.backend=watchman"];
+    let out = ws.jj_env(
+        &ws.dir(),
+        &[&config[..], args].concat(),
+        &[("WATCHMAN_SOCK", sock.display().to_string())],
+    );
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "jj {args:?}: {err}");
+    err
+}
+
+/// After the first check-out and more snapshots, `.watchmanconfig` is
+/// still on disk with `content`, and no commit has it.
+fn assert_watchmanconfig_stays_out(ws: &Ws, content: &str, remap: bool) {
+    ws.ok(&ws.dir(), &["new", "main"]);
+    let status = ws.ok(&ws.dir(), &["status"]);
+    assert!(
+        status.contains("The working copy has no changes") && !status.contains("watchmanconfig"),
+        "{status}"
+    );
+    assert!(ws.summary().is_empty());
+    let files = ws.ok(&ws.dir(), &["file", "list"]);
+    assert!(!files.contains("watchmanconfig"), "{files}");
+    let kept = fs::read_to_string(ws.dir().join(".watchmanconfig")).unwrap();
+    assert_eq!(kept, content);
+    if remap {
+        ws.assert_disk_is_remapped_view("product");
+    } else {
+        ws.assert_disk_is_view("product");
+    }
+}
+
+#[test]
+fn layer_add_with_watchman_inside_a_checkout_writes_watchmanconfig() {
+    let ws = Ws::new("product");
+    // The workspaces are inside a checkout: watchman would watch all of it.
+    fs::create_dir(ws.tmp.path().join(".git")).unwrap();
+    let err = add_with_watchman(&ws, &["layer-add", "../ws2", "product"]);
+    let outer = ws.tmp.path().canonicalize().unwrap();
+    let line = format!("watchman watches this workspace, not {}\n", outer.display());
+    assert!(
+        err.contains("ws2/.watchmanconfig: ") && err.contains(&line),
+        "{err}"
+    );
+    // With JJ_LAYER_TEST_WATCHMAN=1 inside a checkout, `ws` has the file
+    // already, and the clone copies it.
+    let cloned = ws.dir().join(".watchmanconfig").exists();
+    let err = add_with_watchman(&ws, &["layer-add", "../ws3", "--from", "."]);
+    assert_eq!(err.contains("ws3/.watchmanconfig: "), !cloned, "{err}");
+    // In a remapped view the root is `product/`, where an edit is allowed.
+    let err = add_with_watchman(&ws, &["layer-add", "../ws4", "product", "--remap"]);
+    assert!(err.contains("ws4/.watchmanconfig: "), "{err}");
+    for (name, remap) in [("ws2", false), ("ws3", false), ("ws4", true)] {
+        ws.name.set(name);
+        ws.view_log();
+        assert_watchmanconfig_stays_out(&ws, "{}\n", remap);
+        // The file does not stop the parallel first check-out.
+        assert!(name == "ws3" || logged(&ws, PARALLEL), "{name}");
+        // An edit next to it lands as usual.
+        ws.write(
+            if remap {
+                "main.txt"
+            } else {
+                "product/main.txt"
+            },
+            "v2",
+        );
+        assert_eq!(ws.summary(), ["M product/main.txt"]);
+    }
+}
+
+#[test]
+fn layer_add_without_watchman_writes_no_watchmanconfig() {
+    let ws = Ws::new("product");
+    fs::create_dir(ws.tmp.path().join(".git")).unwrap();
+    let off = ["--config", "fsmonitor.backend=none"];
+    let err = stderr_of(
+        &ws,
+        &[&off[..], &["layer-add", "../ws2", "product"]].concat(),
+    );
+    assert!(!err.contains("watchmanconfig"), "{err}");
+    assert!(!ws.tmp.path().join("ws2/.watchmanconfig").exists());
+}
+
+#[test]
+fn layer_add_keeps_an_existing_watchmanconfig() {
+    let ws = Ws::new("product");
+    fs::create_dir(ws.tmp.path().join(".git")).unwrap();
+    let mine = "{\"ignore_dirs\": [\"build\"]}\n";
+    fs::create_dir(ws.tmp.path().join("ws2")).unwrap();
+    fs::write(ws.tmp.path().join("ws2/.watchmanconfig"), mine).unwrap();
+    let err = add_with_watchman(&ws, &["layer-add", "../ws2", "product"]);
+    assert!(!err.contains("watchmanconfig"), "{err}");
+    ws.name.set("ws2");
+    assert_watchmanconfig_stays_out(&ws, mine, false);
+}
