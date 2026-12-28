@@ -169,6 +169,13 @@ spec:
               port: metrics
             periodSeconds: 10
             failureThreshold: 3
+          # Keep serving until the Service rules drop the terminating pod
+          # (docs/s3.md §8): new connections must not reach a server that
+          # no longer accepts them.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           securityContext: *restricted
           resources:
             requests:
