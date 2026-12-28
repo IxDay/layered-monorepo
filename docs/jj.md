@@ -484,8 +484,7 @@ jj API surface used:
      maps to itself. A directory that holds own files and an included
      layer (`lib` for an included `lib/x`) has no repo path and stays an
      error.
-   - **The root is the whole view (2026-12-27, PROPOSED: waits for the
-     owner's decision).** The root of the view (`.` at the top, `..` from
+   - **The root is the whole view (decided 2026-12-28).** The root of the view (`.` at the top, `..` from
      `core/`) means all layers of the closure, in each command that takes
      view paths (spec §4.6 rule 7). In a remapped workspace the root is
      not the own directory of the layer. `jj layer-log -- .` is
