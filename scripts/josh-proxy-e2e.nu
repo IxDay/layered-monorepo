@@ -107,8 +107,8 @@ def main [
   # The pusher's identity: the host would set this per user.
   $env.LAYER_OWNERS = "@platform-team,@web-team"
   let upport = $port + 1
-  # One josh-proxy for all cases: on the fixture they make 13 overlay packs,
-  # under the 32-pack limit of josh-proxy 26.8.28 (docs/josh.md §9).
+  # One josh-proxy for all cases (13 overlay packs on the fixture). The
+  # 32-pack limit of 26.8.28 is fixed in 26.12.4 (docs/josh.md §9.5).
   job spawn { try { ^git-http $up $upport o+e> ($work | path join git-http.log) } } | ignore
   job spawn {
     try { ^josh-proxy --remote $"http://127.0.0.1:($upport)" --local ($work | path join josh-data) --port $port o+e> ($work | path join josh-proxy.log) }

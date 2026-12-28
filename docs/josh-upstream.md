@@ -1,7 +1,9 @@
 # Draft upstream issue: josh-proxy refuses every push after 32 packs in the overlay
 
-Status: draft, not posted. Local evidence: `docs/josh.md` §9 and
-`scripts/josh-proxy-repro.nu`.
+Status: obsolete, not posted. Upstream fixed the bug in josh-proxy
+26.12.4 ([josh-project/josh#2641](https://github.com/josh-project/josh/pull/2641)),
+so do not post this draft. We keep it for history. Local evidence and
+the fix: `docs/josh.md` §9 and §9.5, `scripts/josh-proxy-repro.nu`.
 
 ---
 

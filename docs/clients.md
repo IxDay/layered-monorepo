@@ -31,8 +31,8 @@ mise run cross-client -- --only platform # one layer (comma-separated list)
 
 For each case (layer, client mode, edit kind), the script makes a bare
 copy of the fixture with the pre-receive hook (`docs/josh.md` §8.2).
-`examples/git-http` serves the copies. A fresh josh-proxy (own cache,
-`--no-background`) runs in front of it for each layer and Josh mode (§5).
+`examples/git-http` serves the copies. One josh-proxy (`--no-background`)
+runs in front of it for all cases (§5).
 The pusher owns every layer
 (`LAYER_OWNERS`), so the hook refuses only new `layer check` errors, not
 E10. The e10 case is the exception: its hook sets an owner that owns no
@@ -266,11 +266,9 @@ Follow-on change: `layer override --layer <X>` and `layer whiteout
   correct filtered commit (`josh-filter` gives the same ID). Cause
   (found 2026-12-26, `docs/josh.md` §9): a josh-proxy process can see at
   most 32 pack files in its overlay repo (gix slot limit); each push adds
-  one or two. It is a josh-proxy bug, not a usage error. The script starts
-  a fresh josh-proxy (empty `--local`) for each layer and Josh mode, so
-  each proxy serves at most 7 pushes. Draft upstream report:
-  `docs/josh-upstream.md`. A shared production proxy of this version
-  fails after a few dozen pushes.
+  one or two. It is a josh-proxy bug, not a usage error. josh-proxy 26.12.4
+  fixes it, and the script uses one proxy for all cases again
+  (`docs/josh.md` §9.5).
 
 ## 6. Limits
 

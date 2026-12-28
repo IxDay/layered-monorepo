@@ -25,8 +25,8 @@ Short answer:
 
 | Item | Value |
 |---|---|
-| Josh | josh-cli 26.8.28, pinned in `mise.toml` (`cargo:josh-cli`, built with `--locked`). Gives `josh` and `josh-filter`. |
-| josh-proxy | josh-proxy 26.8.28 (`cargo:josh-proxy`), tested in §7. The `josh` CLI uses the same filter engine, but it filters on the client (§5). |
+| Josh | josh-cli 26.8.28 for the results in this file. `mise.toml` now pins 26.12.4 (§9.5): crate `josh-cli` from the Josh Git repo at the release commit, built with `--locked`. Gives `josh` and `josh-filter`. |
+| josh-proxy | josh-proxy 26.8.28 for §3-§8; 26.12.4 now (§9.5), crate `josh-proxy` from the same commit. Tested in §7. The `josh` CLI uses the same filter engine, but it filters on the client (§5). |
 | Machine | Apple M4 Pro, macOS 27.2.1, git 2.56.1 |
 | Filter generator | `layer josh-filter <layer> [--overlay]` (this PR) |
 | Experiments | `scripts/josh-e2e.nu` (fixture), `scripts/josh-scale.nu` (timings) |
@@ -295,7 +295,7 @@ Answer: **yes, both.** No Josh tool is needed on the client.
 
 | Item | Value |
 |---|---|
-| josh-proxy | 26.8.28, `cargo:josh-proxy` in `mise.toml`, built from source with `--locked`. No Docker. |
+| josh-proxy | 26.8.28, built from source with `--locked` (26.12.4 now, §9.5). No Docker. |
 | Upstream | `examples/git-http.rs`: a small Rust server that runs `git http-backend` (CGI) per request. It binds 127.0.0.1 only and has no auth. |
 | Script | `scripts/josh-proxy-e2e.nu`, task `mise run josh-proxy-e2e` |
 | Git | 2.56.1, plain client, no Josh tool |
@@ -706,6 +706,8 @@ Tests (`tests/cli.rs`): `ci_passes_a_clean_range`,
 
 ## 9. josh-proxy limit: 32 pack files per process
 
+Status: fixed in josh-proxy 26.12.4 (§9.5). §9.1-§9.4 describe 26.8.28.
+
 Found with `scripts/cross-client.nu` (`docs/clients.md` §5), reproduced
 with `scripts/josh-proxy-repro.nu` (task `mise run josh-proxy-repro`).
 This is a josh-proxy 26.8.28 bug, not a usage error on our side. Draft
@@ -781,7 +783,7 @@ Results that rule out other causes:
   clone and the slow startup seen earlier did not occur in these runs.
   Open.
 
-### 9.4 Rule for our scripts and deployments
+### 9.4 Rule for our scripts and deployments (26.8.28, replaced by §9.5)
 
 - One josh-proxy process can serve about 15 pushes (32 overlay packs)
   from an empty `--local`. `scripts/josh-proxy-e2e.nu` makes 13 packs:
@@ -791,3 +793,49 @@ Results that rule out other causes:
   each.
 - A shared, long-running josh-proxy of this version fails after a few
   dozen pushes. Do not deploy it without a fix upstream.
+
+### 9.5 Fix in josh-proxy 26.12.4
+
+Josh release r26.12.04 (2026-12-08) fixes the bug. Its release notes
+say: "Busy mirrors recover before gitoxide exhausts pack slots".
+
+- Fix: [josh-project/josh#2641](https://github.com/josh-project/josh/pull/2641),
+  merged 2026-11-25, commit
+  [9852996](https://github.com/josh-project/josh/commit/9852996950f91a67f37f29e75d375b191688edc2).
+  `shared_gix_repo` in josh-core now opens each store with
+  `Slots::Given(4096)` (`GIX_PACK_SLOTS`), not with the gix default.
+- The same commit adds a housekeeping actor to josh-proxy. It checks the
+  overlay pack count at most once per 10 s and repacks at 500 packs. It
+  runs only with `--gc` and without `--no-background`.
+- gix is 0.86.0 in both releases. The fix is in Josh, not in gix.
+- Release: [r26.12.04](https://github.com/josh-project/josh/releases/tag/r26.12.04).
+  crates.io has josh-proxy and josh-cli 26.12.4 (published 2026-12-23).
+  On 2026-12-28 no later release exists.
+
+Evidence (`scripts/josh-proxy-repro.nu`, one proxy, `--no-background`):
+
+| Sequence | 26.8.28 | 26.12.4 |
+|---|---|---|
+| 40 x `c@a` | refused at cycle 17 (33 packs) | 40 pushes accepted, 80 overlay packs |
+| default (cross-client order, 25 steps) | refused at step 22 | no failed step |
+
+**Install.** The crates.io packages of 26.12.4 have no `Cargo.lock`
+(26.8.28 had one). Without it, cargo must resolve `bisync = "^0.3.0"`
+(a gix-protocol dependency), and crates.io has yanked every `bisync`
+version. Thus `cargo install --locked josh-proxy@26.12.4` fails. The
+Josh repo has a `Cargo.lock` at the release commit. `mise.toml`
+installs both crates from the Git repo at that commit
+(`2d56f1b33a71ca0566bcb65b4e2b61c898c8382d`, tag `r26.12.04`), with
+`--locked`. mise takes one crate per tool key, so the two keys name the
+same repo with and without `.git`. The commit ID pins the source. The
+repo's `Cargo.lock` pins each dependency with its checksum.
+
+**Rule now.**
+
+- One josh-proxy process serves `scripts/cross-client.nu` (about 100
+  pushes) and `scripts/josh-proxy-e2e.nu`.
+- Without `--gc`, or with `--no-background`, a process has 4096 pack
+  slots: about 2000 pushes at two packs per push (our reading of the
+  code; not tested to the limit).
+- Run a shared, long-running josh-proxy with `--gc` and background
+  housekeeping, so that the overlay repacks at 500 packs.

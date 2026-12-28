@@ -206,11 +206,19 @@ def main [
 
   let upport = $port + 1
   job spawn { try { ^git-http $up $upport o+e> ($work | path join git-http.log) } } | ignore
-  let srv = {work: $work, port: $port, upport: $upport}
+  # One josh-proxy for all cases (about 100 pushes). josh-proxy 26.8.28
+  # failed after 32 overlay packs; 26.12.4 fixes it (docs/josh.md §9).
+  job spawn {
+    try { ^josh-proxy --remote $"http://127.0.0.1:($upport)" --local ($work | path join josh-data) --port $port --no-background o+e> ($work | path join josh-proxy.log) }
+  } | ignore
+  let proxy = $"http://127.0.0.1:($port)"
+  let srv = {work: $work, proxy: $proxy}
 
   let rows = try {
     wait-for $"http://127.0.0.1:($upport)/mono.git"
     alive $work git-http $"port ($upport)"
+    wait-for $"($proxy)/mono.git"
+    alive $work josh-proxy $"port ($port)"
     cases $srv $mono (if $only == null { $EDITS | columns } else { $only | split row , })
   } catch {|e|
     stop $work
@@ -267,31 +275,6 @@ def alive [mark: string, name: string, what: string] {
   }
 }
 
-# Run `body` with a fresh josh-proxy (own cache) for one layer and mode.
-# josh-proxy 26.8.28 refuses every push once its overlay repo has more
-# than 32 pack files (gix slot limit, docs/josh.md §9); one proxy for all
-# cases reaches it. A group has at most 7 pushes.
-def with-josh [srv: record, group: string, body: closure] {
-  let data = $srv.work | path join josh-data $group
-  let log = $srv.work | path join $"josh-proxy-($group).log"
-  job spawn {
-    try { ^josh-proxy --remote $"http://127.0.0.1:($srv.upport)" --local $data --port $srv.port --no-background o+e> $log }
-  } | ignore
-  let proxy = $"http://127.0.0.1:($srv.port)"
-  let r = try {
-    wait-for $"($proxy)/mono.git"
-    alive $data josh-proxy $"port ($srv.port)"
-    do $body $proxy
-  } catch {|e| stop $data; error make {msg: $e.msg} }
-  stop $data
-  # Wait until the port is free for the next proxy.
-  for i in 1..100 {
-    if (^git ls-remote $"($proxy)/mono.git" | complete | get exit_code) != 0 { break }
-    sleep 100ms
-  }
-  $r
-}
-
 def cases [srv: record, mono: path, layers: list<string>] {
   let work = $srv.work
   let ids = layer-ids $mono
@@ -337,7 +320,7 @@ def cases [srv: record, mono: path, layers: list<string>] {
         }
         $row
       }
-      if $m.client == josh { with-josh $srv $id $group } else { do $group "" }
+      do $group (if $m.client == josh { $srv.proxy } else { "" })
     }
   } | flatten
 }
