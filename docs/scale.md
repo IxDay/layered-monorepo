@@ -348,3 +348,22 @@ number of mirrored branches). One refresh runs at a time, so the gain
 stays at 1.3-2.2x and does not grow with the branch count. Same output:
 after each run, the mirror refs equal a fresh build from the same
 upstream (8 of 8 runs).
+
+### Refresh per branch, 2026-12-28
+
+Same bench, same repo. "Before": one refresh round for all branches at
+a time (`main` before the change). "After": one refresh round per
+branch; rounds of different branches run at the same time
+(`docs/secret-layers.md` §8.2, §8.4). Interleaved pairs, a run starts
+when the 1-minute load is under 9 (start 7.1-8.9, maximum 8.3-12.0).
+
+| Branches | Wall time before | Wall time after | Pushes/s before | Pushes/s after | Gain | Solo refresh before | Solo refresh after |
+|---|---|---|---|---|---|---|---|
+| 2 | 44.5 s; 38.6 s | 35.2 s; 37.7 s | 0.18; 0.21 | 0.23; 0.21 | 1.26x; 1.02x | 2.4 s; 2.9 s | 1.8 s; 1.8 s |
+| 4 | 36.3 s; 35.6 s | 25.8 s; 35.0 s | 0.22; 0.22 | 0.31; 0.23 | 1.41x; 1.02x | 5.6 s; 4.3 s | 1.9 s; 2.2 s |
+
+The refresh of one push no longer grows with the branch count. With 4
+branches, 4 refresh rounds ran at the same time. The wall time gains
+less, because the push-back (6-11 s under its branch lock) now sets the
+pace. The loads were lower than in the table above, so compare pairs
+only. Same output: 8 of 8 runs equal a fresh build.

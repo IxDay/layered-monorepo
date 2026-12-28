@@ -535,17 +535,30 @@ audience only. This is the repo-level read permission that every Git host
 has. No josh-proxy, no gate, no request parsing. A `want` of a hidden ID
 fails because the object is not in the store.
 
-**Refresh.** After each upstream push (an upstream post-receive hook, or a
-polling job): fetch the mirrored branches into the builder (`--prune`:
-a deleted branch leaves), run `josh-filter` for each allowed layer and
-branch (incremental with the josh cache), and push the filtered refs to
-each mirror. A mirror ref that is no longer planned is deleted. If its
+**Refresh.** The refresh works per mirrored branch. After an upstream
+push (the upstream post-receive hook) or a push-back, only the pushed
+branch gets a refresh round: fetch that branch into the builder, run
+`josh-filter` for each allowed layer on it (incremental with the josh
+cache), and push its filtered refs `layer/<id>/<branch>` to each mirror.
+`build` and `refresh` (a polling job) run a round for each branch. A
+mirror ref of the branch that is no longer planned is deleted. If its
 layer left an allowlist, `git gc --prune=now` removes its objects from
-that mirror. A ref of a deleted branch needs no gc: its objects were
+that mirror. A branch that the upstream deleted leaves the mirrors, then
+the builder. A ref of a deleted branch needs no gc: its objects were
 readable, and the next `gc` (below) removes them.
 
+A round of `main` can change the other branches: a layer on another
+branch must also be readable on `main`. So when the set of layers of an
+audience on `main` changes, the round of `main` runs a round for each
+other branch too, before its push returns.
+
+A mirror ref `refs/heads/layer/<id>/<branch>` belongs to the longest
+known branch (in the builder or the upstream) that ends the ref. A round
+deletes only refs of its own branch. A planned ref that a longer branch
+also claims stops the round (see §8.6 item 3).
+
 The refresh skips the `josh-filter` run of a layer when its filtered tip
-cannot change. `filtered.nuon` in the state records, per filtered ref,
+cannot change. `filtered/<branch>.nuon` in the state records, per filtered ref,
 the filter and the branch commit of the last run. A run is skipped when
 the filter is the same and the new commits have no merge and touch no
 path of the filter: josh drops such commits, so the filtered tip stays
@@ -603,28 +616,40 @@ under the lock of the upstream branch of the ref:
    Accepted: release the branch lock. Git sets the pushed ref to the
    user's commit, which is the new filtered tip (step 4): no rewrite on
    the client. Then the mirror's post-receive hook removes the inflight
-   marker and asks for a refresh of all mirrors, and waits for it. When
-   the client's push returns, all mirrors have the commit (R1).
+   marker and asks for a refresh of the branch (the marker records it),
+   and waits for it. When the client's push returns, all mirrors have the
+   commit (R1).
 
 **Locks.** All locks are symlinks in `<state>/locks/`:
 
 | Lock | Held by | Held for |
 |---|---|---|
 | `branch.<branch>` | a push-back to that upstream branch | steps 2-5 |
-| `refresh` | the refresh | one refresh round |
+| `refresh.<branch>` | the refresh of that branch | one round of the branch |
+| `refresh` | a refresh of all branches (`build`, `refresh`); a config change | all rounds; the config write |
+| `mirror.<audience>` | each push of a refresh to that mirror, and its gc | one push and gc |
 | `josh` | each `josh-filter` run in the builder | one process |
 | all of them | `gc` | the whole gc |
 
 Push-backs to different upstream branches do not wait for each other
 (C2). Push-backs to the same branch wait, as before: they move the same
-upstream ref. The `josh` lock is needed because josh-filter keeps its
+upstream ref. Refresh rounds of different branches do not wait for each
+other either (C5): they share no builder ref and no record. Two rounds
+of one branch never overlap, so no round loses its compare-and-swap
+(below) to a round that read an older upstream. The `mirror` lock keeps a
+`gc --prune=now` of a mirror (revocation) away from a push of another
+round into the same mirror: the gc could delete the objects of that push
+before its ref update. The `josh` lock is needed because josh-filter keeps its
 cache in a sled database that one process opens at a time: a second
 process fails at once (`could not acquire lock`). A probe with 11
 parallel josh-filter runs in one repo, 30 rounds of 400 commits: 316 of
 360 runs failed with 26.8.28, 315 of 360 with 26.12.4; no run gave a
-wrong tip. The lock order is branch or refresh, then josh, so no deadlock
-can occur. `gc` takes the refresh lock, then the branch locks in sorted
-order.
+wrong tip. Lock order: `refresh`, then `refresh.<branch>` (`main` first,
+then sorted), then `branch.<branch>` (sorted), then `mirror.<audience>`,
+then `josh`. A process takes locks only in this order, so no deadlock
+can occur. The round of `main` that refreshes the other branches holds
+`refresh.main` and takes the others one at a time. `gc` takes all locks
+in this order.
 
 `ln -s` creates a lock atomically, and its target records the holder:
 `pid=<pid>;start=<ps lstart>;host=<host>;since=<epoch s>`. A waiter takes
@@ -637,11 +662,12 @@ lock, and only the lock that it judged stale. The holder removes the lock
 only if the target is still its own. An old `<state>/lock` of an earlier
 version is not used: stop all hooks before an upgrade.
 
-**Refresh requests.** A push-back, the upstream post-receive, `build` and
-`refresh` ask for a refresh: each writes a file in `<state>/refresh-req/`
-and waits until the file is gone. The process that gets the refresh lock
-lists the files, runs one refresh, removes the listed files and releases
-the lock. A request that arrives during a refresh waits for the next
+**Refresh requests.** A push-back and the upstream post-receive ask for a
+refresh of one branch; `build` and `refresh` ask for all branches. Each
+request writes a file in `<state>/refresh-req/<scope>/` (`branch.<branch>`
+or `all`) and waits until the file is gone. The process that gets the
+lock of the scope lists the files, runs one round, removes the listed
+files and releases the lock. A request that arrives during a round waits for the next
 round, because that refresh may have fetched the upstream before the
 request's commit. All requests that wait for the same round share it.
 Requests whose server dies stay; the next waiter takes over the lock and
@@ -674,8 +700,10 @@ before the ref update (K1, K2 below): the upstream has the commit, the
 mirrors do not, and the client sees a refused push. The dead push leaves
 its branch lock and its inflight marker. The next push of the same commit
 takes over the lock and is accepted by step 2; a push of a new commit on
-top passes step 3. A killed refresh leaves the refresh lock and the
-request files; the next request takes over the lock.
+top passes step 3. A killed refresh leaves its lock (`refresh.<branch>`
+or `refresh`) and the request files; the next request takes over the
+lock. A killed round of a deleted branch leaves the builder ref of the
+branch, so the next round of all branches still finds it.
 
 **Maintenance.** `audience-mirror.nu gc --state <dir>` runs, under all
 locks, `reflog expire --expire=now --all` and `gc --prune=now` on each
@@ -721,7 +749,7 @@ nu scripts/audience-mirror-bench.nu <gen-large repo> --work <dir> --branches 4 [
 | Storage | One store per audience with the filtered histories of its layers (layers of one audience share objects). Worst case: audiences × the readable part of the repo. Plus the builder: a full copy and the josh cache. Fixture after the run: upstream 864 KiB, builder 864 KiB, each mirror about 1.6 MiB (loose objects, one 4 KiB block each; `git gc` packs them). Large repos: §8.7 (1M files, 200 layers: mirror of all layers 112 MiB, builder 140 MiB). |
 | Refresh latency | One refresh per upstream push: `josh-filter` per allowed layer whose filtered history the push can change (§8.2 skip), one push per mirror. All these layers go to one `josh-filter -g` process (§8.8). 1M files: 1.7-1.8 s for a commit in a leaf layer, 2.4-2.6 s for a commit in a layer that all 200 layers include (§8.8; 43-45 s before the batch, §8.7). A polling refresh adds the poll interval. A direct upstream push (G5') reaches the mirrors before its `git push` returns, because the post-receive refresh runs in the push. |
 | Push latency | Push-back: 2 `josh-filter` runs plus those of the refresh, the upstream push with its hook, and the refresh. Fixture: median 3.3-4.5 s, see L1. One-layer push-back: 7-10 s at 100k files, 23-26 s at 1M (§8.7). |
-| Concurrency | One lock per upstream branch serializes the push-backs to that branch; push-backs to other branches run at the same time (C2). One refresh runs at a time, outside the branch locks, and waiting requests share a round. Each `josh-filter` run takes a short josh lock. A push on a mirror that is behind is refused with a clear message (C3). A killed holder leaves its lock; the next waiter takes it over (K1-K4). Throughput: §8.4, T1. |
+| Concurrency | One lock per upstream branch serializes the push-backs to that branch; push-backs to other branches run at the same time (C2). The refresh runs per branch, outside the branch locks: rounds of different branches run at the same time (C5), and waiting requests of one branch share a round. Each `josh-filter` run takes a short josh lock; the pushes into one mirror take its lock. A push on a mirror that is behind is refused with a clear message (C3). A killed holder leaves its lock; the next waiter takes it over (K1-K4). Throughput: §8.4, T1. |
 | Commit IDs | Synthetic, as option a. |
 
 ### 8.4 Results (2026-12-26)
@@ -876,6 +904,87 @@ Findings:
 5. What would help next: a push that returns before its refresh, or a
    refresh that pushes only the branch that changed (§8.6 item 1).
 
+**Refresh per branch (branch `perf/mirror-refresh-parallel`,
+2026-12-28).** A push changes one upstream branch, and R1 needs only
+that branch in all mirrors. So the refresh now works per branch (§8.2):
+a push-back refreshes only its branch, under the lock of that branch.
+Rounds of different branches run at the same time. Two parts still
+serialize: the `josh-filter` runs (josh lock) and the pushes into one
+mirror (lock `mirror.<audience>`, which also keeps the revocation gc
+away from a push).
+
+Other designs, not built. One refresh lock per mirror, after a shared
+filter step: the filter and the ACL still cover all branches, so the
+cost still grows with the branch count. A josh cache per branch, to
+filter branches in parallel: the batched filter of 200 refs costs about
+0.5-0.7 s at 1M (§8.8), a small part of the refresh. It needs one
+builder per branch.
+
+Probe on the fixture (load 8-9, local transport, 3 push-backs to `main`
+each, median; refresh = sum of the `timing:` stages):
+
+| Script | Branches | Refs filtered and pushed per refresh | `layer acl` | Refresh |
+|---|---|---|---|---|
+| one refresh for all branches | 1 | 5 | 70 ms | 608 ms |
+| one refresh for all branches | 4 | 20 | 262 ms | 833 ms |
+| refresh per branch | 1 | 5 | 58 ms | 644 ms |
+| refresh per branch | 4 | 5 | 61 ms | 683 ms |
+
+e2e: two full runs of `audience-mirror-e2e.nu` (30-push loop), all 28
+cases PASS in both. Load 6-8. New cases:
+
+| ID | Result | Evidence (run 1; run 2) |
+|---|---|---|
+| C5 | PASS | alice pushes `platform` to `main` and to `release/c5` at the same time. Each branch refresh holds its lock 2 s (test hook `test-refresh-hold`). The trace shows the two refresh rounds at the same time for 2606 ms; 2624 ms (both rounds about 2.7-3 s). With one refresh lock, two rounds cannot overlap. Both land once, mirror refs = filtered tips, no lock left. |
+| A2 | PASS | `release/a2` exists, and `public.git` has `layer/product/main` and `layer/product/release/a2`. A direct push to `main` adds `readers = ["@product-team"]` to `product/LAYER.toml`. The round of `main` logs `the layers on main changed; refreshing the other branches`. When the push returns, both `product` refs are gone from `public.git`. |
+
+All earlier cases pass as before: C2 overlap 817 ms; 613 ms. C4 push
+exit 0 after 4.7 s; 4.6 s. K4 waited 3.7 s; 3.1 s. L1 median 1.59 s;
+1.66 s.
+
+T1 at 1M files, as above (same repo, same bench). Old script: `main`
+before the change. Interleaved pairs, a run starts when the 1-minute
+load is under 9; load sampled every 5 s:
+
+| Branches | Run | Script | Load start / max | Wall time | Pushes/s | Median push | Refresh rounds | Median refresh | Most refreshes at once | Median branch lock hold |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | 1 | one refresh | 8.9 / 12.0 | 44.5 s | 0.18 | 10.4 s | 8 | 2.7 s | 1 | 7.1 s |
+| 2 | 1 | per branch | 8.4 / 10.2 | 35.2 s | 0.23 | 8.3 s | 8 | 2.1 s | 2 | 6.0 s |
+| 2 | 2 | one refresh | 8.4 / 10.5 | 38.6 s | 0.21 | 8.9 s | 8 | 2.4 s | 1 | 5.9 s |
+| 2 | 2 | per branch | 8.3 / 8.3 | 37.7 s | 0.21 | 9.0 s | 8 | 2.1 s | 2 | 6.4 s |
+| 4 | 1 | one refresh | 8.3 / 10.2 | 36.3 s | 0.22 | 17.6 s | 5 | 4.9 s | 1 | 7.4 s |
+| 4 | 1 | per branch | 7.8 / 9.7 | 25.8 s | 0.31 | 11.4 s | 8 | 3.0 s | 4 | 7.7 s |
+| 4 | 2 | one refresh | 7.1 / 9.2 | 35.6 s | 0.22 | 17.0 s | 5 | 4.8 s | 1 | 7.8 s |
+| 4 | 2 | per branch | 8.6 / 11.4 | 35.0 s | 0.23 | 16.1 s | 8 | 3.7 s | 4 | 11.3 s |
+
+Solo pushes (median of 2): refresh in the push 2.4-2.9 s (2 branches)
+and 4.3-5.6 s (4 branches) before; 1.8 s and 1.9-2.2 s after.
+
+Same output: after each run, every push landed once on its branch, no
+lock was left, and the refs of `pub.git` and `all.git` equal those of a
+fresh build from the same upstream (8 of 8 runs).
+
+Findings:
+
+1. The refresh of one push no longer grows with the branch count: solo
+   1.8-2.2 s with 2 or 4 branches, against 2.4-5.6 s before. Each push
+   gets a round of its own branch (8 rounds), and with 4 branches all 4
+   rounds run at the same time.
+2. Gain in wall time: 1.26x and 1.02x with 2 branches; 1.41x and 1.02x
+   with 4 branches. Smaller than the refresh gain, because the push-back
+   now sets the pace. It costs 6-8 s under its branch lock, 11.3 s in
+   the last run (maximum load 11.4), against 2-4 s of refresh.
+3. Under parallel load, a refresh round takes 2.1 s (2 branches) and
+   3.0-3.7 s (4 branches) against 1.8-2.2 s solo. The josh lock and the
+   mirror lock serialize parts of the parallel rounds, and the
+   push-backs share these locks and the CPU.
+4. The old script ran faster here than in the earlier T1 table (36 s
+   against 86-95 s with 4 branches): the load was lower. Compare pairs,
+   not tables.
+5. What would help next: a cheaper push-back. It fetches, runs `layer
+   acl` twice and josh-filter twice, all under its branch lock (§8.6
+   item 1).
+
 ### 8.5 Gate or mirror
 
 | | Gate in front of josh-proxy (§7.4) | Mirror per audience (§8) |
@@ -890,7 +999,7 @@ Findings:
 | Components on the read path | Gate and josh-proxy | `git http-backend` only |
 | Freshness | Live: josh filters on request | After the refresh (inside the push for push-backs and post-receive) |
 | Storage | One josh cache | Builder plus one store per audience |
-| Push cost | One proxy push | 2 `josh-filter` runs plus the refresh (one batched `josh-filter` process); one lock per upstream branch, one refresh at a time (median 3.3-4.5 s here) |
+| Push cost | One proxy push | 2 `josh-filter` runs plus the refresh (one batched `josh-filter` process); one lock per upstream branch, one refresh round per branch at a time (median 3.3-4.5 s here) |
 | Access control | Per user and per filter URL, in the gate | Per repo, in any Git host |
 | Cross-layer message leak | Yes (G5) | Yes (G5') |
 | Branches | All | Configured patterns, default `main` and `release/*` (B1-B4) |
@@ -907,7 +1016,9 @@ gc are in place (K1-K4, B1-B4, GC1).
 1. **Lock.** Done: stale-lock takeover, kill-safe push-back (§8.2, K1-K4),
    one lock per upstream branch and the refresh after the lock (§8.2,
    C2-C4; 1.5x throughput with two branches on the fixture, 1.3-2.2x with
-   2-4 branches at 1M files, §8.4 T1). A per-layer lock
+   2-4 branches at 1M files, §8.4 T1), and the refresh per branch
+   (§8.2, C5, A2; refresh of one push 1.8-2.2 s with 2 or 4 branches at
+   1M against 2.4-5.6 s, wall time 1.0-1.4x, §8.4). A per-layer lock
    is not safe: the push-back moves a shared upstream branch. The
    timeout must be longer than the longest critical section, or a live
    holder loses the lock (it logs this when it ends). The longest
@@ -917,8 +1028,12 @@ gc are in place (K1-K4, B1-B4, GC1).
    holder, and it trusts the clocks.
    Left:
    - Pushes to one branch still wait for each other, and every push
-     waits for one refresh round. A push could return before its
-     refresh (the other mirrors then lag); R1 would need to wait.
+     waits for one refresh round of its branch. A push could return
+     before its refresh (the other mirrors then lag); R1 would need to
+     wait.
+   - The push-back now sets the pace at 1M (6-11 s under its branch
+     lock, §8.4). Its fetch, two `layer acl` runs and two josh-filter
+     runs are the next target.
    - Compare-and-swap push (not built). Compute the reverse filter
      without the branch lock, on private refs, and push upstream with
      `--force-with-lease=<branch>:<old tip>`; a push that loses the race

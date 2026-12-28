@@ -1,6 +1,6 @@
 #!/usr/bin/env nu
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
-# loop, the refresh of the other mirrors, concurrent pushes (C1-C4), a
+# loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
 # killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
 # (GC1) and a throughput run (T1, `--bench`). Tools: `mise install`
 # (josh-filter), `cargo build --release` (layer, example git-http).
@@ -201,7 +201,7 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   }
   if B in $groups { $results = $results | append (branch-cases $work $mono $state $pub $vlt $clone $rd) }
   if GC in $groups { $results = $results | append (gc-case $work $base $mono $state $pub $vlt) }
-  if A in $groups { $results = $results | append (final-cases $mono $state $pub $vlt $clone $cc) }
+  if A in $groups { $results = $results | append (final-cases $mono $state $pub $vlt $clone $cc $rd) }
   $results
 }
 
@@ -469,6 +469,46 @@ def concurrency-cases [work: path, alice: string, mono: path, state: path, pub: 
   # removes them, so later store checks stay strict.
   ^nu ($env.FILE_PWD | path join audience-mirror.nu) gc --state $state | ignore
 
+  title "C5 pushes to main and to release/c5 at the same time: the two refreshes overlap"
+  cd $rd
+  ^git fetch -q origin
+  let r = with-env $reader { ^git push -q origin origin/main:refs/heads/release/c5 | complete }
+  let rc = $work | path join alice-c5
+  ^git clone -q -b layer/platform/release/c5 $alice $rc
+  cd $clone
+  ^git pull -q --ff-only
+  write platform/server.txt 'c5 main'
+  ^git commit -qam "platform: c5 main"
+  cd $rc
+  write platform/server.txt 'c5 release'
+  ^git commit -qam "platform: c5 release"
+  rm -f $trace
+  # Each branch refresh holds its lock 2 s (test hook): with one refresh at
+  # a time the two rounds cannot overlap.
+  "2" | save --force ($state | path join test-refresh-hold)
+  touch ($state | path join test-trace)
+  let rows = [[who, dir, ref]; [main $clone layer/platform/main] [release $rc layer/platform/release/c5]] | par-each {|p|
+    let t0 = date now
+    let r = ^git -C $p.dir push -q origin $"HEAD:($p.ref)" | complete
+    {who: $p.who, exit: $r.exit_code, ms: (((date now) - $t0) / 1ms | math round), err: ($r.stderr | lines | where ($it =~ 'mirror:') | str join " ")}
+  } | sort-by who
+  rm -f ($state | path join test-trace) ($state | path join test-refresh-hold)
+  print ($rows | table --width 160)
+  let spans = if ($trace | path exists) { open --raw $trace } else { "" } | lines | split column "\t" name start end | update start { into int } | update end { into int }
+  print ($spans | update start {|h| $h.start - ($spans.start | math min) } | update end {|h| $h.end - ($spans.start | math min) } | table --width 160)
+  let rm = $spans | where name == "refresh:main"
+  let rr = $spans | where name == "refresh:release/c5"
+  let overlap = $rm | each {|x| $rr | each {|y| ([$x.end $y.end] | math min) - ([$x.start $y.start] | math max) } } | flatten | append 0 | math max
+  let landed = (count-subject $mono main "platform: c5 main") == 1 and (count-subject $mono release/c5 "platform: c5 release") == 1
+  let tips = tips-ok $state [$pub $vlt]
+  print $"  refresh rounds overlap: ($overlap) ms; both landed: ($landed); mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
+  let ok = $r.exit_code == 0 and ($rows | all {|x| $x.exit == 0 }) and $landed and $overlap > 1000 and $tips and not (lock-left $state)
+  $results = $results | append {id: "C5 parallel refresh", result: $"(verdict $ok) \(overlap ($overlap) ms\)"}
+  cd $rd
+  let r = with-env $reader { ^git push -q origin :release/c5 | complete }
+  if $r.exit_code != 0 { error make {msg: "C5: cannot delete release/c5"} }
+  ^nu ($env.FILE_PWD | path join audience-mirror.nu) gc --state $state | ignore
+
   title "C3 two clones push the same layer of the same branch at the same time"
   let a2 = $work | path join alice2
   ^git clone -q -b layer/platform/main $alice $a2
@@ -569,7 +609,7 @@ def bench-case [work: path, alice: string, mono: path, state: path, pub: path, v
   {id: $"T1 ($k * 2) pushes", result: $"(verdict $ok) \(($wall | math round --precision 1) s\)"}
 }
 
-def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc: path] {
+def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path] {
   mut results = []
   title "G1' again: whole stores after all pushes"
   let h = hidden $mono
@@ -600,6 +640,25 @@ def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc:
   print $"  vault.git refs: ($refs | str join ', ')"
   print ($s | table --width 160)
   $results = $results | append {id: "A1 revocation", result: (verdict ((clean $s) and not ("layer/vault/main" in $refs)))}
+
+  title "A2 a push to main closes a layer: its refs on release/a2 go in the same push"
+  let product = {LAYER_READERS: "@product-team", LAYER_OWNERS: "@product-team"}
+  cd $rd
+  ^git fetch -q origin
+  ^git switch -q -C a2 origin/main
+  let r1 = with-env $product { ^git push -q origin HEAD:refs/heads/release/a2 | complete }
+  let before = mirror-refs $pub | where ($it =~ '^layer/product/')
+  $"(open --raw product/LAYER.toml | str trim)\nreaders  = [\"@product-team\"]\n" | save --force product/LAYER.toml
+  ^git commit -qam "product: close"
+  let r2 = with-env $product { ^git push origin HEAD:main | complete }
+  print-lines "  push: " ($r2.stderr | lines | where ($it =~ 'mirror:') | str join "\n")
+  let after = mirror-refs $pub | where ($it =~ '^layer/product/')
+  print $"  public product refs before: ($before | str join ', '); after: ($after | str join ', ')"
+  let ok = $r1.exit_code == 0 and $r2.exit_code == 0 and ($before | length) == 2 and ($after | is-empty) and ($r2.stderr =~ "layers on main changed") and (tips-ok $state [$pub $vlt]) and not (lock-left $state)
+  let r3 = with-env $product { ^git push -q origin :release/a2 | complete }
+  ^git switch -q main
+  ^git branch -qD a2
+  $results = $results | append {id: "A2 main closes a layer", result: (verdict ($ok and $r3.exit_code == 0))}
   $results
 }
 
