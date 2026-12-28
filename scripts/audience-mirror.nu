@@ -772,6 +772,12 @@ def "main gc" [
     let bs = known-branches $state $cfg
     let all = ($bs | each {|br| refresh-lock $state $br }) ++ ($bs | sort | each {|br| branch-lock $state $br }) ++ ($cfg.audiences | each { get name } | sort | each {|n| mirror-lock $state $n })
     with-locks $all {
+      # Copy refs of push-backs (`push-back`): a killed one leaves its ref.
+      # A live one keeps its objects anyway: the builder prunes only
+      # objects older than two weeks.
+      let b = builder $state
+      let stale = ^git -C $b for-each-ref '--format=delete %(refname)' refs/pushback-in | str trim
+      if ($stale | is-not-empty) { $"($stale)\n" | ^git -C $b update-ref --stdin }
       let repos = $cfg.audiences | each {|a| {name: $a.name, dir: $a.mirror, prune: "now"} } | append {name: builder, dir: (builder $state), prune: "2.weeks.ago"}
       $repos | each {|r|
         let before = do $count $r.dir
@@ -890,13 +896,18 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
     let rest = $ref | str substring ($prefix | str length)..
     upstream-branches $cfg | where {|br| $rest | str ends-with $"/($br)" } | each {|br| {branch: $br, id: ($rest | str substring 0..(-2 - ($br | str length)))} }
   } else { [] }
+  if ($cands | is-empty) { return (not-a-layer-ref $ref) }
+  # The pushed objects are in the quarantine of this push. The copy only
+  # adds objects to the builder, so it runs before the lock. Its ref is
+  # private to this push (pushes of one branch copy at the same time) and
+  # keeps the objects from a gc until the push-back ends; nothing reads
+  # it. No auto gc: it cannot write refs inside the quarantine environment.
+  let b = builder $state
+  let tc = date now
+  let keep = $"refs/pushback-in/($nu.pid)-(random int 0..1000000000)"
+  with-env $quarantine { ^git push -q "--receive-pack=git -c receive.autogc=false receive-pack" $b $"($new):($keep)" }
+  mut res: any = null
   for c in $cands {
-    let tc = date now
-    # The pushed objects are in the quarantine of this push. The copy only
-    # adds objects to the builder, so it runs before the lock. The ref
-    # keeps them from a gc; nothing reads it. No auto gc: it cannot write
-    # refs inside the quarantine environment.
-    with-env $quarantine { ^git push -q --force "--receive-pack=git -c receive.autogc=false receive-pack" (builder $state) $"($new):refs/pushback/(enc $c.branch)/new" }
     let tw = date now
     let r = with-lock (branch-lock $state $c.branch) {
       let t0 = date now
@@ -904,8 +915,13 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
       trace $state $c.branch $t0
       $r
     }
-    if $r != null { return ($r | insert branch $c.branch) }
+    if $r != null { $res = $r | insert branch $c.branch; break }
   }
+  ^git -C $b update-ref -d $keep
+  $res | default (not-a-layer-ref $ref)
+}
+
+def not-a-layer-ref [ref: string] {
   {errors: [$"($ref): not a layer ref of this mirror \(the upstream must have the branch, and the audience must read the layer\)"], refresh: false}
 }
 

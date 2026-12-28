@@ -588,10 +588,12 @@ Steps 2-5 run under the lock of the upstream branch of the ref:
    ref for a branch that the upstream does not have is refused; create
    the branch upstream first. The hook finds the branch with `git
    ls-remote` before it takes the lock. Then it copies the pushed
-   commits from the push quarantine to the builder
-   (`refs/pushback/<branch>/new`), also before the lock: the copy only
-   adds objects to the trusted builder, and no step reads that ref. The
-   copy runs no auto gc (Git refuses ref writes inside a quarantine).
+   commits from the push quarantine to the builder, also before the
+   lock: the copy only adds objects to the trusted builder. Its ref,
+   `refs/pushback-in/<pid>-<random>`, is private to the push, because
+   pushes to one branch copy at the same time. It keeps the objects until
+   the push-back ends, then goes; no step reads it. The copy runs no auto
+   gc (Git refuses ref writes inside a quarantine).
 2. Fetch the upstream branch (and `main`, for the ACL) into private
    builder refs, `refs/pushback/<branch>/`, and filter the layer. If the
    filtered tip is the pushed commit, an earlier push-back stopped after
@@ -713,7 +715,8 @@ branch, so the next round of all branches still finds it.
 **Maintenance.** `audience-mirror.nu gc --state <dir>` runs, under all
 locks, `reflog expire --expire=now --all` and `gc --prune=now` on each
 mirror (loose objects into one pack; unreachable objects out), and `gc`
-on the builder (default prune). A host runs it from a timer.
+on the builder (default prune, after it deletes the copy refs that killed
+push-backs left). A host runs it from a timer.
 
 **Identity.** The push-back runs on the server, after the mirror's auth.
 It sets the hook environment itself. No identity travels through a proxy.
