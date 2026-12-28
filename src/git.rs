@@ -498,6 +498,58 @@ impl Git {
         Some(String::from_utf8_lossy(&out).trim().to_string())
     }
 
+    /// `tree_at` for many directories, with one `git cat-file` process.
+    pub fn trees_at(&self, rev: &str, dirs: &[String]) -> Result<Vec<Option<String>>> {
+        if dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::new();
+        for d in dirs {
+            if d.contains('\0') {
+                bail!("NUL in directory name {d:?}");
+            }
+            let spec = if d == "." {
+                format!("{rev}^{{tree}}")
+            } else {
+                format!("{rev}:{d}")
+            };
+            input.extend_from_slice(spec.as_bytes());
+            input.push(0);
+        }
+        let mut child = self
+            .cmd()
+            .args(["cat-file", "--batch-check=%(objectname)", "-Z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("run git cat-file")?;
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output()?;
+        writer.join().expect("cat-file writer")?;
+        if !out.status.success() {
+            bail!("git cat-file --batch-check failed");
+        }
+        // One NUL-terminated record per input: `<oid>`, `<oid> submodule`
+        // (a gitlink; older Git: `<oid> missing`), or `<input> missing` /
+        // `<input> ambiguous`. An input has `:` or `^`, so a record that
+        // starts with a bare object ID names a found entry, as `rev-parse`
+        // gives it.
+        let records: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+        if records.len() != dirs.len() + 1 {
+            bail!("git cat-file --batch-check: {} records", records.len());
+        }
+        Ok(records[..dirs.len()]
+            .iter()
+            .map(|rec| {
+                let first = rec.split(|b| *b == b' ').next().unwrap_or_default();
+                let hex =
+                    matches!(first.len(), 40 | 64) && first.iter().all(|b| b.is_ascii_hexdigit());
+                hex.then(|| String::from_utf8_lossy(first).into_owned())
+            })
+            .collect())
+    }
+
     /// `ancestor` is an ancestor of (or equal to) `commit`.
     pub fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
         let st = self
