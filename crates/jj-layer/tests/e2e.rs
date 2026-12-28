@@ -1510,6 +1510,30 @@ fn layer_switch_and_undo_bring_back_the_old_layer() {
     ws.assert_edits_map_as_product();
 }
 
+/// The same switch again after `jj undo`, in the same second: the rewrite
+/// of `@` must not give the hidden commit of the first switch.
+/// `JJ_TIMESTAMP` makes the second the same on each machine.
+#[test]
+fn layer_switch_again_after_undo_in_the_same_second() {
+    let ws = Ws::new("product");
+    let ts = [("JJ_TIMESTAMP", "2030-01-01T00:00:00Z".to_string())];
+    let jj = |args: &[&str]| {
+        let out = ws.jj_env(&ws.dir(), args, &ts);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "jj {args:?}: {err}");
+    };
+    let before = ws.id(&ws.dir(), "@");
+    for _ in 0..3 {
+        jj(&["layer-switch", "platform"]);
+        ws.assert_shows("platform", false);
+        jj(&["undo"]);
+        ws.assert_shows("product", false);
+    }
+    jj(&["redo"]);
+    ws.assert_shows("platform", false);
+    assert_eq!(ws.id(&ws.dir(), "@"), before);
+}
+
 #[test]
 fn op_restore_brings_back_the_layer_of_the_operation() {
     let ws = Ws::new("product");

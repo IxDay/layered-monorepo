@@ -17,14 +17,16 @@ use std::path::Path;
 
 use futures::{AsyncReadExt as _, StreamExt as _};
 use jj_cli::cli_util::{CommandHelper, WorkspaceCommandHelper};
-use jj_cli::command_error::{CommandError, user_error};
+use jj_cli::command_error::{CommandError, internal_error, user_error};
 use jj_cli::ui::Ui;
 use jj_lib::backend::{CopyId, FileId, TreeValue};
+use jj_lib::commit::Commit;
+use jj_lib::default_index::DefaultMutableIndex;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::repo::Repo as _;
+use jj_lib::repo::{MutableRepo, Repo as _};
 use jj_lib::repo_path::RepoPath;
 use jj_lib::store::Store;
 use layer::explicit::{self, Op};
@@ -345,7 +347,7 @@ pub async fn switch(
 
     let name = ws.workspace_name().to_owned();
     let mut tx = ws.start_transaction().into_inner();
-    let new_commit = tx.repo_mut().rewrite_commit(&commit).await.write().await?;
+    let new_commit = rewrite_unchanged(tx.repo_mut(), &commit).await?;
     tx.repo_mut().rebase_descendants().await?;
     if !tx.repo().has_changes() {
         return Err(user("the rewrite of @ gave the same commit: run it again"));
@@ -378,6 +380,35 @@ pub async fn switch(
         name.as_symbol()
     )?;
     Ok(())
+}
+
+/// Rewrite `commit` with no change (same change ID). A second rewrite of
+/// the same commit in the same second gives the ID of the first, hidden
+/// one, and jj-lib refuses it: move the committer time back one second
+/// until the ID is new, as jj's Git backend does.
+async fn rewrite_unchanged(
+    repo: &mut MutableRepo,
+    commit: &Commit,
+) -> Result<Commit, CommandError> {
+    let mut builder = repo.rewrite_commit(commit).await.detach();
+    // jj-lib checks only with its default index: another index can say
+    // that it has each ID.
+    if repo
+        .mutable_index()
+        .downcast_ref::<DefaultMutableIndex>()
+        .is_some()
+    {
+        loop {
+            let id = builder.write_hidden().await?.id().clone();
+            if !repo.index().has_id(&id).await.map_err(internal_error)? {
+                break;
+            }
+            let mut committer = builder.committer().clone();
+            committer.timestamp.timestamp.0 -= 1000;
+            builder.set_committer(committer);
+        }
+    }
+    Ok(builder.attach(repo).write().await?)
 }
 
 /// `path` is a view path (relative to the current directory) of the

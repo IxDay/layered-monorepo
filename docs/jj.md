@@ -403,7 +403,14 @@ jj API surface used:
      sets the attribute and rewrites `@` with the same tree (new commit
      ID, same change ID). The rewrite is necessary: an operation must
      change the View, else `jj undo` of it prints "Nothing changed" and
-     writes no operation. Then the command checks out `@` and calls
+     writes no operation. The commit ID comes from the content and the
+     committer time, in seconds. After `jj undo`, the same switch in the
+     same second gives the ID of the hidden commit of the first switch,
+     and jj-lib refuses it ("Newly-created commit ... already exists").
+     So the switch moves the committer time back one second until the
+     ID is new, as jj's Git backend does for an ID with other metadata.
+     Test: `layer_switch_again_after_undo_in_the_same_second`.
+     Then the command checks out `@` and calls
      `finish` at the new operation, as jj-cli does after a transaction.
      No flag keeps the current remap choice. Refusals, before the
      operation: refused edits (run `jj layer-restore`), an unknown layer,
