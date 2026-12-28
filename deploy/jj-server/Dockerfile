@@ -1,6 +1,7 @@
-# jj-server with Litestream, for the kind test cluster (docs/s3.md §7).
-# One image serves three containers of the StatefulSet: the restore init
-# container, the Litestream sidecar and the jj-server container.
+# jj-server with Litestream, for the kind test cluster (docs/s3.md §7, §9).
+# SQLite mode: one image serves three containers of the StatefulSet: the
+# restore init container, the Litestream sidecar and the jj-server container.
+# PostgreSQL mode: the Deployment runs only the jj-server binary.
 #
 # Build (`nu scripts/jj-server-env.nu build` does this):
 #   docker build --build-arg CARGO_BUILD_JOBS=2 -t layered-jj-server:44ce9be deploy/jj-server

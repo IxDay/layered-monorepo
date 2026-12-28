@@ -218,6 +218,12 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
   container and a sidecar, image from pinned sources. Pod loss: ready
   in 2.5 s. Volume loss: ready in 4.0-5.2 s, restored from the bucket
   with the same rows; replication goes on (`docs/s3.md` §7).
+- High availability: jj-server with PostgreSQL metadata and S3 blobs, a
+  Deployment with 2 replicas behind one Service, no Litestream. Replica
+  kills and rolling restarts: 0 failed client reads or writes. Two
+  clients write through two pods at the same time: no lost operation,
+  one op head. A PostgreSQL restart: the servers reconnect, same data
+  (`docs/s3.md` §9). The SQLite mode stays as an alternative.
 - Auth: a static Bearer token; a client without it gets
   `Unauthenticated` (`docs/s3.md` §8). Limits: one replica, a 1.4 MB
   database, SeaweedFS in an `emptyDir`, no TLS (§5 questions 10-12).
@@ -269,9 +275,11 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     people waits for upstream path ACLs and policy gates. A static token
     stays break-glass; its rotation restarts the pod, so rotate with 2
     or more replicas (`docs/s3.md` §8).
-11. High availability: open. The test runs one replica: a restart stops
-    the server for 2.5-4 s. SQLite has one writer, so more replicas need
-    jj-server on PostgreSQL (`docs/s3.md` §5, §8).
+11. ~~High availability~~ Answered (decided 2026-12-28): jj-server on
+    PostgreSQL with 2+ replicas; tested in kind with 0 failed client
+    commands during kills and rollouts (`docs/s3.md` §9). Open for
+    production: a managed or replicated PostgreSQL with backups and TLS,
+    and its failover time against the 10 s client retry budget.
 12. Client retry after a rollout: partly answered. A new pod is Ready
     before the Service sends it traffic: first reads failed for up to
     0.43 s in 2 of 10 restarts. `jj-layer-server` now retries its calls

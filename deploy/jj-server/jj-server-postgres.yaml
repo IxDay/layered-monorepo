@@ -1,0 +1,198 @@
+# jj-server in the kind test cluster, PostgreSQL mode (docs/s3.md §9).
+# A Deployment with 2 replicas behind one Service. Each replica is
+# stateless: metadata in PostgreSQL (deploy/jj-server/postgres.yaml), file
+# contents (blobs) in the SeaweedFS bucket. No volume, no Litestream.
+# The SQLite mode (one replica, Litestream) is deploy/jj-server/jj-server.yaml.
+# Deploy one mode at a time: both use the Service jj-server and node port
+# 30880.
+# The image comes from deploy/jj-server/Dockerfile (the same image as the
+# SQLite mode; jj-server has all stores in one binary). `kind load` puts it
+# on the node, so imagePullPolicy is Never.
+# Needs the cluster of scripts/s3-env.nu (SeaweedFS, bucket layered-test),
+# and the Secrets jj-server-auth (key `tokens`, docs/s3.md §8) and
+# jj-server-postgres (key `url`). `scripts/jj-server-env.nu deploy --mode
+# postgres` generates both at deploy time. This file has no credential.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jj-server
+---
+# TEST-ONLY S3 keys: the fixed, public values of scripts/s3-env.nu and
+# scripts/s3-env/seaweedfs.yaml. Not secrets. Do not use them elsewhere.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-test-keys
+  namespace: jj-server
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: layeredtestkey
+  AWS_SECRET_ACCESS_KEY: layeredtestsecret
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jj-server
+  namespace: jj-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: jj-server
+  # A rollout starts a new pod and waits until it is ready before it stops
+  # an old one, so at least 2 pods serve at each time.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: jj-server
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The auth Secret is mode 0440 with this group.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # Spread the replicas over the nodes when there is more than one
+      # (kind has one node).
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: jj-server
+      containers:
+        - name: jj-server
+          image: layered-jj-server:44ce9be
+          imagePullPolicy: Never
+          env:
+            - name: HOST
+              value: 0.0.0.0
+            - name: PORT
+              value: "8080"
+            - name: METRICS_LISTEN
+              value: 0.0.0.0:9090
+            # Static Bearer tokens, one per line (docs/s3.md §8). The gRPC
+            # health check, /healthz and /readyz stay open for the probes.
+            - name: JJ_SERVER_AUTH_TOKEN_FILE
+              value: /etc/jj-server/auth/tokens
+            - name: STORE_TYPE
+              value: postgres
+            # The URL has the password, so it comes from the Secret, not
+            # from an argument.
+            - name: POSTGRES_URL
+              valueFrom:
+                secretKeyRef:
+                  name: jj-server-postgres
+                  key: url
+            # Pool size per replica. PostgreSQL has max_connections 100;
+            # 3 pods during a rollout use at most 60.
+            - name: POSTGRES_MAX_CONNS
+              value: "20"
+            # Each start applies the schema if it is missing, under an
+            # advisory lock, so replicas can start at the same time.
+            - name: POSTGRES_AUTO_MIGRATE
+              value: "true"
+            - name: BLOB_STORE
+              value: s3
+            - name: S3_BUCKET
+              value: layered-test
+            - name: S3_ENDPOINT
+              value: http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333
+            - name: S3_REGION
+              value: us-east-1
+            - name: SPILL_DIR
+              value: /tmp
+          envFrom:
+            - secretRef:
+                name: s3-test-keys
+          ports:
+            - name: grpc
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          # /readyz pings the metadata store: a replica that cannot reach
+          # PostgreSQL leaves the Service.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 2
+          # /healthz does not depend on PostgreSQL: an outage of the
+          # database must not restart the servers.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+            failureThreshold: 3
+          # Keep serving until the Service rules drop the terminating pod
+          # (docs/s3.md §8).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: auth
+              mountPath: /etc/jj-server/auth
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        # `scripts/jj-server-env.nu deploy` creates this Secret.
+        - name: auth
+          secret:
+            secretName: jj-server-auth
+            defaultMode: 0440
+---
+# A voluntary disruption (a node drain) keeps at least one replica.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: jj-server
+  namespace: jj-server
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: jj-server
+---
+# gRPC on node port 30880; kind maps it to 127.0.0.1:18880 on the host.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-server
+  namespace: jj-server
+spec:
+  type: NodePort
+  selector:
+    app: jj-server
+  ports:
+    - name: grpc
+      port: 8080
+      targetPort: grpc
+      nodePort: 30880
