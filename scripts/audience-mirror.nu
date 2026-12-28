@@ -808,7 +808,7 @@ def "main post-receive" [state: path] {
 # their inflight markers and refresh the upstream branch of each (the
 # branch from the marker; without one, the branch that ends the ref; else
 # all branches). The client waits for it, so all mirrors have the commit
-# when its push returns (R1).
+# when its push returns (M1).
 def "main mirror-post-receive" [state: path] {
   let input = $in
   if ($env.LAYER_MIRROR_REFRESH? | is-not-empty) { return }
