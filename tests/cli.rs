@@ -2596,3 +2596,42 @@ fn pre_commit_refusals_keep_their_output() {
         ],
     );
 }
+
+#[test]
+fn trees_at_matches_tree_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    assert!(git(repo, &["init", "-q"]).status.success());
+    for (p, text) in [("a/b/f", "x\n"), ("a b/é/g", "y\n"), ("file", "z\n")] {
+        let path = repo.join(p);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    assert!(git(repo, &["add", "-A"]).status.success());
+    let gitlink = "160000,1234567890123456789012345678901234567890,sub";
+    let out = git(repo, &["update-index", "--add", "--cacheinfo", gitlink]);
+    assert!(out.status.success());
+    let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    let out = git(repo, &[&id[..], &["commit", "-qm", "x"]].concat());
+    assert!(out.status.success());
+    let g = layer::git::Git::new(repo);
+    let dirs = [".", "a", "a/b", "a b/é", "file", "sub", "nope", "a/nope"].map(String::from);
+    let want: Vec<Option<String>> = dirs.iter().map(|d| g.tree_at("HEAD", d)).collect();
+    assert_eq!(g.trees_at("HEAD", &dirs).unwrap(), want);
+    assert_eq!(want.iter().filter(|t| t.is_none()).count(), 2);
+    assert_eq!(
+        want[5].as_deref(),
+        Some("1234567890123456789012345678901234567890")
+    );
+}
+
+#[test]
+fn pre_receive_hidden_dir_replaced_by_a_gitlink_is_refused() {
+    let (_tmp, _mono, work) = server();
+    assert!(git(&work, &["rm", "-rq", "vault"]).status.success());
+    let gitlink = "160000,1234567890123456789012345678901234567890,vault";
+    let out = git(&work, &["update-index", "--add", "--cacheinfo", gitlink]);
+    assert!(out.status.success());
+    assert!(git(&work, &["commit", "-qm", "gitlink"]).status.success());
+    assert_redacted(&push_reader(&work, "HEAD:main", "@platform-team", None));
+}

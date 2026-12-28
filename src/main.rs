@@ -1071,8 +1071,8 @@ impl Hidden {
     }
 
     /// The tree (or blob) ID of each hidden directory at `rev`.
-    fn trees(&self, git: &Git, rev: &str) -> Vec<Option<String>> {
-        self.dirs.iter().map(|d| git.tree_at(rev, d)).collect()
+    fn trees(&self, git: &Git, rev: &str) -> Result<Vec<Option<String>>> {
+        git.trees_at(rev, &self.dirs)
     }
 
     /// S3: each pushed commit takes each hidden directory from a parent (a
@@ -1085,14 +1085,17 @@ impl Hidden {
             return Ok(0);
         }
         let none = vec![None; self.dirs.len()];
-        let at_base = base.map_or_else(|| none.clone(), |b| self.trees(git, b));
+        let at_base = match base {
+            Some(b) => self.trees(git, b)?,
+            None => none,
+        };
         let mut refused = 0;
         for c in git.new_commits(new)? {
-            let mine = self.trees(git, &c);
+            let mine = self.trees(git, &c)?;
             let parents = git.parents(&c)?;
             let ok = match parents.as_slice() {
                 [] => mine == at_base,
-                [p] => mine == self.trees(git, p),
+                [p] => mine == self.trees(git, p)?,
                 ps => self.merge_kept(git, ps, &mine)?,
             };
             if !ok {
@@ -1102,7 +1105,7 @@ impl Hidden {
         }
         if let Some(b) = base
             && !git.is_ancestor(b, new)?
-            && self.trees(git, new) != at_base
+            && self.trees(git, new)? != at_base
         {
             eprintln!("{E12}\t(net change of {name}, not a fast-forward)");
             refused += 1;
@@ -1111,7 +1114,10 @@ impl Hidden {
     }
 
     fn merge_kept(&self, git: &Git, parents: &[String], mine: &[Option<String>]) -> Result<bool> {
-        let at: Vec<Vec<Option<String>>> = parents.iter().map(|p| self.trees(git, p)).collect();
+        let at = parents
+            .iter()
+            .map(|p| self.trees(git, p))
+            .collect::<Result<Vec<_>>>()?;
         let mut merged = None;
         for (i, dir) in self.dirs.iter().enumerate() {
             if at.iter().all(|t| t[i] == at[0][i]) {
