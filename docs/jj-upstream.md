@@ -1,15 +1,16 @@
 # Requests to jj maintainers (drafts)
 
-Date: 2026-12-26. Status: drafts. Nothing is posted yet. Each item names
-the limit in `docs/jj.md` §5 and the workaround that `jj-layer` uses with
-jj 0.48.0.
+Date: 2026-12-26, corrected 2026-12-28. Status: drafts. Nothing is
+posted yet. The owner posts them himself (PLAN.md §5, question 8). Each
+item names the limit in `docs/jj.md` §5 and the workaround that
+`jj-layer` uses with jj 0.48.0.
 
 Before you post: search the jj issues and discussions for each topic, and
 link to the existing thread if there is one. Sparse patterns v2 has a
 design doc (`docs/design/sparse-v2.md` in jj), so request 1 goes as a
 comment there, not as a new issue.
 
-## 1. Per-workspace projection in the View (sparse patterns v2)
+## 1. Per-workspace projection in the View (sparse patterns v2), nice-to-have
 
 Limit 4. The layer of a workspace lives in our own `layer_state` file, so
 `jj undo` does not undo a layer switch, and `jj op log` does not show it.
@@ -79,28 +80,34 @@ Draft:
 
 Workaround today: run the same binary again. All arguments pass through.
 
-## 4. Parallel file writes in `TreeState::check_out`
+## 4. Parallel file writes in `TreeState::update`
 
 Not a limit of the layer working copy, but its largest remaining cost:
-a first check-out writes one file per view file. At 1M files (a view of
-385k files) it takes 90-230 s wall (`docs/jj.md` §7). jj-lib 0.48 reads
-the file contents concurrently, then creates every file in turn on one
-thread.
+a switch to a far commit (`jj new` or `jj edit`) writes, changes and
+removes files on one thread. With stock jj, a first check-out at 1M
+files (a view of 385k files) took 591-780 s wall (`docs/phase4.md`
+§3.4, `docs/jj.md` §7.7, §7.9). Our first check-out is already parallel
+(`crates/jj-layer/src/par_checkout.rs`, 101 s with 8 threads, macOS and
+Linux), but it covers only a new, empty workspace. A switch stays with
+jj's update (`docs/phase4.md` §3.4, "Not built: a parallel switch").
 
 Draft:
 
-> On a large sparse or custom working copy, the first check-out is bound
-> by file creation, which jj-lib 0.48 does on one thread. A micro-benchmark
-> on APFS (40k files, sizes from a real tree) wrote 2.8-7.8x faster with
-> 4-12 threads; the gain flattens at about 8 threads. That benchmark ran
-> in a shell, so the numbers are an upper bound.
+> On a large sparse or custom working copy, a check-out or a switch is
+> bound by file creation, which jj-lib 0.48 does on one thread. A
+> micro-benchmark on APFS (40k files of synthetic sizes, 60 B and 4 KB)
+> wrote 2.8-7.8x faster with 4-12 threads; the gain flattens at about 8
+> threads. That benchmark ran in a shell, so the numbers are an upper
+> bound. Our own parallel writer for the first check-out of an empty
+> workspace cut 591 s to 101 s at 1M files.
 >
-> Request: create files on a bounded thread pool in `check_out` (and
-> `reset`), after the directories exist. The file states are already
-> collected per path, so the order of writes does not change the result.
-> We can measure a patch on our 1M-file test repo
-> (`scripts/jj-scale.nu`).
+> Request: write, change and remove files on a bounded thread pool in
+> `TreeState::update` (used by `check_out` and a switch), after the
+> directories exist. The file states are already collected per path, so
+> the order of writes does not change the result. We can measure a patch
+> on our 1M-file test repo (`scripts/jj-scale.nu`).
 
-Workaround today: `jj layer-add --from <workspace>` clones a clean
-workspace with `clonefile(2)` on macOS (7-8x faster, `docs/jj.md` §7.8).
-Linux has no directory clone, so it still pays the full cost.
+Workaround today: our parallel first check-out for a new workspace, and
+`jj layer-add --from <workspace>`, which clones a clean workspace with
+`clonefile(2)` on macOS (7-8x faster, `docs/jj.md` §7.8). A switch with
+watchman costs 5-13 s for 20,000 files at 1M (`docs/jj.md` §7.7).

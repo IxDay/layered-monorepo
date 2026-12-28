@@ -57,6 +57,12 @@ agents in parallel makes 3-5 new workspaces per day.
 | First check-out, by hand | 140-230 s | 0.2 | about 0.5-1 min |
 | First check-out, agent workspaces | 140-230 s, 1.5 GB each | 3-5 | 7-19 min, 4.5-7.5 GB of disk |
 
+The check-out rows are from before §3.2 and §3.4. Now, at 1M: a clone
+with `jj layer-add --from` takes 11.8 s on macOS (§3.2), and the
+parallel first check-out takes 101 s with 8 threads (§3.4). So 3-5
+agent workspaces cost about 1 min per day on macOS, or 5-9 min with
+the parallel check-out.
+
 Also: 4-5 s of CPU per command on battery, and a 385k-file tree in the
 editor's file watcher. The synthetic repo has small files. Real files are
 larger, so a real check-out writes more bytes (the per-file cost dominates
@@ -301,8 +307,10 @@ only the closure objects (27 MiB vs 94 MiB, 27 s vs 83 s on the 1M repo,
 
 Gain: clone time and local store size. It does not change the write or
 stat cost on its own; with a VFS (c or d) it makes a check-out O(read
-files) end to end. It is also the only place for per-path read ACLs
-(PLAN.md §5, question 3).
+files) end to end. Read access per audience does not need it: the gate
+and the mirror per audience already enforce it for Git clients
+(`docs/secret-layers.md` §7-8). A jj-server store needs read ACLs
+before restricted users can use it (PLAN.md §5, question 3).
 
 Spike result (2026-12-27, `docs/jj-vfs-eval.md` §6): the `jj-layer`
 code runs on jj-server as `jj-layer-server`, a separate crate with its
@@ -797,14 +805,17 @@ check-out does; the next snapshot sees them as new files.
 ## 4. Open questions for the owner
 
 1. Target scale (PLAN.md §5, question 4): files, view size, workspaces
-   per developer and per agent. Stage 3 depends on it.
+   per developer and per agent. Stage 3 depends on it. Decided
+   2026-12-28: about 1M files, views of about 400k files, a few agents.
+   This does not trigger stage 3.
 2. May a developer machine run a daemon (watchman now, a VFS later)?
 3. Platforms: is Windows in scope? Is Linux-only VFS acceptable at first
    (as CitC is)?
 4. Do we contribute to jj-vfs and jj-server, or keep our own layer code
    as a client of them? Talk to the jj maintainers before stage 3.
-5. Are secret layers needed? If yes, stage 3 needs a server (2.e) with
-   read ACLs anyway.
+5. Are secret layers needed? If yes, the mirror per audience serves
+   them to Git clients (`docs/secret-layers.md` §8). A server store
+   (2.e) needs read ACLs only before restricted users use it.
 6. Watch root (§3.1 result): should `layer-add` write a
    `.watchmanconfig` next to the workspace, or document where layer
    workspaces may live? Default since 2026-12-28: with fsmonitor on,
