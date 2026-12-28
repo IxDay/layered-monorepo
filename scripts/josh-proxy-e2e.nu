@@ -58,7 +58,7 @@ def landed [mono: path] {
 }
 
 def main [
-  work?: path # Work directory. Default: .work/josh-proxy-e2e
+  work?: path # Work directory. Default: .work.noindex/josh-proxy-e2e
   --large: path # Also measure a repo from `mise run gen-large`
   --large-layer: string # Layer of --large to clone
   --port: int = 8765 # josh-proxy port; upstream port + 1; gates port + 2 and + 3
@@ -68,7 +68,7 @@ def main [
     error make {msg: "--large needs --large-layer"}
   }
   let root = $env.FILE_PWD | path dirname
-  let work = $work | default ($root | path join .work josh-proxy-e2e) | path expand
+  let work = $work | default ($root | path join .work.noindex josh-proxy-e2e) | path expand
   if ($work | path exists) {
     if not ($work | path join .josh-proxy-e2e | path exists) {
       error make {msg: $"refusing to delete ($work): this script did not create it"}

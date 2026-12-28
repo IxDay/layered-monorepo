@@ -24,12 +24,12 @@ fixture (`docs/clients.md`).
 
 ```sh
 mise install                          # pinned tools (see AGENT.md)
-mise run release && mise run fixture  # binaries, test repo in .work/fixture
-L=target/release/layer R=.work/fixture
+mise run release && mise run fixture  # binaries, test repo in .work.noindex/fixture
+L=target/release/layer R=.work.noindex/fixture
 $L --repo $R check                    # validate layers and contributions
 $L --repo $R view product             # resolved view: path, source, kind
-git clone -q --no-checkout $R .work/mono
-$L --repo .work/mono checkout platform  # sparse checkout + pre-commit hook
+git clone -q --no-checkout $R .work.noindex/mono
+$L --repo .work.noindex/mono checkout platform  # sparse checkout + pre-commit hook
 mise run test                         # all tests
 ```
 

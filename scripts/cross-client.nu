@@ -164,12 +164,12 @@ def ov-client-path [client: string, mode: string, layer: string, ov, ids: list<s
 }
 
 def main [
-  work?: path # Work directory. Default: .work/cross-client
+  work?: path # Work directory. Default: .work.noindex/cross-client
   --port: int = 8851 # josh-proxy port; the upstream uses port + 1
   --only: string # Only these layers, comma-separated. Default: all
 ] {
   let root = $env.FILE_PWD | path dirname
-  let work = $work | default ($root | path join .work cross-client) | path expand
+  let work = $work | default ($root | path join .work.noindex cross-client) | path expand
   if ($work | path exists) {
     if not ($work | path join .cross-client | path exists) {
       error make {msg: $"refusing to delete ($work): this script did not create it"}

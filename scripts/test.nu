@@ -3,6 +3,8 @@
 # `cargo test` runs test binaries one after the other; the slowest binary
 # (the jj e2e tests) then decides the total time alone.
 
+use noindex.nu
+
 # Run the workspace tests, one process per test binary.
 def main [
   --filter (-f): string = "" # Only run test binaries whose name contains this
@@ -23,12 +25,14 @@ def main [
     error make {msg: $"no test binary matches '($filter)'"}
   }
   let jobs = if $jobs > 0 { $jobs } else { $bins | length }
+  # Temp clones of the tests: in a folder that Spotlight skips.
+  let tmp = noindex tmp $root
   print $"running ($bins | length) test binaries, ($jobs) at a time"
   let results = (
     $bins | par-each --threads $jobs {|b|
       let dir = ($b.manifest | path dirname)
       let out = (
-        with-env {CARGO_MANIFEST_DIR: $dir} { cd $dir; ^$b.exe ...$args | complete }
+        with-env {CARGO_MANIFEST_DIR: $dir, TMPDIR: $tmp} { cd $dir; ^$b.exe ...$args | complete }
       )
       let summary = (
         $out.stdout | lines | where {|l| $l | str starts-with "test result:" } | last 1 | get 0? | default ""

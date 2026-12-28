@@ -94,7 +94,7 @@ def status [url: string] { (http get --full --allow-errors $url).status }
 def kib [dir: path] { (du $dir | get 0.physical) / 1KiB | math round }
 
 def main [
-  work?: path # Work directory. Default: .work/audience-mirror-e2e
+  work?: path # Work directory. Default: .work.noindex/audience-mirror-e2e
   --port: int = 8901 # git-http port for the mirrors
   --bin: path # Directory with layer and examples/git-http. Default: target/release
   --loop: int = 30 # Pushes in the loop case
@@ -102,7 +102,7 @@ def main [
   --bench: int = 0 # T1: pushes to two branches in parallel (0: skip)
 ] {
   let root = $env.FILE_PWD | path dirname
-  let work = $work | default ($root | path join .work audience-mirror-e2e) | path expand
+  let work = $work | default ($root | path join .work.noindex audience-mirror-e2e) | path expand
   if ($work | path exists) {
     if not ($work | path join .audience-mirror-e2e | path exists) {
       error make {msg: $"refusing to delete ($work): this script did not create it"}

@@ -3,6 +3,8 @@
 # input repo does not change. Results: docs/josh.md §5. Tools: `mise install`
 # (josh-cli), and `cargo build --release` for `layer`.
 
+use noindex.nu
+
 # The filter for a layer. Exit 1 (E6) is a warning; another failure or an
 # empty filter stops the script.
 def gen [repo: path, layer: string, --overlay] {
@@ -45,7 +47,7 @@ def main [
   let root = $env.FILE_PWD | path dirname
   $env.PATH = $env.PATH | prepend ($root | path join target release)
   let src = $src | path expand
-  let work = mktemp -d -t josh-scale.XXXXXX
+  let work = mktemp -d -p (noindex tmp $root) josh-scale.XXXXXX
   try {
     let rows = [A B] | each {|mode|
       let repo = $work | path join $mode

@@ -35,9 +35,9 @@ To repeat:
 
 ```sh
 mise install                                   # josh-cli and the other tools
-mise run josh-e2e                              # writes to .work/josh-e2e
-mise run gen-large .work/scale/r100k --files 100000 --layers 50
-mise run josh-scale .work/scale/r100k group0/l45 1000
+mise run josh-e2e                              # writes to .work.noindex/josh-e2e
+mise run gen-large .work.noindex/scale/r100k --files 100000 --layers 50
+mise run josh-scale .work.noindex/scale/r100k group0/l45 1000
 ```
 
 ## 2. The filter
@@ -312,8 +312,8 @@ To repeat:
 ```sh
 mise install
 mise run josh-proxy-e2e                                   # fixture only
-mise run gen-large .work/scale/r1m --files 1000000 --layers 200
-mise run josh-proxy-e2e -- .work/pe-1m --large .work/scale/r1m --large-layer group3/l173
+mise run gen-large .work.noindex/scale/r1m --files 1000000 --layers 200
+mise run josh-proxy-e2e -- .work.noindex/pe-1m --large .work.noindex/scale/r1m --large-layer group3/l173
 ```
 
 The clone URL is the output of `layer josh-filter`, unescaped:
