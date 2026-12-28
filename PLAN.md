@@ -136,15 +136,19 @@ Status (2026-12-28):
   All 24 read cases and 131 edit cases match (`docs/clients.md`).
 - Secret layers (`docs/secret-layers.md`): the gate in front of
   josh-proxy is a conditional go (§7.4). The mirror per audience is a
-  go on the fixture (§8). At 1M files, one `josh-filter -g` process
+  go on the fixture (§8), and it is the chosen design (decided
+  2026-12-28, §5 question 3). At 1M files, one `josh-filter -g` process
   filters all changed layers: the refresh after a push to a layer that
   all 200 layers include takes 2.35-2.57 s, down from 22.8-23.5 s
   (§8.8). With one lock and one refresh round per upstream branch, push
   throughput at 1M files with 2-4 branches is 1.3-2.2x the single lock,
   and the refresh of one push is 1.8-2.2 s (§8.4, T1; `docs/scale.md`).
 - Open: no measurement of the Josh filter cost on a real repo. A new
-  mapping needs a server-side commit. The mirror push-back (6-11 s
-  under its branch lock at 1M) now sets the pace (§8.6 item 1).
+  mapping needs a server-side commit. At 1M, the branch lock hold is
+  now 1.7-2.6 s, and the wall-time gain is 1.56-1.95x. The refresh
+  (2-4 s) now costs more than the push-back under its lock (§8.4). A
+  push still returns only when all mirrors have the commit (decided,
+  §5 question 13).
 
 ### Phase 3: jj-native layers — DONE
 
@@ -173,7 +177,7 @@ Numbers at 1M files (`docs/jj.md` §7, `docs/scale.md`):
 - The first check-out takes 101 s wall with 8 threads (jj: 591 s).
   `jj layer-add --from` clones a clean workspace in 11.8 s on macOS.
 - Open: a switch to a far commit uses jj's one-thread update. The
-  upstream requests are drafts (§5 question 8).
+  upstream requests are drafts; the owner posts them (§5 question 8).
 
 ### Phase 4: Server and virtual file system — IN PROGRESS
 
@@ -189,7 +193,7 @@ and `docs/s3.md`:
 | jj-vfs as the file system | Wait: Linux only, writes need a jj fork. Review each quarter, first 2027-03 | `docs/jj-vfs-eval.md` §4 |
 | jj-server as the store | Go as an optional store. No-go as the main store | `docs/jj-vfs-eval.md` §6.7 |
 | jj-server state on S3-compatible storage | Done in a test cluster (below) | `docs/s3.md` §5-8 |
-| Our own VFS (NFS front-end) | Not started. Only if the target scale needs it and jj-vfs does not reach macOS | `docs/phase4.md` §2.c |
+| Our own VFS (NFS front-end) | Not needed: the target scale (§5 question 4, decided 2026-12-28) does not trigger stage 3 | `docs/phase4.md` §2.c, §3 |
 
 - On jj-server, a layer workspace downloads only closure objects, with
   the same tree IDs as on Git (`crates/jj-layer-server`, own workspace).
@@ -225,13 +229,17 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
    and jj (spec §4.6). Real paths stay the default. Open: is remap the
    better default? A Phase 1 plain Git checkout cannot remap.
 3. Secret layers: partly answered. The design and prototype are done
-   (`docs/secret-layers.md`). The owner must still decide the scope:
-   hide names or only content; refuse or accept a public push that
-   breaks a hidden layer; close the host to restricted users; gate or
-   mirror; the commit message leak (§8.5 and §9 questions 1-4 there).
-4. Target scale: open. Files, view size, commits per day, developers,
-   workspaces per developer and per agent. The answer decides if
-   Phase 4 needs a VFS (`docs/phase4.md` §4).
+   (`docs/secret-layers.md`). Decided 2026-12-28: hide file names and
+   the existence of a secret layer, with one mirror per audience (the
+   built design). Reason: content-only hiding (option c) needs read
+   ACLs on a server, and no such server exists. The gate stays
+   documented as the alternative. Open: refuse or accept a public push
+   that breaks a hidden layer; close the host to restricted users; the
+   commit message leak (§9 questions 2-4 there).
+4. ~~Target scale~~ Decided 2026-12-28: like the 1M test repo, about
+   1M files, views of about 400k files, a few agents. Reason: at this
+   scale the current work is enough, so Phase 4 needs no VFS (stage 3
+   of `docs/phase4.md` §3 is not triggered).
 5. Git compatibility: partly answered. Phases 1-2 work with plain `git`
    and any host. `layer hook ci` covers hosts without a pre-receive hook
    (GitHub). jj stays an optional client. Open: must plain Git stay the
@@ -242,21 +250,42 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
 7. ~~`jj layer-log -- .` in a remapped workspace~~ Answered (decided
    2026-12-28): the view root is the whole view in each command that
    takes view paths (spec §4.6 rule 7, `docs/jj.md` §5 item 8).
-8. Upstream posts: open. The owner must approve the jj requests
-   (`docs/jj-upstream.md`) and the jj-vfs and jj-server questions
-   (`docs/jj-vfs-eval.md` §5). The Josh post is obsolete (question 9).
+8. ~~Upstream posts~~ Decided 2026-12-28: the owner posts the jj
+   requests (`docs/jj-upstream.md`) and the jj-vfs and jj-server
+   questions (`docs/jj-vfs-eval.md` §5) himself. The project posts
+   nothing. Reason: the owner speaks for the project upstream. The
+   drafts were corrected on 2026-12-28. The Josh post is obsolete
+   (question 9).
 9. ~~josh-proxy pack-slot bug~~ Answered: fixed in 26.12.4. Run a
    long-lived josh-proxy with `--gc` (`docs/josh.md` §9.5).
-10. Production auth for jj-server: open. Proposal: OIDC for people and
-    CI, TokenReview for pods, TLS in front (jj-server has none), static
-    tokens only as break-glass (`docs/s3.md` §8).
+10. ~~Production auth for jj-server~~ Decided 2026-12-28: give
+    jj-server credentials only to principals who may read every layer,
+    for example agent sandbox pods through TokenReview with an
+    allowlist of service accounts. Reason: jj-server gives coarse
+    whole-repo access to any verified token, and it has no path ACLs
+    and no server policy gates, so a write through it skips E10 and E12.
+    TLS comes from an ingress (jj-server has none). If OIDC is used,
+    its issuer and audience must be private to the deployment. OIDC for
+    people waits for upstream path ACLs and policy gates. A static token
+    stays break-glass; its rotation restarts the pod, so rotate with 2
+    or more replicas (`docs/s3.md` §8).
 11. High availability: open. The test runs one replica: a restart stops
     the server for 2.5-4 s. SQLite has one writer, so more replicas need
     jj-server on PostgreSQL (`docs/s3.md` §5, §8).
-12. Client retry after a rollout: open. A new pod is Ready before the
-    Service sends it traffic: first reads failed for up to 0.43 s in 2
-    of 10 restarts. jj-server-lib retries only through its daemon. Who
-    retries a direct connection (`docs/s3.md` §8)?
+12. Client retry after a rollout: partly answered. A new pod is Ready
+    before the Service sends it traffic: first reads failed for up to
+    0.43 s in 2 of 10 restarts. `jj-layer-server` now retries its calls
+    (`crates/jj-layer-server/src/retry.rs`, `docs/s3.md` §8, "Client
+    retry"). Open: the upstream `jj` CLI of jj-server has no retry, and
+    `update_op_heads` is not retried (it is not a compare-and-swap).
+13. ~~Mirror push speed~~ Decided 2026-12-28: a push returns only when
+    all mirrors have the commit (M1 in `docs/secret-layers.md` §8.2).
+    Reason: an early return breaks case A2 (the refs of a newly secret
+    layer are gone when the push returns) and the C3 remedy "fetch,
+    rebase and push again", and it leaves refresh requests with no
+    waiter. More speed only through changes that keep M1 (a batched
+    queue, a compare-and-swap push, a lower fixed cost per refresh),
+    and only if a push-rate target needs it (§8.6 item 1 there).
 
 ## 6. Where to read more
 

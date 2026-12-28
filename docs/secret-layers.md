@@ -14,15 +14,18 @@ Short answer:
   the full tree, so a user who has the real commits has, or can ask for,
   every object. A secret layer needs a server that gives the restricted
   user **other** commits (redacted) or **other** repos.
-- **Recommended path:** a gate in front of josh-proxy that serves each user
-  only an allowlist of exact layer filters, plus a pre-receive rule that a
-  restricted push keeps hidden content. It reuses Phase 2b. It hides
-  content and names. It leaks the messages, authors and dates of
+- **Recommended path (decided 2026-12-28):** a mirror per audience (§8).
+  Each audience reads from its own bare repo that holds only its
+  filtered histories. No josh-proxy serves reads, so a parser bug cannot
+  leak a hidden object. It hides content and names. It costs one store
+  per audience and a slower push: a push returns only when all mirrors
+  have the commit. It leaks the messages, authors and dates of
   cross-layer commits, and it has new commit IDs.
-- **Stronger variant:** a mirror per audience (§8). Each audience reads
-  from its own bare repo that holds only its filtered histories. No
-  josh-proxy serves reads, so a parser bug cannot leak a hidden object.
-  It costs one store per audience and a slower, serialized push.
+- **Alternative:** a gate in front of josh-proxy that serves each user
+  only an allowlist of exact layer filters, plus a pre-receive rule that a
+  restricted push keeps hidden content (§7). It reuses Phase 2b. It has
+  the same leaks, and a bug in its request parsing leaks everything
+  (§8.5).
 - **Not recommended:** encrypted blobs (names, sizes and diffs leak; no
   merge, so model B rebase fails), and plain sparse checkout (hides
   nothing, spec §7.2).
@@ -322,8 +325,10 @@ crafted merge.
 ### 7.1 Decision
 
 1. Adopt R1-R4 (§6.1) now. They cost little and keep all options open.
-2. Build option a: a gate with an exact-filter allowlist in front of
-   josh-proxy, and S3 in the pre-receive.
+2. Build the mirror per audience (§8), and S3 in the pre-receive.
+   Decided 2026-12-28, after the prototypes of both (§8.5). The first
+   plan was option a, a gate with an exact-filter allowlist in front of
+   josh-proxy. The gate stays documented as the alternative (§7.3-7.4).
 3. Accept the cross-layer message leak, with a rule: a commit that touches
    a secret layer and a public layer must have a message that is fine for
    all readers. Optional: a hook warning.
@@ -625,7 +630,8 @@ Steps 2-5 run under the lock of the upstream branch of the ref:
    the client. Then the mirror's post-receive hook removes the inflight
    marker and asks for a refresh of the branch (the marker records it),
    and waits for it. When the client's push returns, all mirrors have the
-   commit (R1).
+   commit. This guarantee is M1 (all mirrors before return). It is not
+   spec rule R1 (§6.1).
 
 **Locks.** All locks are symlinks in `<state>/locks/`:
 
@@ -782,7 +788,7 @@ with a warm josh cache).
 | G2' | PASS | 200 for alice on `public.git` and bob on `vault.git`; 401 with no user; 403 for alice on `vault.git`, on `public.git/../vault.git`, on `%2e%2e`, and on a josh filter URL (`public.git:/vault.git`). |
 | G6' | PASS | alice fetches the blob of `vault/keys.txt`, the tree of `vault/`, the monorepo commit and its root tree by ID, from her clone and from an empty repo, with default settings and with `uploadpack.allowAnySHA1InWant=true` on the mirror: 16 fetches, each exit 128, no object received. `git cat-file -e` on the mirror store: none of the 4 objects exists. |
 | G3' | PASS | alice pushes a `platform` change to `public.git`. The upstream commit `platform: via mirror` changes only `platform/server.txt`; the `vault` tree is the same. The mirror ref is alice's own commit (no rewrite). 4.3 s and 2.6 s. |
-| R1 | PASS | In the same push: `layer/platform/main` and `layer/platform/web/main` of `public.git` and of `vault.git` are equal, and `platform/web` has the change. |
+| R1 (checks M1) | PASS | In the same push: `layer/platform/main` and `layer/platform/web/main` of `public.git` and of `vault.git` are equal, and `platform/web` has the change. |
 | G4'a | PASS | alice edits sealed `core/LICENSE` (`--no-verify`): refused by the upstream, `E10 core core/LICENSE sealed path needs an owner (@core-team); pusher owns @platform-team`. Upstream and mirror do not move. carol (same audience, owns `@core-team`) pushes the same edit to `layer/core/main`: lands. The identity comes from the mirror's auth. |
 | G4'b | PASS | alice adds `vault/new.txt` in her `platform` clone (`--no-verify`): refused before the upstream, `the push changes paths outside the filter of layer platform`. josh-proxy drops this file without an error (P7, G4 of §7.4). |
 | G4'c | PASS | S3 with the identity of the mirror: alice merges an orphan commit (only `platform/orphan.txt`) into her `platform` branch and pushes. The reverse filter maps the orphan to a monorepo root commit without `vault/`. The upstream refuses with two `E12 push changes a layer the pusher may not read` lines (one per new commit). No `vault` in the output. |
@@ -913,7 +919,7 @@ Findings:
    refresh that pushes only the branch that changed (§8.6 item 1).
 
 **Refresh per branch (branch `perf/mirror-refresh-parallel`,
-2026-12-28).** A push changes one upstream branch, and R1 needs only
+2026-12-28).** A push changes one upstream branch, and M1 needs only
 that branch in all mirrors. So the refresh now works per branch (§8.2):
 a push-back refreshes only its branch, under the lock of that branch.
 Rounds of different branches run at the same time. Two parts still
@@ -1087,8 +1093,8 @@ Findings:
    same time and share the josh and mirror locks and the CPU (median
    3.4-3.7 s against 1.8-2.2 s solo).
 4. What would help next: the refresh in the push (a push that returns
-   before its refresh, §8.6 item 1), and the S1 state load at the base
-   in the hook (about 0.5 s).
+   before its refresh; not taken, it breaks M1, §8.6 item 1), and the
+   S1 state load at the base in the hook (about 0.5 s).
 
 ### 8.5 Gate or mirror
 
@@ -1134,8 +1140,17 @@ gc are in place (K1-K4, B1-B4, GC1).
    Left:
    - Pushes to one branch still wait for each other, and every push
      waits for one refresh round of its branch. A push could return
-     before its refresh (the other mirrors then lag); R1 would need to
-     wait.
+     before its refresh (the other mirrors then lag), but that breaks
+     M1. It also breaks case A2: the refs of a newly secret layer must
+     be gone when the push returns. It breaks the C3 remedy "fetch,
+     rebase and push again", because the mirror can still be behind.
+     And a refresh request then has no waiter to run its round
+     (`request-refresh` in `scripts/audience-mirror.nu`), so it needs
+     a polling job and an alert on the age of a request. Decided
+     2026-12-28: keep the push synchronous (M1). More speed only
+     through changes that keep M1 (the items below, or a lower fixed
+     cost per refresh, item 2), and only if a push-rate target needs
+     it.
    - The push-back held its branch lock 6-11 s at 1M. Done: one
      `git cat-file` for the S3 lookups and the copy before the lock:
      1.7-2.6 s, wall time 1.6-2.0x (§8.4, cheaper push-back). Left
@@ -1330,7 +1345,9 @@ lower than §8.7 because the load was lower.
 
 1. Do file names and the existence of a secret layer have to be hidden, or
    only content? If only content, option c with real IDs (Phase 4, jj
-   backend) becomes simpler and keeps signatures.
+   backend) becomes simpler and keeps signatures. Decided 2026-12-28:
+   hide names and existence, with one mirror per audience (§8). Option
+   c needs read ACLs on a server, and no such server exists.
 2. A public push that breaks a hidden layer (§6.3 rule 4): refuse with a
    redacted message, or accept and notify the owners of S?
 3. Is the cross-layer message leak acceptable with a message rule, or must

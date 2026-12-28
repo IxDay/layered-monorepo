@@ -314,15 +314,21 @@ field is not layer-specific. jj-server needs a CLA (§1.1).
    subtree), before conflict flattening?
 5. What is the macOS plan: FSKit, macFUSE, or NFS? Is there a date or a
    person on it?
-6. jj-server: jj-server-lib uploads tree objects that no published
-   commit names (we write a view tree at each check-out; the spike
-   confirms the upload, §6.4). Can a client skip that upload? (No longer
-   needed: our view trees stay in a local store, §6.4.)
-7. jj-server: will path ACLs and server policy gates allow a check per
+6. Dropped (do not send): our view trees stay in a local store, so the
+   upload of trees that no commit names no longer happens (§6.4).
+7. jj-server: will path ACLs restrict reads per path for a user (a
+   secret layer must be unreadable, by name and by content, for a user
+   outside its readers)? And will server policy gates allow a check per
    changed path at publish time (our layer write rules, today a Git
-   pre-receive hook)?
+   pre-receive hook)? Today any verified token gives access to the
+   whole repo (`docs/s3.md` §8).
 8. Do you plan to publish `jj-server-lib` and `jjfsd-proto` to
    crates.io, and to follow each jj release?
+9. jj-server-lib has no retry setting for a direct connection. We wrap
+   its four stores in a client retry (`crates/jj-layer-server/src/retry.rs`,
+   `docs/s3.md` §8, "Client retry"). Would you accept a retry setting in
+   jj-server-lib (retried statuses, a time budget), so that the `jj`
+   CLI also gets through a server restart?
 
 ## 6. Spike results: jj-server as the store, 2026-12-27
 
@@ -530,8 +536,8 @@ check-out stays O(view); only jj-vfs (or our own VFS) changes that.
 
 Next steps: measure with the caching daemon on (a second workspace and
 the snapshot reads should hit the cache); run the 1M repo (import time
-estimate: about 2 hours at the 100k rate); send question 6 as "can a
-client skip the upload of trees that no commit names?".
+estimate: about 2 hours at the 100k rate). Question 6 of §5 is dropped:
+the local view store (§6.4) removed the upload.
 
 ### 6.8 Code layout: a crate outside the root workspace
 
