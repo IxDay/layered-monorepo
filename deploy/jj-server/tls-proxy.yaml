@@ -1,0 +1,157 @@
+# TLS in front of jj-server's gRPC port, for the kind test cluster
+# (docs/s3.md §8, "TokenReview and TLS"). jj-server has no server TLS. This
+# Envoy Deployment ends TLS and sends gRPC (HTTP/2, no TLS) to the Service
+# jj-server inside the cluster. It is the part of an ingress that matters
+# here; a production cluster uses its ingress or gateway controller.
+#
+# Image: envoyproxy/envoy:distroless-v1.40.2. The pin is the index digest
+# that docker.io serves for the tag (`docker buildx imagetools inspect
+# <image>:<tag>`). Bump the tag and the digest together.
+#
+# Needs the Secret jj-server-tls (tls.crt, tls.key): `scripts/jj-server-env.nu
+# deploy --mode postgres` makes a test CA and a server certificate for
+# jj-server-tls.jj-server.svc.cluster.local at deploy time. This file has
+# no key. Clients must trust the test CA (deploy/jj-server/sandbox.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jj-server-tls
+  namespace: jj-server
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: grpc_tls
+          address:
+            socket_address: {address: 0.0.0.0, port_value: 8443}
+          filter_chains:
+            - transport_socket:
+                name: envoy.transport_sockets.tls
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+                  common_tls_context:
+                    alpn_protocols: [h2]
+                    tls_params:
+                      tls_minimum_protocol_version: TLSv1_2
+                    tls_certificates:
+                      - certificate_chain: {filename: /etc/envoy/tls/tls.crt}
+                        private_key: {filename: /etc/envoy/tls/tls.key}
+              filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: grpc_tls
+                    codec_type: HTTP2
+                    # jj-server allows 64 KiB of request headers.
+                    max_request_headers_kb: 64
+                    route_config:
+                      virtual_hosts:
+                        - name: jj-server
+                          domains: ["*"]
+                          routes:
+                            # No route timeout (the default is 15 s): a
+                            # large file stream can take longer.
+                            - match: {prefix: "/"}
+                              route: {cluster: jj_server, timeout: 0s}
+                    http_filters:
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      clusters:
+        - name: jj_server
+          type: STRICT_DNS
+          dns_lookup_family: V4_ONLY
+          connect_timeout: 5s
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              explicit_http_config:
+                http2_protocol_options: {}
+          load_assignment:
+            cluster_name: jj_server
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: jj-server.jj-server.svc.cluster.local
+                          port_value: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jj-server-tls
+  namespace: jj-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jj-server-tls
+  template:
+    metadata:
+      labels:
+        app: jj-server-tls
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The TLS Secret is mode 0440 with this group.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: envoy
+          image: docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+          args: ["--config-path", "/etc/envoy/config/envoy.yaml", "--log-level", "warn"]
+          ports:
+            - name: grpc-tls
+              containerPort: 8443
+          readinessProbe:
+            tcpSocket:
+              port: grpc-tls
+            periodSeconds: 2
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/envoy/config
+              readOnly: true
+            - name: tls
+              mountPath: /etc/envoy/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: jj-server-tls
+        # `scripts/jj-server-env.nu deploy` creates this Secret.
+        - name: tls
+          secret:
+            secretName: jj-server-tls
+            defaultMode: 0440
+---
+# The TLS address of jj-server inside the cluster:
+# https://jj-server-tls.jj-server.svc.cluster.local (port 443).
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-server-tls
+  namespace: jj-server
+spec:
+  selector:
+    app: jj-server-tls
+  ports:
+    - name: grpc-tls
+      port: 443
+      targetPort: grpc-tls
