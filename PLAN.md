@@ -275,6 +275,7 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     people waits for upstream path ACLs and policy gates. A static token
     stays break-glass; its rotation restarts the pod, so rotate with 2
     or more replicas (`docs/s3.md` §8).
+    Tested 2026-12-28 in kind: TokenReview, allowlist, break-glass token, TLS proxy (`docs/s3.md` §8, "TokenReview and TLS").
 11. ~~High availability~~ Answered (decided 2026-12-28): jj-server on
     PostgreSQL with 2+ replicas; tested in kind with 0 failed client
     commands during kills and rollouts (`docs/s3.md` §9). Open for
