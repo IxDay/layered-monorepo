@@ -257,7 +257,7 @@ export def s3-check [s3: record, db: path, before: list] {
     missing_in_bucket: ($missing | length)
     bucket_objects: ($keys | length)
     new_objects: ($new | length)
-    new_mb: (($new | get size | math sum | default 0) / 1024 / 1024 | math round --precision 1)
+    new_mb: (($new | get size | append 0 | math sum) / 1024 / 1024 | math round --precision 1)
   }
 }
 
