@@ -8,7 +8,8 @@ use noindex.nu
 # Run the workspace tests, one process per test binary.
 def main [
   --filter (-f): string = "" # Only run test binaries whose name contains this
-  --jobs (-j): int = 0       # Binaries at the same time (0: all)
+  --jobs (-j): int = 3       # Binaries at the same time (0: all)
+  --threads (-t): int = 0    # Test threads per binary (0: $RUST_TEST_THREADS, else 2)
   ...args: string            # Extra arguments for each test binary (after --)
 ] {
   let root = ($env.FILE_PWD | path dirname)
@@ -25,14 +26,17 @@ def main [
     error make {msg: $"no test binary matches '($filter)'"}
   }
   let jobs = if $jobs > 0 { $jobs } else { $bins | length }
+  # Each e2e test starts jj and git processes. One thread per CPU in each
+  # binary made about 13 at once and stalled the disk; 2 per binary is enough.
+  let threads = if $threads > 0 { $threads } else { $env.RUST_TEST_THREADS? | default "2" | into int }
   # Temp clones of the tests: in a folder that Spotlight skips.
   let tmp = noindex tmp $root
-  print $"running ($bins | length) test binaries, ($jobs) at a time"
+  print $"running ($bins | length) test binaries, ($jobs) at a time, ($threads) test threads each"
   let results = (
     $bins | par-each --threads $jobs {|b|
       let dir = ($b.manifest | path dirname)
       let out = (
-        with-env {CARGO_MANIFEST_DIR: $dir, TMPDIR: $tmp} { cd $dir; ^$b.exe ...$args | complete }
+        with-env {CARGO_MANIFEST_DIR: $dir, TMPDIR: $tmp, RUST_TEST_THREADS: ($threads | into string)} { cd $dir; ^$b.exe ...$args | complete }
       )
       let summary = (
         $out.stdout | lines | where {|l| $l | str starts-with "test result:" } | last 1 | get 0? | default ""
