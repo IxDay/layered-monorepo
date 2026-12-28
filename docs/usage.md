@@ -1,0 +1,338 @@
+# Usage guide
+
+This guide shows how to use the tools, task by task. Each section gives
+one short example and links to the deep doc. The rules are in
+`spec/layers.md`. The plan and the status are in `PLAN.md`.
+
+## 1. Set up
+
+All tools come from mise (see `AGENT.md`). Install them, then build the
+binaries:
+
+```sh
+mise install                 # rust, nushell, josh-cli, josh-proxy, watchman
+mise run release             # target/release/layer, jj-layer, examples/git-http
+mise run fixture             # small test repo in .work/fixture
+```
+
+The binaries:
+
+| Binary | What it is |
+|---|---|
+| `layer` | The layer CLI: check, view, checkout, hooks, Josh filters. |
+| `jj-layer` | The jj 0.48.0 CLI plus a `layer` working copy and the `layer-*` commands. This guide writes it as `jj`: `alias jj=jj-layer`. |
+
+Two global flags apply to each `layer` command: `--repo <dir>` (default
+`.`) and `--rev <rev>` (default `HEAD`, the revision to read layers from).
+
+## 2. Create a layer
+
+A layer is a directory with a `LAYER.toml`. The layer ID is its
+repo-relative path, for example `platform/web`. All paths in the file are
+repo paths. Full rules: spec §2.
+
+| Field | Meaning | Example |
+|---|---|---|
+| `include` | Layers that this layer sees. Recursive, no cycles. | `include = ["core"]` |
+| `readonly` | Subset of `include`. Edits from this layer are refused (E9). | `readonly = ["core"]` |
+| `owners` | Reviewers. The server rules use them for protected paths (E10). | `owners = ["@platform-team"]` |
+| `slots` | Own paths that a higher layer may replace. | `slots = ["core/branding/logo.txt"]` |
+| `dropins` | Own directories where higher layers add files. | `dropins = ["core/conf.d"]` |
+| `sealed` | Own paths that no layer may override or remove. | `sealed = ["core/LICENSE"]` |
+| `readers` | Secret layer: who may read it. Empty: public. | `readers = ["@vault-team"]` |
+
+A higher layer keeps its contributions in its own `.layer/` directory:
+the content in `.layer/tree/<target path>`, and one record per override
+or whiteout in `.layer/contrib.toml` (spec §4.1). Do not write records by
+hand. Use the commands of §5.
+
+Check the repo after each change of a `LAYER.toml`:
+
+```sh
+layer check                  # E1-E8, E11 errors and W1 warnings; exit 1 on an error
+layer view product           # path, source layer, kind[, stale]
+layer view product --out /tmp/view   # also write the view files
+```
+
+## 3. Choose a client
+
+| Client | Shows | Use it when |
+|---|---|---|
+| Phase 1 sparse Git | Model A: the closure at repo paths. | You use plain Git and a monorepo clone. |
+| Josh clone | Model A, optional remap. Per-layer history. | You want a small repo for one layer, with plain Git. |
+| jj layer workspace | Model B: the live view, contributions applied. | You edit overrides, slots or drop-ins, or you want the view on disk. |
+
+Model A shows contributions as files under `<layer>/.layer/tree/`. Model
+B shows them at their target paths. `mise run cross-client` checks that
+the three clients give the same files and the same commits
+(`docs/clients.md`).
+
+### 3.1 Phase 1: sparse Git checkout
+
+`layer checkout` sets sparse-checkout to the closure, records the layer
+in `.git/layer` and installs the pre-commit hook.
+
+```sh
+git clone --no-checkout <monorepo url> mono && cd mono
+layer checkout platform      # prints the sparse patterns
+```
+
+The pre-commit hook runs `layer hook pre-commit`. It refuses a commit
+that changes a file that is not writable from the layer (E9).
+
+### 3.2 Josh clone
+
+`layer josh-filter` prints the Josh filter of the closure. Clone through
+josh-proxy with it, then run `layer setup` in the clone. `setup` records
+the layer and the directories that the filter excludes, and installs the
+pre-commit hook. It does not touch sparse-checkout.
+
+```sh
+F=$(layer --repo mono josh-filter platform)
+git clone "http://<proxy>/mono.git$F.git" platform && cd platform
+layer setup platform
+```
+
+With `--remap`, the own files of the layer show at the clone root
+(spec §4.6). Give `--remap` to both commands. `setup` checks the tree and
+stops if the flag is wrong:
+
+```sh
+F=$(layer --repo mono josh-filter --remap product)
+git clone "http://<proxy>/mono.git$F.git" product && cd product
+layer setup --remap product
+```
+
+In a remapped clone, `view`, `override`, `whiteout` and `rebase` take
+clone paths. `checkout` is refused.
+
+`josh-filter --overlay` gives a model B clone. It takes edits of existing
+contributions only: it cannot create an override or a whiteout, and
+`layer setup` does not apply to it. Use jj for model B
+(`docs/josh.md` §4).
+
+Do not run a shared, long-running josh-proxy 26.8.28. It fails after a
+few dozen pushes (`docs/josh.md` §9).
+
+### 3.3 jj layer workspace
+
+A layer workspace shows the model B view of one layer. Each edit maps
+back to the correct repo path when jj takes a snapshot. Details:
+`docs/jj.md`.
+
+```sh
+jj git clone --no-colocate <monorepo url> mono && cd mono
+jj layer-add ../ws product           # new workspace for layer product
+cd ../ws && jj new main              # check out: the disk shows the view
+```
+
+Variants of `layer-add`:
+
+```sh
+jj layer-add --remap ../ws product   # own files of product at the root
+jj layer-add ../ws2 --from ../ws     # clone a clean workspace (APFS, macOS)
+```
+
+`--from` takes the layer of the source. It falls back to a normal
+check-out if the source has changes or refused edits, or is on another
+volume.
+
+Commands in a layer workspace. All paths are view paths.
+
+| Command | Example | Does |
+|---|---|---|
+| `layer-switch` | `jj layer-switch platform` | Show another layer. `--remap` or `--no-remap` toggles the remap. `jj undo` brings back the old layer. |
+| `layer-status` | `jj layer-status` | Changes of `@` in the view, refused edits and view conflicts. |
+| `layer-diff` | `jj layer-diff -r @-` | Diff of two views. `--from` and `--to` take revisions. Default: `@-` against `@`. Takes the `jj diff` format flags. |
+| `layer-log` | `jj layer-log -- core/config.yaml` | `jj log` of the commits that touch the closure. Paths after `--` limit it. `--print-revset` prints the revset. |
+| `layer-file-show` | `jj layer-file-show -r main core/config.yaml` | Content of a view path in the view of a revision. |
+| `layer-override` | `jj layer-override core/config.yaml` | Copy the lower file into this layer as an override. |
+| `layer-whiteout` | `jj layer-whiteout core/legacy.txt` | Hide the lower file in this view. |
+| `layer-restore` | `jj layer-restore core/LICENSE` | Write the view over refused edits. No path: all. |
+| `layer-rebase` | `jj layer-rebase --accept` | 3-way merge each stale override. `--accept` also refreshes stale whiteouts. |
+
+Plain jj commands (`jj status`, `jj commit`, `jj git push`) work as
+usual. `jj diff` and `jj file show` show repo paths: use `layer-diff` and
+`layer-file-show` for view paths.
+
+## 4. Refused edits and how to clear them
+
+An edit that the spec does not allow is refused. Nothing is lost.
+
+| Code | Cause | Fix |
+|---|---|---|
+| E9 | Edit or delete of a file of a read-only layer. | Make an override or a whiteout (§5), or change the file from a layer that can write it. |
+| E9 | Josh clone: a path that the filter excludes. josh-proxy would drop it with no error. | Edit it from a clone of the layer that owns it. |
+| E4 | New file in a read-only layer, outside a drop-in directory. | Put it in your own layer, or in a drop-in directory. |
+| E1 | Path outside the closure. | Use a layer that includes it. |
+
+How each client refuses:
+
+- **Phase 1 and Josh:** the pre-commit hook stops `git commit` and prints
+  one line per path (`E9<TAB>layer<TAB>path<TAB>reason`). Revert the file with
+  `git restore <path>`, then commit again.
+- **jj:** the snapshot keeps the refused edit out of `@`, lets the other
+  edits land, and prints a warning on each command. `jj layer-status`
+  lists the refused edits. `jj layer-restore [<path>...]` writes the view
+  back. A copy of each replaced file goes to `.jj/working_copy/refused/`.
+  `jj restore` does not work here: `@` has no change at a refused path.
+  A refused edit stays refused until the file changes, also when the
+  rules change (`docs/jj.md` §5 item 1).
+
+The pre-commit hook is a client rule only. The server cannot know the
+view of the pusher (`docs/josh.md` §8.1).
+
+## 5. Overrides, whiteouts and stale rebases
+
+An edit never creates an override, and a delete never creates a
+whiteout. Make them on purpose (spec §4.5). The commands act for the
+current layer (the recorded one, or `--layer <id>` in Git).
+
+```sh
+layer override core/config.yaml      # Git: copy into .layer/tree/, add the record
+layer whiteout core/legacy.txt       # Git: add a whiteout record
+jj layer-override core/config.yaml   # jj: same, in @
+```
+
+The override copies what the view shows, not the file of the owner. The
+record keeps `from` (the layer that gave that content) and `base` (its
+blob ID). Then edit the override: in Git the file under `.layer/tree/`,
+in jj the view path.
+
+When the lower content changes, the override is stale (W1). `layer view`
+marks it `stale`. A 3-way merge brings it up to date (spec §4.4):
+
+```sh
+layer rebase                         # all stale contributions of the layer
+layer rebase core                    # only targets under core/
+layer rebase --accept                # also refresh stale whiteouts
+jj layer-rebase                      # jj: same, in @
+```
+
+`layer rebase` exits 1 if a stale contribution is left: a conflict (the
+file keeps conflict markers) or a whiteout without `--accept`. It stops
+before any write (exit 2) if a file that it changes has uncommitted
+edits. In jj, a conflict stays a jj conflict in `@`. Review the change of
+the lower content before `--accept`.
+
+## 6. Server side
+
+The client hook is optional, so the monorepo needs its own check. Spec
+§8 has the rules. Details: `docs/josh.md` §8.
+
+### 6.1 Pre-receive hook
+
+`layer hook pre-receive` refuses a push that adds `layer check` errors
+in any commit (S1), or that changes a protected path (`LAYER.toml`,
+`.layer/`, `sealed`) when the pusher is not an owner (E10, S2). Install
+it in the bare monorepo:
+
+```sh
+printf '#!/bin/sh\nexec layer hook pre-receive\n' > mono.git/hooks/pre-receive
+chmod +x mono.git/hooks/pre-receive
+```
+
+Environment, set only by the Git host:
+
+| Variable | Meaning |
+|---|---|
+| `LAYER_OWNERS` | Owner names of the pusher, comma or space separated. Not set: every protected change is refused. |
+| `LAYER_READERS` | Reader names of the pusher, for secret layers (E12). |
+| `LAYER_MAX_CHECKS` | Most full tree checks in one push. Default 200. |
+
+### 6.2 CI check
+
+On a host without pre-receive hooks (GitHub), run the same rules as a
+required check on each pull request. Layers and owners come from
+`--base` only, never from `--head`:
+
+```sh
+layer hook ci --base origin/main --head HEAD --author-owners @alice
+layer hook ci --base HEAD --head "$HEAD_SHA" \
+  --owners-from-env LAYER_AUTHOR_OWNERS --format github
+```
+
+`--format plain` (default) prints `code<TAB>layer<TAB>path<TAB>commit<TAB>message`.
+`--format github` prints workflow annotations. Without owner names, the
+author owns nothing. The example workflow is
+`docs/examples/layer-check.yml` (`pull_request_target`, pinned actions).
+Trust model: `docs/josh.md` §8.5.
+
+### 6.3 Secret layers: mirror per audience
+
+A layer with `readers` is secret. `layer acl` prints the filters that a
+principal may fetch:
+
+```sh
+layer acl "@alice @vault-team"               # one Josh filter per readable layer
+layer acl "" --url /mono.git --ids           # public layers: <id><TAB><url><filter>.git
+```
+
+The recommended setup is one bare mirror per audience. A mirror holds
+only the filtered histories that its audience may read. A plain Git HTTP
+server serves it, so no hidden object is on the read path. Pushes to a
+mirror map back to the monorepo. Design and results:
+`docs/secret-layers.md` §8.
+
+```sh
+nu scripts/audience-mirror.nu build public --readers "" \
+  --upstream mono.git --state state --out public.git
+nu scripts/audience-mirror.nu refresh --state state   # after each upstream push
+nu scripts/audience-mirror.nu gc --state state
+```
+
+## 7. Performance switches
+
+For large views, three switches cut the cost of a jj layer workspace.
+Numbers: `docs/jj.md` §7.7-7.9 and `docs/phase4.md` §3.
+
+| Switch | How | Effect at 1M files, 385k view |
+|---|---|---|
+| Watchman | `jj config set --user fsmonitor.backend watchman` (watchman comes from mise) | A command with no tree change: 0.1-0.4 s CPU instead of 4-5 s. |
+| Clone of a clean workspace | `jj layer-add ../ws2 --from ../ws` | 11.8 s instead of about 90 s for a first check-out. macOS (APFS) only. |
+| Parallel first check-out | On by default for a new workspace. `JJ_LAYER_CHECKOUT_THREADS=<n>` sets the thread count (default: CPU count, at most 8; 0 or 1: off). | 101 s instead of 591 s. |
+
+For agents: keep one clean template workspace per layer on `main`, and
+create each agent workspace with `--from` (`docs/phase4.md` §3.2).
+
+Debug switches: `JJ_LAYER_VERIFY_VIEW=1` builds the full view after each
+update and fails on a difference. `JJ_LAYER_VIEW_LOG=<file>` logs each
+view update and the check-out path.
+
+## 8. mise tasks
+
+`mise tasks` lists them all. Pass arguments after `--`.
+
+| Task | Does | Example |
+|---|---|---|
+| `test` | All tests, one process per test binary. | `mise run test -- --filter cli` |
+| `lint` | `cargo fmt --check` and clippy. | `mise run lint` |
+| `ci` | `lint` and `test`: what CI runs. | `mise run ci` |
+| `verify-branches` | Lint and test branches in parallel worktrees. | `mise run verify-branches -- feat/a feat/b --jobs 2` |
+| `fixture` | Build the small fixture repo. | `mise run fixture` |
+| `gen-large` | Generate a large repo. | `mise run gen-large -- .work/r100k --files 100000 --layers 50` |
+| `release` | Build the release binaries for the scripts. | `mise run release` |
+| `jj-scale` | jj-layer timings on a generated repo. | `mise run jj-scale -- --files 100000 --fsmonitor` |
+| `cross-client` | Phase 1, Josh and jj agree on the fixture. | `mise run cross-client -- --only platform` |
+| `e2e-watchman` | jj-layer e2e tests with watchman on. | `mise run e2e-watchman` |
+| `josh-e2e` | Josh filter experiments on the fixture. | `mise run josh-e2e` |
+| `josh-scale` | Josh timings on a large repo. | `mise run josh-scale -- <repo> <layer>` |
+| `josh-proxy-e2e` | josh-proxy clone and push, with the pre-receive hook. | `mise run josh-proxy-e2e` |
+| `josh-proxy-repro` | josh-proxy pack-limit repro. | `mise run josh-proxy-repro` |
+| `audience-mirror-e2e` | Mirror per audience, end to end. | `mise run audience-mirror-e2e` |
+| `audience-mirror-scale` | Mirror refresh timings. | `mise run audience-mirror-scale -- --files 100000 --layers 50` |
+| `jj-server-spike` | jj-layer on a local jj-server. | `mise run jj-server-spike -- --server-bin <dir>` |
+
+The e2e and scale scripts write to `.work/` by default.
+
+## 9. Where to read more
+
+| Topic | File |
+|---|---|
+| Goal, phases, open questions | `PLAN.md` |
+| Layer spec: models A and B, remap, errors, server rules | `spec/layers.md` |
+| jj layer working copy, limits, scale | `docs/jj.md` |
+| Josh filters, josh-proxy, server hooks | `docs/josh.md` |
+| Cross-client check | `docs/clients.md` |
+| Secret layers, gate, mirror per audience | `docs/secret-layers.md` |
+| Checkout cost at scale | `docs/phase4.md`, `docs/scale.md` |
