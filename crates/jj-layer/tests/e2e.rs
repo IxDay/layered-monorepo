@@ -2656,3 +2656,157 @@ fn layer_add_from_copies_the_view_store() {
     assert_eq!(ws.summary(), ["M product/main.txt"]);
     ws.assert_disk_is_view("product");
 }
+
+// The view store keeps only the trees of the current state (docs/jj.md
+// §4): `jj layer-gc`, and a command when the store passes its threshold.
+
+/// Edits, commits and layer switches: each leaves view trees behind.
+fn churn(ws: &Ws) {
+    for i in 0..4 {
+        ws.write("product/main.txt", &format!("v{i}"));
+        ws.write("core/branding/logo.txt", &format!("logo {i}"));
+        assert_eq!(ws.summary().len(), 2);
+        ws.ok(&ws.dir(), &["new"]);
+        ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+        ws.ok(&ws.dir(), &["layer-switch", "product"]);
+    }
+}
+
+fn gc_now(ws: &Ws) -> String {
+    stderr_of(ws, &["layer-gc", "--now"])
+}
+
+/// Set the time of each view-store object to an hour ago, older than the
+/// grace time of the automatic gc.
+fn age_view_store(ws: &Ws) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let dir = ws.dir().join(".jj/working_copy/view-store");
+    for fan in fs::read_dir(dir).unwrap() {
+        let fan = fan.unwrap().path();
+        if !fan.is_dir() {
+            continue;
+        }
+        for object in fs::read_dir(fan).unwrap() {
+            let file = fs::File::open(object.unwrap().path()).unwrap();
+            file.set_modified(old).unwrap();
+        }
+    }
+}
+
+#[test]
+fn layer_gc_keeps_the_trees_of_one_view() {
+    let ws = Ws::new("product");
+    churn(&ws);
+    ws.ok(&ws.dir(), &["new", "main"]);
+    let before = view_store_objects(&ws);
+    let err = gc_now(&ws);
+    let after = view_store_objects(&ws);
+    eprintln!("view store: {before} objects before gc, {after} after");
+    let removed = format!("Removed {} view trees, {after} left", before - after);
+    assert!(err.contains(&removed), "{err}");
+    assert!(after < before);
+    // A new workspace on main has the trees of one view build.
+    add_ws(&ws, "ws2");
+    ws.ok(&ws.dir(), &["new", "main"]);
+    gc_now(&ws);
+    assert_eq!(view_store_objects(&ws), after);
+    // Without --now, the new trees stay.
+    ws.name.set("ws");
+    churn(&ws);
+    let before = view_store_objects(&ws);
+    assert!(stderr_of(&ws, &["layer-gc"]).contains("Removed 0 view trees"));
+    assert_eq!(view_store_objects(&ws), before);
+}
+
+#[test]
+fn workspace_works_after_layer_gc() {
+    let ws = Ws::new("product");
+    let start = ws.op();
+    churn(&ws);
+    // A refused edit: the disk tree differs from the view.
+    ws.write("core/conf.d/10-core.conf", "core=2");
+    assert!(stderr_of(&ws, &["status"]).contains("refused"));
+    gc_now(&ws);
+    assert!(stderr_of(&ws, &["status"]).contains("refused"));
+    ws.ok(&ws.dir(), &["layer-restore"]);
+    ws.assert_disk_is_view("product");
+    // A snapshot and a check-out patch the view of the last state.
+    gc_now(&ws);
+    ws.view_log();
+    ws.write("product/main.txt", "after gc");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    assert!(logged(&ws, "view incremental"));
+    ws.assert_disk_is_view("product");
+    gc_now(&ws);
+    ws.ok(&ws.dir(), &["new", "main"]);
+    assert!(logged(&ws, "view incremental"));
+    ws.assert_disk_is_view("product");
+    gc_now(&ws);
+    ws.ok(&ws.dir(), &["undo"]);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "after gc");
+    ws.assert_disk_is_view("product");
+    gc_now(&ws);
+    ws.ok(&ws.dir(), &["op", "restore", &start]);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+    ws.assert_shows("product", false);
+    gc_now(&ws);
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    ws.assert_shows("platform", false);
+    gc_now(&ws);
+    ws.ok(&ws.dir(), &["undo"]);
+    ws.assert_shows("product", false);
+    gc_now(&ws);
+    ws.assert_edits_map_as_product();
+}
+
+#[test]
+fn layer_add_from_clones_after_layer_gc() {
+    let ws = Ws::new("product");
+    churn(&ws);
+    ws.ok(&ws.dir(), &["new", "main"]);
+    gc_now(&ws);
+    let err = add_from(&ws);
+    assert_eq!(err.contains("(cloned "), CLONES, "{err}");
+    if server().is_none() {
+        git_in(&backend(&ws), &["gc", "--prune=now", "--quiet"]);
+    }
+    gc_now(&ws);
+    let status = ws.ok(&ws.dir(), &["status"]);
+    assert!(
+        status.contains("The working copy has no changes"),
+        "{status}"
+    );
+    ws.assert_disk_is_view("product");
+    ws.write("product/main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn a_command_runs_gc_when_the_store_passes_the_threshold() {
+    let ws = Ws::new("product");
+    churn(&ws);
+    let before = view_store_objects(&ws);
+    age_view_store(&ws);
+    let env = [("JJ_LAYER_VIEW_GC_THRESHOLD", "1".to_string())];
+    ws.view_log();
+    ws.write("product/main.txt", "v9");
+    let out = ws.jj_env(&ws.dir(), &["diff", "--summary"], &env);
+    assert!(out.status.success(), "{out:?}");
+    assert!(logged(&ws, "view-store gc:"));
+    let after = view_store_objects(&ws);
+    eprintln!("view store: {before} objects before gc, {after} after");
+    assert!(after < before);
+    ws.assert_disk_is_view("product");
+    // Below twice the objects left by the last gc: no gc.
+    let out = ws.jj_env(&ws.dir(), &["status"], &env);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !ws.view_log()
+            .iter()
+            .any(|l| l.starts_with("view-store gc:"))
+    );
+    ws.ok(&ws.dir(), &["new", "main"]);
+    ws.assert_disk_is_view("product");
+    ws.assert_edits_map_as_product();
+}

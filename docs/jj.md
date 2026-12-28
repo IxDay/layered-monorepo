@@ -186,9 +186,47 @@ M platform/.layer/tree/core/config.yaml
   (`crates/jj-layer/tests/e2e.rs`, `view_trees_stay_out_of_the_backend`
   and `workspace_works_after_gc_of_the_backend`).
 - `layer-add --from` copies the view store with the tree state (a hard
-  link per object). Nothing removes old objects from a view store yet:
-  it grows by the view trees of each check-out (O(changed directories),
-  about 200 small objects for a full view build at 100k files).
+  link per object). A removal in one store does not change the other.
+- The view store grows by the view trees of each check-out, snapshot
+  and switch (O(changed directories), about 200 small objects for a
+  full view build at 100k files). A gc keeps it bounded
+  (`view_store::gc`):
+  - What stays: each tree that the view tree or the disk tree of
+    `tree_state` reaches (the disk tree differs from the view at
+    refused edits). The pending view is on disk after `finish`, so it is
+    the disk tree. The repo tree of `layer_state` is in the backend.
+    The walk reads a tree that is not local (from before the view
+    store) from the backend, and removes only local objects.
+  - Older view trees are not needed. A check-out (also of `jj undo` and
+    `jj op restore`) builds its view from the commit and the current
+    view (`next_view`), and a layer switch builds it from the commit.
+    No code reads a view tree of an older state.
+  - Trigger: `finish` counts the loose objects (one directory read per
+    fan-out directory) and runs the gc when the count passes 10,000 and
+    twice the count that the last gc left (`view-store/gc-left`). 10,000
+    objects is about 50 full view builds at 100k files, a few tens of
+    MB. The second bound stops a gc at each command for a view with more
+    trees than that. `jj layer-gc` runs it on demand.
+  - Safety: the gc runs under the working-copy lock, after `finish`
+    saved the state, so no other mutation of the workspace runs. Some
+    commands read view trees without the lock (`jj layer-diff`,
+    `jj layer-status`). So the gc of `finish` also keeps the trees of
+    the state before the command, and each gc keeps objects written in
+    the last 10 minutes: a lock-free reader may have built them.
+    (`jj layer-gc --now` removes those too.) A rewrite of an existing
+    object gives it a new time (gix renames a new file over it). A gc
+    that fails prints a warning; the command still succeeds.
+  - Measured on the fixture: four rounds of edit, `jj new` and two layer
+    switches leave 28 objects; `jj layer-gc --now` leaves 7, the same
+    count as a new workspace at the same commit. The automatic gc leaves
+    9: it also keeps the trees of the state before the command. The
+    workspace works after a gc: status with a refused edit, snapshot,
+    check-out, undo, op restore, layer switch, `layer-add --from`, and
+    the incremental view (`crates/jj-layer/tests/e2e.rs`,
+    `layer_gc_keeps_the_trees_of_one_view`,
+    `workspace_works_after_layer_gc`,
+    `layer_add_from_clones_after_layer_gc`,
+    `a_command_runs_gc_when_the_store_passes_the_threshold`).
 
 jj API surface used:
 
