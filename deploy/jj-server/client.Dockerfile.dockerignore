@@ -1,0 +1,9 @@
+# Context of client.Dockerfile (the repo root): only the sources of the
+# build. Keeps out target dirs, .work* and .git.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!crates/jj-layer
+!crates/jj-layer-server
+crates/jj-layer-server/target

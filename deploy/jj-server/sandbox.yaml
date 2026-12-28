@@ -1,0 +1,216 @@
+# Test client pods for jj-server's TokenReview auth in the kind test cluster
+# (docs/s3.md §8, "TokenReview and TLS"). Each pod runs the client image of
+# deploy/jj-server/client.Dockerfile (jj-layer-server and the dup-write
+# example) and waits; `scripts/jj-server-env.nu test-auth` runs the client
+# commands with `kubectl exec`.
+#
+# - Pod sandbox, ServiceAccount sandbox: in the allowlist of jj-server
+#   (JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS). Its token for jj-server
+#   has the audience jj-server. Two more tokens for the refusal tests: one
+#   with another audience, one with the default audience (the API server).
+# - Pod other, ServiceAccount other: a token with the audience jj-server,
+#   but the ServiceAccount is not in the allowlist.
+#
+# Token lifetime: 600 s, the minimum of the API server. The kubelet writes
+# a new token into the file when 80% of the lifetime is gone. The client
+# reads the file again (jj-server-lib caches it for 5 s).
+#
+# TLS: the client trusts the system roots and the webpki roots only
+# (`with_enabled_roots`); it has no CA setting. On Linux the system roots
+# come from rustls-native-certs, which reads SSL_CERT_FILE first. So
+# SSL_CERT_FILE points at the test CA (ConfigMap test-ca, made by
+# `scripts/jj-server-env.nu test-auth`). In an image of your own, you can
+# instead add the CA to /etc/ssl/certs/ca-certificates.crt.
+#
+# The image comes from `kind load`, so imagePullPolicy is Never. This file
+# has no credential.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jj-sandbox
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox
+  namespace: jj-sandbox
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: other
+  namespace: jj-sandbox
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sandbox
+  namespace: jj-sandbox
+  labels:
+    app: jj-sandbox
+spec:
+  serviceAccountName: sandbox
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: client
+      image: layered-jj-layer-client:local
+      imagePullPolicy: Never
+      command: ["/busybox/sleep", "86400"]
+      workingDir: /work
+      env:
+        - name: JJ_SERVER_CLIENT_AUTH_TOKEN_FILE
+          value: /var/run/secrets/jj-server/token
+        - name: SSL_CERT_FILE
+          value: /etc/test-ca/ca.crt
+        - name: JJ_SERVER_USE_DAEMON
+          value: "0"
+        - name: HOME
+          value: /work
+        - name: JJ_USER
+          value: t
+        - name: JJ_EMAIL
+          value: t@example.invalid
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 20m
+          memory: 64Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+      volumeMounts:
+        - name: work
+          mountPath: /work
+        - name: tmp
+          mountPath: /tmp
+        - name: jj-server-token
+          mountPath: /var/run/secrets/jj-server
+          readOnly: true
+        - name: other-audience
+          mountPath: /var/run/secrets/other-audience
+          readOnly: true
+        - name: api-audience
+          mountPath: /var/run/secrets/api-audience
+          readOnly: true
+        - name: test-ca
+          mountPath: /etc/test-ca
+          readOnly: true
+  volumes:
+    - name: work
+      emptyDir: {}
+    - name: tmp
+      emptyDir: {}
+    - name: jj-server-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: jj-server
+              expirationSeconds: 600
+              path: token
+    - name: other-audience
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: not-jj-server
+              expirationSeconds: 600
+              path: token
+    # No audience: the audience of the API server, as in the default token.
+    - name: api-audience
+      projected:
+        sources:
+          - serviceAccountToken:
+              expirationSeconds: 600
+              path: token
+    - name: test-ca
+      configMap:
+        name: test-ca
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: other
+  namespace: jj-sandbox
+  labels:
+    app: jj-sandbox
+spec:
+  serviceAccountName: other
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: client
+      image: layered-jj-layer-client:local
+      imagePullPolicy: Never
+      command: ["/busybox/sleep", "86400"]
+      workingDir: /work
+      env:
+        - name: JJ_SERVER_CLIENT_AUTH_TOKEN_FILE
+          value: /var/run/secrets/jj-server/token
+        - name: SSL_CERT_FILE
+          value: /etc/test-ca/ca.crt
+        - name: JJ_SERVER_USE_DAEMON
+          value: "0"
+        - name: HOME
+          value: /work
+        - name: JJ_USER
+          value: t
+        - name: JJ_EMAIL
+          value: t@example.invalid
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 20m
+          memory: 64Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+      volumeMounts:
+        - name: work
+          mountPath: /work
+        - name: tmp
+          mountPath: /tmp
+        - name: jj-server-token
+          mountPath: /var/run/secrets/jj-server
+          readOnly: true
+        - name: test-ca
+          mountPath: /etc/test-ca
+          readOnly: true
+  volumes:
+    - name: work
+      emptyDir: {}
+    - name: tmp
+      emptyDir: {}
+    - name: jj-server-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: jj-server
+              expirationSeconds: 600
+              path: token
+    - name: test-ca
+      configMap:
+        name: test-ca

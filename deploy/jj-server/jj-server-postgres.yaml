@@ -12,6 +12,12 @@
 # and the Secrets jj-server-auth (key `tokens`, docs/s3.md §8) and
 # jj-server-postgres (key `url`). `scripts/jj-server-env.nu deploy --mode
 # postgres` generates both at deploy time. This file has no credential.
+#
+# Auth (docs/s3.md §8, "TokenReview and TLS"): Kubernetes TokenReview with
+# the private audience `jj-server` and an allowlist of one ServiceAccount
+# (jj-sandbox/sandbox, deploy/jj-server/sandbox.yaml), and the static token
+# of jj-server-auth as break-glass. jj-server checks the static token first,
+# then TokenReview. TLS is at the proxy of deploy/jj-server/tls-proxy.yaml.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -28,6 +34,39 @@ type: Opaque
 stringData:
   AWS_ACCESS_KEY_ID: layeredtestkey
   AWS_SECRET_ACCESS_KEY: layeredtestsecret
+---
+# jj-server sends each client token to the API server (TokenReview). Its
+# own token (the default projected one) authenticates these requests.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jj-server
+  namespace: jj-server
+automountServiceAccountToken: true
+---
+# The minimal rule for TokenReview. system:auth-delegator would also allow
+# SubjectAccessReviews, which jj-server does not use.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jj-server-tokenreview
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jj-server-tokenreview
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jj-server-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: jj-server
+    namespace: jj-server
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -51,6 +90,7 @@ spec:
       labels:
         app: jj-server
     spec:
+      serviceAccountName: jj-server
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -81,10 +121,31 @@ spec:
               value: "8080"
             - name: METRICS_LISTEN
               value: 0.0.0.0:9090
-            # Static Bearer tokens, one per line (docs/s3.md §8). The gRPC
-            # health check, /healthz and /readyz stay open for the probes.
+            # Static Bearer tokens, one per line (docs/s3.md §8): the
+            # break-glass credential. The gRPC health check, /healthz and
+            # /readyz stay open for the probes.
             - name: JJ_SERVER_AUTH_TOKEN_FILE
               value: /etc/jj-server/auth/tokens
+            # Kubernetes TokenReview. jj-server adds the API path
+            # /apis/authentication.k8s.io/v1/tokenreviews to the URL.
+            - name: JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL
+              value: https://kubernetes.default.svc
+            # A private audience: the default ServiceAccount tokens of the
+            # cluster (audience: the API server) do not pass.
+            - name: JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD
+              value: jj-server
+            # Only these ServiceAccounts pass. Each must be allowed to read
+            # every layer (docs/s3.md §8, "Production decision").
+            - name: JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS
+              value: jj-sandbox/sandbox
+            - name: JJ_SERVER_AUTH_K8S_CA_CERT
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            - name: JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            # The reason of each refused credential is a debug line of
+            # jj_server::auth (no token in it).
+            - name: RUST_LOG
+              value: jj_server=info,jj_server::auth=debug,audit=info
             - name: STORE_TYPE
               value: postgres
             # The URL has the password, so it comes from the Secret, not
