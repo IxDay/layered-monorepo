@@ -120,3 +120,19 @@ run = "nu scripts/s3-env.nu down"
 [tasks.s3-smoke]
 description = "Put, get, list and delete one object on the local S3 (docs/s3.md)"
 run = "nu scripts/s3-env.nu smoke"
+
+[tasks.jj-server-build]
+description = "Build the jj-server + Litestream image in Docker (docs/s3.md §7): [--jobs N] [--platform P]"
+run = "nu scripts/jj-server-env.nu build"
+
+[tasks.jj-server-deploy]
+description = "Deploy jj-server into the S3 kind cluster; builds the image if missing (docs/s3.md §7)"
+run = "nu scripts/jj-server-env.nu deploy"
+
+[tasks.jj-server-test]
+description = "Test jj-server in kind from the host: layer workspace, lag, pod restart, disaster (docs/s3.md §7): --server-bin <dir>"
+run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins && nu scripts/jj-server-env.nu test"
+
+[tasks.jj-server-undeploy]
+description = "Delete jj-server from the S3 kind cluster (docs/s3.md §7): [--rmi]"
+run = "nu scripts/jj-server-env.nu undeploy"
