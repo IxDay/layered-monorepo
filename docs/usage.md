@@ -322,6 +322,9 @@ view update and the check-out path.
 | `audience-mirror-e2e` | Mirror per audience, end to end. | `mise run audience-mirror-e2e` |
 | `audience-mirror-scale` | Mirror refresh timings. | `mise run audience-mirror-scale -- --files 100000 --layers 50` |
 | `jj-server-spike` | jj-layer on a local jj-server. | `mise run jj-server-spike -- --server-bin <dir>` |
+| `s3-up` | Start the local S3 test environment (`docs/s3.md`). | `mise run s3-up` |
+| `s3-smoke` | Put, get, list and delete one object on the local S3. | `mise run s3-smoke` |
+| `s3-down` | Delete the local S3 test environment. | `mise run s3-down` |
 
 The e2e and scale scripts write to `.work.noindex/` by default.
 
@@ -362,3 +365,4 @@ load from 7 to 20 or more. These rules keep the load low:
 | Cross-client check | `docs/clients.md` |
 | Secret layers, gate, mirror per audience | `docs/secret-layers.md` |
 | Checkout cost at scale | `docs/phase4.md`, `docs/scale.md` |
+| Local S3 test environment (kind, SeaweedFS) | `docs/s3.md` |
