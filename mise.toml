@@ -122,17 +122,17 @@ description = "Put, get, list and delete one object on the local S3 (docs/s3.md)
 run = "nu scripts/s3-env.nu smoke"
 
 [tasks.jj-server-build]
-description = "Build the jj-server + Litestream image in Docker (docs/s3.md §7): [--jobs N] [--platform P]"
+description = "Build the jj-server + Litestream image in Docker (docs/s3.md §7, §9): [--jobs N] [--platform P]"
 run = "nu scripts/jj-server-env.nu build"
 
 [tasks.jj-server-deploy]
-description = "Deploy jj-server into the S3 kind cluster; builds the image if missing (docs/s3.md §7)"
+description = "Deploy jj-server into the S3 kind cluster; builds the image if missing: [--mode postgres|sqlite] (docs/s3.md §7, §9)"
 run = "nu scripts/jj-server-env.nu deploy"
 
 [tasks.jj-server-test]
-description = "Test jj-server in kind from the host: layer workspace, lag, pod restart, restart loop, disaster (docs/s3.md §7): --server-bin <dir>"
+description = "Test the deployed jj-server in kind from the host (docs/s3.md §7 sqlite, §9 postgres): --server-bin <dir>"
 run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-env.nu test"
 
 [tasks.jj-server-undeploy]
-description = "Delete jj-server from the S3 kind cluster (docs/s3.md §7): [--rmi]"
+description = "Delete jj-server (either mode) from the S3 kind cluster (docs/s3.md §7, §9): [--rmi]"
 run = "nu scripts/jj-server-env.nu undeploy"

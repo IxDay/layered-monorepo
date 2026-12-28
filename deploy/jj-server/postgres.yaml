@@ -1,0 +1,115 @@
+# PostgreSQL for jj-server in the kind test cluster (docs/s3.md §9).
+# TEST ONLY: one instance, no replication, no backups, no TLS. Production
+# uses a managed or replicated PostgreSQL 17 (for example a cloud service
+# or an operator such as CloudNativePG) with TLS (`sslmode=verify-full`).
+#
+# Image: the index digest that docker.io serves for the tag
+# postgres:17.12-alpine (`docker buildx imagetools inspect <image>:<tag>`).
+# jj-server documents PostgreSQL 17. Bump the tag and the digest together.
+#
+# Needs the Secret jj-server-postgres (key `password`):
+# `scripts/jj-server-env.nu deploy --mode postgres` generates a test
+# password at deploy time. This file has no password.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jj-server
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: jj-server
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: jj-server
+spec:
+  replicas: 1
+  serviceName: postgres
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      # UID and GID 70: the `postgres` user of the alpine image.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+          env:
+            - name: POSTGRES_USER
+              value: jj
+            - name: POSTGRES_DB
+              value: jj
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: jj-server-postgres
+                  key: password
+            # A subdirectory: initdb needs an empty directory.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, jj, -d, jj]
+            periodSeconds: 2
+          livenessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, jj, -d, jj]
+            periodSeconds: 10
+            failureThreshold: 6
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
