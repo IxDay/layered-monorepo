@@ -87,7 +87,7 @@ description = "jj-layer e2e tests with fsmonitor.backend = watchman (docs/phase4
 run = "nu scripts/e2e-watchman.nu"
 
 [tasks.jj-server-spike]
-description = "jj-layer on a local jj-server (docs/jj-vfs-eval.md §6): --server-bin <dir> [--files N] [--keep], or: e2e --server-bin <dir>"
+description = "jj-layer on a local jj-server (docs/jj-vfs-eval.md §6, docs/s3.md): --server-bin <dir> [--files N] [--keep] [--s3], or: e2e --server-bin <dir> [--s3]"
 depends = ["release"]
 run = "cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-spike.nu"
 
