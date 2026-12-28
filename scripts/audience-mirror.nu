@@ -849,6 +849,15 @@ def "main pre-receive" [state: path, audience: string] {
   }
 }
 
+# With AUDIENCE_MIRROR_TIMING: print `timing: <label>: <stage> <ms> ms,
+# ...`, one entry per stage of `ts` ({stage, t} at the start of each
+# stage; the last entry ends the previous stage).
+def timing-line [label: string, ts: list] {
+  if ($env.AUDIENCE_MIRROR_TIMING? | is-empty) { return }
+  let parts = $ts | window 2 | each {|p| $"($p.0.stage) ((($p.1.t - $p.0.t) / 1ms) | math round) ms" }
+  print -e $"timing: ($label): ($parts | str join ', ')"
+}
+
 def is-ancestor [b: path, a: string, c: string] {
   (^git -C $b merge-base --is-ancestor $a $c | complete).exit_code == 0
 }
@@ -882,9 +891,16 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
     upstream-branches $cfg | where {|br| $rest | str ends-with $"/($br)" } | each {|br| {branch: $br, id: ($rest | str substring 0..(-2 - ($br | str length)))} }
   } else { [] }
   for c in $cands {
+    let tc = date now
+    # The pushed objects are in the quarantine of this push. The copy only
+    # adds objects to the builder, so it runs before the lock. The ref
+    # keeps them from a gc; nothing reads it. No auto gc: it cannot write
+    # refs inside the quarantine environment.
+    with-env $quarantine { ^git push -q --force "--receive-pack=git -c receive.autogc=false receive-pack" (builder $state) $"($new):refs/pushback/(enc $c.branch)/new" }
+    let tw = date now
     let r = with-lock (branch-lock $state $c.branch) {
       let t0 = date now
-      let r = push-back-branch $state $cfg $a $mirror $user $quarantine $old $new $ref $c.branch $c.id
+      let r = push-back-branch $state $cfg $a $mirror $user $old $new $ref $c.branch $c.id [{stage: copy, t: $tc} {stage: wait, t: $tw}]
       trace $state $c.branch $t0
       $r
     }
@@ -899,20 +915,25 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
 # Idempotent, keyed by the pushed commit: if a killed push-back already
 # moved the upstream, the filtered tip is the pushed commit (or an
 # ancestor of a new push), and the push-back only refreshes the mirrors.
-def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string, branch: string, id: string] {
+def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: string, old: string, new: string, ref: string, branch: string, id: string, ts: list] {
   let b = builder $state
+  mut ts = $ts | append {stage: fetch, t: (date now)}
   let w = $"refs/pushback/(enc $branch)"
   let base = $"($w)/base"
   let main_ref = if $branch == main { $base } else { $"($w)/main" }
   let specs = [$"+refs/heads/($branch):($base)"] ++ (if $branch == main { [] } else { [$"+refs/heads/main:($main_ref)"] })
   let f = ^git -C $b fetch -q --no-write-fetch-head --no-auto-gc $cfg.upstream ...$specs | complete
   if $f.exit_code != 0 { return null }
+  $ts = $ts | append {stage: acl, t: (date now)}
   # As in `plan`: a layer on another branch must also be readable on main.
-  let on_main = acl $state $a.readers $main_ref
-  let layers = if $branch == main { $on_main } else { acl $state $a.readers $base | where id in ($on_main | get id) }
+  # The two ACLs are independent reads, so they run at the same time.
+  let acls = if $branch == main { [(acl $state $a.readers $main_ref)] } else { [$main_ref $base] | par-each --keep-order {|r| acl $state $a.readers $r } }
+  let on_main = $acls.0
+  let layers = if $branch == main { $on_main } else { $acls.1 | where id in ($on_main | get id) }
   let layer = $layers | where id == $id
   if ($layer | is-empty) { return null }
   let row = {id: $id, filter: $layer.0.filter, branch: $branch, input: $base, src: $"($w)/filtered"}
+  $ts = $ts | append {stage: filter, t: (date now)}
   ^git -C $b update-ref -d $row.src
   filter-layer $state $row
   let tip = git-out -C $b rev-parse $row.src
@@ -921,8 +942,7 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
     inflight-add $state $mirror $ref $branch
     return {errors: [], refresh: false}
   }
-  # The pushed objects are in the quarantine of this push.
-  with-env $quarantine { ^git push -q --force $b $"($new):($w)/new" }
+  $ts = $ts | append {stage: check, t: (date now)}
   if not (is-ancestor $b $tip $new) {
     let why = if $tip == $old {
       "not a fast-forward"
@@ -934,6 +954,7 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
     return {errors: [$"($ref): ($why)"], refresh: ($tip != $old)}
   }
   ^git -C $b update-ref $row.src $new
+  $ts = $ts | append {stage: reverse, t: (date now)}
   let r = josh $state --reverse --check-roundtrip $row.filter $row.input --update $row.src
   # josh-filter prints "Roundtrip failed" and exits 0 when the reverse
   # does not map back to the pushed commit: a change outside the filter.
@@ -951,12 +972,14 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
   # From here a refresh can see the new upstream tip: it must leave the
   # mirror ref to this push's receive-pack.
   inflight-add $state $mirror $ref $branch
+  $ts = $ts | append {stage: upstream, t: (date now)}
   let p = with-env $env_id { ^git -C $b push $cfg.upstream $"($base):refs/heads/($branch)" | complete }
   $p.stderr | lines | where ($it | str starts-with "remote:") | each { print -e ($in | str replace "remote: " "upstream: ") } | ignore
   if $p.exit_code != 0 {
     inflight-remove $state $mirror $ref
     return {errors: [$"($ref): the upstream refused the push"], refresh: false}
   }
+  timing-line $"push-back ($branch)" ($ts | append {stage: end, t: (date now)})
   pause-point $state after-upstream-push
   {errors: [], refresh: false}
 }

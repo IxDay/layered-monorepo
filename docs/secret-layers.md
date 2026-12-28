@@ -579,21 +579,26 @@ layers one by one, which gives the error of the failing layer.
 that branch allows it, and also at `main`. An old release branch, where a
 layer was still public, cannot open a layer that `main` made secret.
 
-**Write path (push-back).** The pre-receive hook of the mirror does this,
-under the lock of the upstream branch of the ref:
+**Write path (push-back).** The pre-receive hook of the mirror does this.
+Steps 2-5 run under the lock of the upstream branch of the ref:
 
 1. The ref must be a layer ref of this mirror: an allowed layer on a
    mirrored branch that the upstream has. Deletes are refused: one mirror
    ref cannot delete an upstream branch, which also holds other layers. A
    ref for a branch that the upstream does not have is refused; create
    the branch upstream first. The hook finds the branch with `git
-   ls-remote` before it takes the lock.
+   ls-remote` before it takes the lock. Then it copies the pushed
+   commits from the push quarantine to the builder
+   (`refs/pushback/<branch>/new`), also before the lock: the copy only
+   adds objects to the trusted builder, and no step reads that ref. The
+   copy runs no auto gc (Git refuses ref writes inside a quarantine).
 2. Fetch the upstream branch (and `main`, for the ACL) into private
    builder refs, `refs/pushback/<branch>/`, and filter the layer. If the
    filtered tip is the pushed commit, an earlier push-back stopped after
-   its upstream push: accept (idempotent).
-3. Copy the pushed commits from the push quarantine to the builder. The
-   filtered tip must be an ancestor of the pushed commit. If not: "not a
+   its upstream push: accept (idempotent). The two `layer acl` runs of
+   a branch other than `main` (at the branch and at `main`) run at the
+   same time.
+3. The filtered tip must be an ancestor of the pushed commit. If not: "not a
    fast-forward" when the mirror was up to date; "the upstream already
    has these commits" when the pushed commit is an ancestor of the tip;
    else "the mirror was behind" (refuse, then refresh). A push on top of
