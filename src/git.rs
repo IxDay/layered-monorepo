@@ -307,6 +307,128 @@ impl Git {
             .collect()
     }
 
+    /// Paths that `git status` lists, relative to the top of the work
+    /// tree: changes in the index or the working tree against HEAD, and
+    /// untracked files. Ignored files and submodules are left out.
+    pub fn status_paths(&self) -> Result<Vec<String>> {
+        let out = self.run(&[
+            "-c",
+            "status.relativePaths=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ])?;
+        // `XY <path>` NUL.
+        out.split(|b| *b == 0)
+            .filter(|e| e.len() > 3)
+            .map(|e| changed_path(&e[3..]))
+            .collect()
+    }
+
+    /// The top directory of the work tree.
+    pub fn toplevel(&self) -> Result<PathBuf> {
+        let out = self.run(&["rev-parse", "--show-toplevel"])?;
+        Ok(PathBuf::from(String::from_utf8(out)?.trim()))
+    }
+
+    /// The blob IDs of working tree files (paths relative to the `-C`
+    /// directory), with the clean filters of `git add`. With `write`, also
+    /// store the blobs.
+    pub fn hash_files(&self, paths: &[String], write: bool) -> Result<Vec<Oid>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(p) = paths.iter().find(|p| p.contains('\n')) {
+            bail!("path {p:?} has a newline: not supported");
+        }
+        let mut args = vec!["hash-object", "--stdin-paths"];
+        if write {
+            args.push("-w");
+        }
+        let mut child = self
+            .cmd()
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run git hash-object")?;
+        let input: Vec<u8> = paths
+            .iter()
+            .flat_map(|p| format!("{p}\n").into_bytes())
+            .collect();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output()?;
+        writer.join().expect("hash-object writer")?;
+        if !out.status.success() {
+            bail!(
+                "git hash-object: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let oids = lines(&out.stdout);
+        if oids.len() != paths.len() {
+            bail!(
+                "git hash-object: {} IDs for {} paths",
+                oids.len(),
+                paths.len()
+            );
+        }
+        Ok(oids)
+    }
+
+    /// Write a tree object with the blobs of `files` (mode 100644), through
+    /// the temporary index file `index`. The blobs must exist.
+    pub fn write_tree(&self, files: &BTreeMap<String, Oid>, index: &Path) -> Result<String> {
+        let mut input = Vec::new();
+        for (path, oid) in files {
+            input.extend_from_slice(format!("100644 {oid}\t{path}").as_bytes());
+            input.push(0);
+        }
+        let mut child = self
+            .cmd()
+            .args(["update-index", "-z", "--add", "--index-info"])
+            .env("GIT_INDEX_FILE", index)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run git update-index")?;
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output()?;
+        writer.join().expect("update-index writer")?;
+        if !out.status.success() {
+            bail!(
+                "git update-index: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let out = self
+            .cmd()
+            .arg("write-tree")
+            .env("GIT_INDEX_FILE", index)
+            .output()
+            .context("run git write-tree")?;
+        if !out.status.success() {
+            bail!(
+                "git write-tree: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    /// Run git with the terminal as stdout and stderr (pager, colors), and
+    /// return its exit code.
+    pub fn run_inherit(&self, args: &[String]) -> Result<i32> {
+        let st = self.cmd().args(args).status().context("run git")?;
+        st.code().context("git killed by a signal")
+    }
+
     /// Commits reachable from `tip` and from no ref, parents first. In a
     /// pre-receive hook these are the pushed commits.
     pub fn new_commits(&self, tip: &str) -> Result<Vec<String>> {

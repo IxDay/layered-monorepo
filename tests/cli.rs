@@ -2223,3 +2223,207 @@ fn check_reports_e5_for_a_nul_whiteout_path() {
          W1\tplatform\tcore/config.yaml\tstale override\n"
     );
 }
+
+fn ok(out: &Output) -> String {
+    assert!(out.status.success(), "{}", stderr(out));
+    stdout(out)
+}
+
+#[test]
+fn status_groups_changes_at_view_paths() {
+    let (_tmp, repo) = fixture();
+    ok(&layer(&repo, &["checkout", "product"]));
+    assert_eq!(
+        ok(&layer(&repo, &["status"])),
+        "Layer: product (checkout)\nNo changes.\n\
+         Stale contributions (W1, `layer rebase`):\n\
+         core/config.yaml\toverride\tplatform\n"
+    );
+    fs::write(repo.join("product/main.txt"), "v2\n").unwrap();
+    fs::write(repo.join("platform/server.txt"), "v2\n").unwrap();
+    fs::write(repo.join("platform/.layer/tree/core/config.yaml"), "v2\n").unwrap();
+    ok(&layer(&repo, &["override", "core/config.yaml"]));
+    ok(&layer(&repo, &["whiteout", "core/conf.d/10-core.conf"]));
+    fs::write(repo.join("core/LICENSE"), "changed\n").unwrap();
+    fs::create_dir_all(repo.join("vault")).unwrap();
+    fs::write(repo.join("vault/x.txt"), "x\n").unwrap();
+    // The new product record has the base of HEAD, but the platform
+    // override changed in the working tree: product is stale too.
+    assert_eq!(
+        ok(&layer(&repo, &["status"])),
+        "Layer: product (checkout)\n\
+         Own files:\n\
+         M platform/server.txt\tplatform\n\
+         M product/main.txt\tproduct\n\
+         Contributions (view paths):\n\
+         M core/config.yaml\toverride\tplatform\thidden by product\n\
+         A core/conf.d/10-core.conf\twhiteout\tproduct\n\
+         A core/config.yaml\toverride\tproduct\n\
+         Refused by the pre-commit hook:\n\
+         M core/LICENSE\tnot writable from product (owned by core)\n\
+         A vault/x.txt\tnot writable from product (owned by vault); outside the closure of product\n\
+         Stale contributions (W1, `layer rebase`):\n\
+         core/config.yaml\toverride\tplatform\n\
+         core/config.yaml\toverride\tproduct\n"
+    );
+}
+
+#[test]
+fn status_uses_clone_paths_in_a_remapped_clone() {
+    let (_tmp, _repo, clone) = remapped_clone();
+    ok(&layer(&clone, &["setup", "--remap", "product"]));
+    fs::write(clone.join("main.txt"), "v2\n").unwrap();
+    ok(&layer(&clone, &["override", "core/config.yaml"]));
+    fs::write(clone.join("core/LICENSE"), "changed\n").unwrap();
+    fs::remove_file(clone.join(".layer/tree/core/conf.d/20-product.conf")).unwrap();
+    assert_eq!(
+        ok(&layer(&clone, &["status"])),
+        "Layer: product (remapped Josh clone)\n\
+         Own files:\n\
+         M main.txt\tproduct\n\
+         Contributions (view paths):\n\
+         D core/conf.d/20-product.conf\tdropin\tproduct\n\
+         A core/config.yaml\toverride\tproduct\n\
+         Refused by the pre-commit hook:\n\
+         M core/LICENSE\tnot writable from product (owned by core)\n\
+         Stale contributions (W1, `layer rebase`):\n\
+         core/config.yaml\toverride\tplatform\n"
+    );
+}
+
+#[test]
+fn diff_shows_the_view_at_view_paths() {
+    let (_tmp, repo) = fixture();
+    ok(&layer(&repo, &["checkout", "product"]));
+    // Commit 2 changes core/config.yaml, but platform overrides it: the
+    // view of product does not change.
+    assert_eq!(ok(&layer(&repo, &["diff", "HEAD~1", "HEAD"])), "");
+    ok(&layer(&repo, &["override", "core/config.yaml"]));
+    let mine = repo.join("product/.layer/tree/core/config.yaml");
+    fs::write(&mine, "log: json\nworkers: 4\nport: 7070\n").unwrap();
+    ok(&layer(&repo, &["whiteout", "core/conf.d/10-core.conf"]));
+    assert_eq!(
+        ok(&layer(&repo, &["diff", "--name-status"])),
+        "D\tcore/conf.d/10-core.conf\nM\tcore/config.yaml\n"
+    );
+    let full = ok(&layer(&repo, &["diff"]));
+    assert!(
+        full.contains("--- a/core/config.yaml\n+++ b/core/config.yaml\n"),
+        "{full}"
+    );
+    assert!(full.contains("-port: 8080\n+port: 7070\n"), "{full}");
+    assert!(!full.contains(".layer"), "{full}");
+    let stat = ok(&layer(&repo, &["diff", "--stat"]));
+    assert!(stat.contains("2 files changed"), "{stat}");
+    assert_eq!(
+        ok(&layer(
+            &repo,
+            &["diff", "--name-only", "--", "core/config.yaml"]
+        )),
+        "core/config.yaml\n"
+    );
+    git(&repo, &["add", "-A"]);
+    ok(&git(&repo, &["commit", "-qm", "product override"]));
+    assert_eq!(ok(&layer(&repo, &["diff", "--name-only"])), "");
+    assert_eq!(
+        ok(&layer(&repo, &["diff", "--name-status", "HEAD~1", "HEAD"])),
+        "D\tcore/conf.d/10-core.conf\nM\tcore/config.yaml\n"
+    );
+}
+
+#[test]
+fn diff_uses_clone_paths_in_a_remapped_clone() {
+    let (_tmp, _repo, clone) = remapped_clone();
+    ok(&layer(&clone, &["setup", "--remap", "product"]));
+    fs::write(clone.join("main.txt"), "v2\n").unwrap();
+    ok(&layer(&clone, &["override", "core/config.yaml"]));
+    fs::write(clone.join(".layer/tree/core/config.yaml"), "x\n").unwrap();
+    assert_eq!(
+        ok(&layer(&clone, &["diff", "--name-status"])),
+        "M\tcore/config.yaml\nM\tmain.txt\n"
+    );
+}
+
+#[test]
+fn switch_changes_the_sparse_checkout_and_the_hook_layer() {
+    let (_tmp, repo) = fixture();
+    let out = layer(&repo, &["switch", "product"]);
+    assert!(
+        stderr(&out).contains("no current layer"),
+        "{}",
+        stderr(&out)
+    );
+    ok(&layer(&repo, &["checkout", "platform"]));
+    let out = layer(&repo, &["switch", "product"]);
+    assert_eq!(ok(&out), "/core/\n/platform/\n/product/\n/platform/web/\n");
+    assert_eq!(stderr(&out), "layer: switched from platform to product\n");
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/layer")).unwrap(),
+        "product\n"
+    );
+    assert!(repo.join("product/main.txt").exists());
+
+    // A change in product would stay behind: refused.
+    fs::write(repo.join("product/main.txt"), "v2\n").unwrap();
+    let out = layer(&repo, &["switch", "platform"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out)
+            .contains("product/main.txt\towned by product, outside the closure of platform"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/layer")).unwrap(),
+        "product\n"
+    );
+
+    // A change in the new closure stays.
+    git(&repo, &["checkout", "-q", "product/main.txt"]);
+    fs::write(repo.join("platform/server.txt"), "v2\n").unwrap();
+    ok(&layer(&repo, &["switch", "platform"]));
+    assert!(!repo.join("product").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("platform/server.txt")).unwrap(),
+        "v2\n"
+    );
+    // The hook checks the new layer.
+    fs::write(repo.join("core/LICENSE"), "changed\n").unwrap();
+    let out = git(&repo, &["commit", "-qam", "edit core"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("E9\tplatform\tcore/LICENSE"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn switch_refuses_a_josh_clone() {
+    let (tmp, repo, clone) = remapped_clone();
+    ok(&layer(&clone, &["setup", "--remap", "product"]));
+    let out = layer(&clone, &["switch", "platform"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("does not work in a Josh clone"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A Josh clone with repo paths: its filter excludes directories.
+    let filter = stdout(&layer(&repo, &["josh-filter", "platform"]));
+    let url = format!("http://127.0.0.1:1/mono.git{}.git", filter.trim());
+    let plain = tmp.path().join("plain");
+    ok(&git(
+        tmp.path(),
+        &["clone", "-q", repo.to_str().unwrap(), "plain"],
+    ));
+    ok(&git(&plain, &["remote", "set-url", "origin", &url]));
+    ok(&layer(&plain, &["setup", "platform"]));
+    let out = layer(&plain, &["switch", "product"]);
+    assert!(
+        stderr(&out).contains("does not work in a Josh clone"),
+        "{}",
+        stderr(&out)
+    );
+}

@@ -19,7 +19,7 @@ The binaries:
 
 | Binary | What it is |
 |---|---|
-| `layer` | The layer CLI: check, view, checkout, hooks, Josh filters. |
+| `layer` | The layer CLI: check, view, checkout, switch, status, diff, hooks, Josh filters. |
 | `jj-layer` | The jj 0.48.0 CLI plus a `layer` working copy and the `layer-*` commands. This guide writes it as `jj`: `alias jj=jj-layer`. |
 
 Two global flags apply to each `layer` command: `--repo <dir>` (default
@@ -80,6 +80,15 @@ layer checkout platform      # prints the sparse patterns
 The pre-commit hook runs `layer hook pre-commit`. It refuses a commit
 that changes a file that is not writable from the layer (E9).
 
+`layer switch` shows another layer in the same checkout. It changes the
+sparse patterns and the layer of the hook. Like `git checkout`, it
+refuses when a local change would stay behind: a changed or untracked
+file of a layer outside the new closure.
+
+```sh
+layer switch product         # prints the new sparse patterns
+```
+
 ### 3.2 Josh clone
 
 `layer josh-filter` prints the Josh filter of the closure. Clone through
@@ -103,8 +112,10 @@ git clone "http://<proxy>/mono.git$F.git" product && cd product
 layer setup --remap product
 ```
 
-In a remapped clone, `view`, `override`, `whiteout` and `rebase` take
-clone paths. `checkout` is refused.
+In a remapped clone, `view`, `override`, `whiteout`, `rebase`, `status`
+and `diff` take or show clone paths. `checkout` is refused. `switch` is
+refused in each Josh clone: a Josh clone shows one layer, so clone the
+other layer again.
 
 `josh-filter --overlay` gives a model B clone. It takes edits of existing
 contributions only: it cannot create an override or a whiteout, and
@@ -154,6 +165,48 @@ Commands in a layer workspace. All paths are view paths.
 Plain jj commands (`jj status`, `jj commit`, `jj git push`) work as
 usual. `jj diff` and `jj file show` show repo paths: use `layer-diff` and
 `layer-file-show` for view paths.
+
+### 3.4 Git commands: status and diff
+
+Two commands show the layer view of a Phase 1 checkout or a Josh clone,
+as `jj layer-status` and `jj layer-diff` do in jj. The paths are view
+paths: an override shows at its target, not under `.layer/tree/`. In a
+remapped clone, the paths are clone paths. Untracked files count as
+changes, as in jj. Ignored files do not.
+
+```sh
+layer status                 # layer, changes, refused edits, stale contributions
+layer diff                   # view diff: HEAD against the working tree
+layer diff HEAD~1 HEAD --stat
+layer diff --name-status -- core/config.yaml
+```
+
+Example `layer status` in a checkout of `product`:
+
+```
+Layer: product (checkout)
+Own files:
+M product/main.txt	product
+Contributions (view paths):
+A core/config.yaml	override	product
+Refused by the pre-commit hook:
+M core/LICENSE	not writable from product (owned by core)
+Stale contributions (W1, `layer rebase`):
+core/config.yaml	override	platform
+```
+
+A contribution line gives the view path, the kind and the contributing
+layer, and `hidden by <layer>` when a higher layer wins at that path.
+`layer status` only reports. The hook and the server rules decide.
+`layer diff` writes the two views as Git trees (only the changed paths)
+and runs `git diff` on them, so `--stat`, `--name-status` and
+`--name-only` work as in Git.
+
+| Git | jj |
+|---|---|
+| `layer status` | `jj layer-status` |
+| `layer diff [<rev> [<rev>]]` | `jj layer-diff --from <rev> --to <rev>` |
+| `layer switch <layer>` (Phase 1 only) | `jj layer-switch <layer>` |
 
 ## 4. Refused edits and how to clear them
 
