@@ -1,41 +1,45 @@
 # layered-monorepo
 
-Research and plan for a monorepo shaped as a tree of layers, where each layer
-can be checked out separately.
+One Git repository, shaped as a tree of layers. A layer is a directory
+with a `LAYER.toml`. It can include other layers (`core` ⊂ `platform` ⊂
+`product`), and it can override files of the layers below it. A developer
+checks out one layer and works as if it were a small repo. A change that
+spans several layers stays one atomic commit.
 
-- `PLAN.md`: the plan, the open questions and the phases.
-- `spec/layers.md`: the layer spec v0 (model A selection, model B contributions).
-- `fixtures/`: a deterministic test repo and the expected views.
-- `docs/`: scale results (`scale.md`) and the Josh experiments (`josh.md`).
-- `research/jj/`: Jujutsu (jj-vcs.dev) design and community discussion.
-- `research/google/`: Piper, CitC, Fig and related Google systems, plus papers.
-- `research/ecosystem/`: Sapling/EdenFS, Scalar/VFS for Git, Josh, Copybara,
-  splitters, Pijul, Perforce streams.
+## Status
 
-Research collected on 2026-12-04. Claims that could not be checked are marked
-UNVERIFIED in the notes. Saved copies of the sources (pages, papers) are not
-in the repo, for copyright: each `research/*/sources.md` has the URLs.
+| Client or part | Status | Doc |
+|---|---|---|
+| `layer` CLI, Phase 1 sparse Git checkout | Done (model A) | `spec/layers.md`, `docs/scale.md` |
+| Josh per-layer clone, opt-in remap | Done for model A. Model B: use jj. | `docs/josh.md` |
+| jj layer workspace (`jj-layer`) | Done (model B, live view) | `docs/jj.md` |
+| Server rules: `hook pre-receive`, `hook ci` | Done | `docs/josh.md` §8 |
+| Secret layers: mirror per audience | Go on the fixture | `docs/secret-layers.md` §8 |
+| Scale: watchman, workspace clone, parallel check-out | Done. VFS not started. | `docs/phase4.md` |
 
-## The `layer` CLI (Phase 1)
+`mise run cross-client` checks that the three clients agree on the
+fixture (`docs/clients.md`).
+
+## Quick start
 
 ```sh
-mise install                               # pinned tools (see AGENT.md)
-cargo build
-mise run fixture                           # test repo in .work/fixture
-L=target/debug/layer R=.work/fixture
-$L --repo $R check                         # E1-E9 errors, W1 warnings
-$L --repo $R view product                  # resolved view: path, source, kind
-$L --repo $R view product --out /tmp/v     # write the view files
-$L --repo $R checkout platform             # sparse checkout + pre-commit hook
-$L --repo $R rebase                        # 3-way merge stale overrides
-$L --repo $R override core/config.yaml     # copy what the view shows as an override
-$L --repo $R josh-filter platform          # Josh filter of a layer (Phase 2)
-$L --repo <josh clone> setup platform      # record the layer + pre-commit hook
+mise install                          # pinned tools (see AGENT.md)
+mise run release && mise run fixture  # binaries, test repo in .work/fixture
+L=target/release/layer R=.work/fixture
+$L --repo $R check                    # validate layers and contributions
+$L --repo $R view product             # resolved view: path, source, kind
+git clone -q --no-checkout $R .work/mono
+$L --repo .work/mono checkout platform  # sparse checkout + pre-commit hook
+mise run test                         # all tests
 ```
 
-On the monorepo server, `hooks/pre-receive` runs `layer hook pre-receive`
-(see `docs/josh.md` §8). `mise run josh-proxy-e2e` shows a josh-proxy clone
-and push end to end.
+## Read more
 
-`mise run test` builds the fixture and checks every command against
-`fixtures/expected/`, plus one test per spec rule.
+- `docs/usage.md`: the usage guide, task by task (clients, overrides,
+  server hooks, performance, mise tasks).
+- `PLAN.md`: the goal, the phases and the open questions.
+- `spec/layers.md`: the layer spec (models A and B, remap, errors,
+  server rules).
+- `AGENT.md`: rules for contributors (mise, nushell, tests).
+- `research/`: prior art (jj, Google, Sapling, Josh, Perforce). Each
+  `research/*/sources.md` has the URLs.
