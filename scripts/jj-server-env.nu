@@ -8,6 +8,12 @@
 # The script uses the kubeconfig of scripts/s3-env.nu and refuses a cluster
 # without its marker. `undeploy` deletes the namespace only; `s3-down`
 # deletes the cluster.
+#
+# Auth (docs/s3.md §8): `deploy` generates a random test token into
+# .work.noindex/s3-env/jj-server-token (mode 0600) and puts it in the Secret
+# jj-server-auth. The clients read the file through
+# JJ_SERVER_CLIENT_AUTH_TOKEN_FILE. The script never prints the token.
+# `s3-down` deletes the file with the cluster.
 
 use jj-server-spike.nu [own-files biggest branch jj view-tree steps s3-keys s3-check new-client db-digest txid]
 
@@ -28,8 +34,40 @@ def repo [] { $env.FILE_PWD | path dirname }
 def s3-state [] { repo | path join .work.noindex s3-env }
 def kubeconfig [] { s3-state | path join kubeconfig }
 def manifest [] { repo | path join deploy jj-server jj-server.yaml }
+def token-file [] { s3-state | path join jj-server-token }
 
 def --wrapped kc [...args] { ^kubectl --kubeconfig (kubeconfig) ...$args }
+
+# A random test token (64 alphanumeric characters) in a new file with mode
+# 0600. Only for the kind test cluster.
+def new-token [file: path] {
+  touch $file
+  ^chmod 600 $file
+  random chars --length 64 | save --force $file
+}
+
+# Make the namespace and the Secret jj-server-auth from the token file. The
+# token goes to kubectl through a pipe, not through an argument or stdout.
+def apply-auth-secret [] {
+  if not (token-file | path exists) { new-token (token-file) }
+  kc create namespace $NS --dry-run=client -o yaml | kc apply -f - | ignore
+  kc -n $NS create secret generic jj-server-auth $"--from-file=tokens=(token-file)" --dry-run=client -o yaml | kc apply -f - | ignore
+}
+
+# Run `run` with no client credential, or with the token file `token`. It
+# must fail with gRPC status Unauthenticated. Returns the error line.
+def refused [client: string, run: closure, token?: path] {
+  let r = do {
+    hide-env -i JJ_SERVER_CLIENT_AUTH_TOKEN JJ_SERVER_CLIENT_AUTH_TOKEN_FILE
+    if $token != null { $env.JJ_SERVER_CLIENT_AUTH_TOKEN_FILE = $token }
+    do $run | complete
+  }
+  let line = $r.stdout + $r.stderr | lines | where ($it =~ "(?i)unauthenticated") | get -o 0
+  if $r.exit_code == 0 or $line == null {
+    error make {msg: $"($client): not refused \(exit ($r.exit_code)\): ($r.stderr | str trim)"}
+  }
+  {client: $client, exit_code: $r.exit_code, error: ($line | str trim)}
+}
 
 def now-secs [] { (date now | into int) / 1e9 }
 def secs-since [t0: float] { (now-secs) - $t0 | math round --precision 2 }
@@ -74,6 +112,25 @@ def wait-ready [old: string, --timeout: duration = 300sec] {
     sleep 200ms
   }
   secs-since $t0
+}
+
+# Pod Ready does not mean that the node port already routes to the new pod.
+# Wait until an authenticated read through the host port works (the layer
+# client in workspace `ws`, which reads the op heads from the server).
+# Returns the seconds and the errors of the failed tries.
+def wait-serving [ws: path, --timeout: duration = 60sec] {
+  let t0 = now-secs
+  mut errors = []
+  loop {
+    let r = do { cd $ws; ^$env.JJ_LAYER_BIN --ignore-working-copy log --no-graph -r "@-" -T commit_id } | complete
+    if $r.exit_code == 0 { break }
+    $errors = $errors | append ($r.stderr | lines | where $it =~ "(?i)error|status" | str join " | " | str substring 0..200)
+    if (now-secs) - $t0 > ($timeout / 1sec) {
+      error make {msg: $"server not serving through ($URL) after ($timeout): ($errors | last)"}
+    }
+    sleep 200ms
+  }
+  {serving_secs: (secs-since $t0), failed_reads: ($errors | length), first_error: ($errors | get -o 0)}
 }
 
 def pvc-uid [] {
@@ -221,10 +278,11 @@ def "main deploy" [
   let t0 = now-secs
   ^kind load docker-image $IMAGE --name $CLUSTER
   let t1 = now-secs
+  apply-auth-secret
   kc apply -f (manifest)
   kc -n $NS rollout status statefulset/jj-server --timeout 300s
   let t2 = now-secs
-  print $"deploy: kind load (($t1 - $t0) | math round -p 1) s, ready (($t2 - $t1) | math round -p 1) s; gRPC at ($URL)"
+  print $"deploy: kind load (($t1 - $t0) | math round -p 1) s, ready (($t2 - $t1) | math round -p 1) s; gRPC at ($URL), token in (token-file)"
 }
 
 # Show the pod, the volume and the gRPC readiness.
@@ -278,6 +336,11 @@ def "main test" [
   for f in [($bin | path join layer) $env.JJ_LAYER_BIN ($server_bin | path join jj)] {
     if not ($f | path exists) { error make {msg: $"($f) not found"} }
   }
+  if not (token-file | path exists) { error make {msg: $"(token-file) not found: run `mise run jj-server-deploy` first"} }
+  # jj-server-lib (in jj-layer-server and in the jj-server CLI) sends the
+  # token of this file as `authorization: Bearer`.
+  $env.JJ_SERVER_CLIENT_AUTH_TOKEN_FILE = token-file
+  hide-env -i JJ_SERVER_CLIENT_AUTH_TOKEN
   let s3 = s3-settings
   load-env $s3
   let s3r = {endpoint: $s3.AWS_ENDPOINT_URL, region: $s3.AWS_REGION, bucket: $s3.S3_BUCKET}
@@ -314,6 +377,17 @@ def "main test" [
     }
     let git_trees = {one: (do $git_tree one), hundred: (do $git_tree hundred)}
 
+    # Auth: a client with no token and a client with a wrong token are
+    # refused before the repo exists.
+    let jjs = $server_bin | path join jj
+    let wrong = $work | path join wrong-token
+    new-token $wrong
+    let export_x = {|n| $work | path join $"export-refused-($n).git" }
+    let auth = [
+      (refused "jj server export-git, no token" {|| ^$jjs server export-git --server $URL --repo-id spike --bare --git-dir (do $export_x 1) })
+      (refused "jj server export-git, wrong token" {|| ^$jjs server export-git --server $URL --repo-id spike --bare --git-dir (do $export_x 2) } $wrong)
+    ]
+
     # (a) The same steps on the in-cluster server.
     let before = s3-keys $s3r | get key
     let t0 = now-secs
@@ -348,6 +422,10 @@ def "main test" [
       trees_vs_git: "equal"
       view_trees_on_server: 0
     } | merge $bucket | merge {drain_secs: $drain_a, host_restore_secs: $rest_a.secs}
+    # The layer client itself: the same workspace without the token.
+    let auth = $auth | append (refused "jj-layer-server log, no token" {|| cd $ws; ^$env.JJ_LAYER_BIN log --no-graph -r "@-" -T commit_id })
+    print "\nauth: clients without the right token (the token of the deploy passes all steps below):"
+    print ($auth | to md)
     print $"\n\(a\) layer workspace on the in-cluster server: ($a)"
 
     # (d) Replication lag.
@@ -363,11 +441,13 @@ def "main test" [
     let p1 = pod
     let pvc1 = pvc-uid
     if $pvc1 != $pvc0 { error make {msg: "(b) the new pod has a new volume"} }
+    let serve_b = wait-serving $ws
     let c2 = new-client $work $server_bin $URL second $layer $own $view
     let ex_b = export-git $server_bin ($work | path join export-b.git)
     if $ex_b.trees != $git_trees { error make {msg: $"\(b\) trees ($ex_b.trees)"} }
     let b = {
       ready_secs: $ready_b
+    } | merge $serve_b | merge {
       same_pvc: true
       checkout_secs: $c2.secs
       view_tree: "equal"
@@ -396,6 +476,7 @@ def "main test" [
     if $again != $lost {
       error make {msg: $"\(c\) data in the bucket differs after the restore: ($lost | zip $again | where {|p| $p.0 != $p.1 } | to nuon)"}
     }
+    let serve_c = wait-serving $ws
     let c3 = new-client $work $server_bin $URL third $layer $own $view
     let ex_c = export-git $server_bin ($work | path join export-c.git)
     if $ex_c.trees != $git_trees { error make {msg: $"\(c\) trees ($ex_c.trees)"} }
@@ -414,7 +495,7 @@ def "main test" [
       drain_secs: $drain_c
       ready_secs: $ready_c
       new_pvc: true
-    } | merge $info_c | merge {
+    } | merge $info_c | merge $serve_c | merge {
       restored_tables: ($lost | length)
       restored_rows: ($lost | get rows | math sum)
       data_after_restore: "equal"

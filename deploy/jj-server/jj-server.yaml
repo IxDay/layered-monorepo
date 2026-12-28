@@ -8,6 +8,9 @@
 # The image comes from deploy/jj-server/Dockerfile; `kind load` puts it on
 # the node, so imagePullPolicy is Never.
 # Needs the cluster of scripts/s3-env.nu (SeaweedFS, bucket layered-test).
+# Needs the Secret jj-server-auth (key `tokens`, docs/s3.md §8):
+# `scripts/jj-server-env.nu deploy` generates a test token at deploy time.
+# This file has no token.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -130,11 +133,10 @@ spec:
               value: "8080"
             - name: METRICS_LISTEN
               value: 0.0.0.0:9090
-            # Test cluster only: the gRPC port is on 127.0.0.1 of the host
-            # (scripts/s3-env/kind.yaml). A real deployment sets an auth
-            # option (JJ_SERVER_AUTH_TOKEN_FILE, OIDC or TokenReview).
-            - name: JJ_SERVER_ALLOW_UNAUTHENTICATED
-              value: "true"
+            # Static Bearer tokens, one per line (docs/s3.md §8). The gRPC
+            # health check and /healthz stay open for the probes.
+            - name: JJ_SERVER_AUTH_TOKEN_FILE
+              value: /etc/jj-server/auth/tokens
             - name: STORE_TYPE
               value: sqlite
             - name: SQLITE_PATH
@@ -180,6 +182,9 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: auth
+              mountPath: /etc/jj-server/auth
+              readOnly: true
       volumes:
         - name: litestream
           configMap:
@@ -187,6 +192,11 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 1Gi
+        # `scripts/jj-server-env.nu deploy` creates this Secret.
+        - name: auth
+          secret:
+            secretName: jj-server-auth
+            defaultMode: 0440
   volumeClaimTemplates:
     - metadata:
         name: data
