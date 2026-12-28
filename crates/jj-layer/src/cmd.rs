@@ -8,6 +8,7 @@
 //! - `layer-restore`: write the view over refused edits.
 //! - `layer-log`: `jj log` limited to the closure of the layer, or to
 //!   view paths.
+//! - `layer-gc`: remove unneeded trees from the view store.
 
 use std::fs;
 use std::io::Write as _;
@@ -182,6 +183,25 @@ async fn write_disk(
         }
         _ => return Err(user(format!("{}: unsupported file type", file.display()))),
     }
+    Ok(())
+}
+
+/// `jj layer-gc`: remove the view trees that the working copy does not
+/// need. No snapshot: it changes no tree.
+pub async fn gc(ui: &mut Ui, command: &CommandHelper, now: bool) -> Result<(), CommandError> {
+    let ws = command.workspace_helper_no_snapshot(ui).await?;
+    let grace = if now {
+        std::time::Duration::ZERO
+    } else {
+        crate::view_store::GC_GRACE
+    };
+    let stats = layer_wc(&ws)?.gc_view_store(grace).await.map_err(user)?;
+    writeln!(
+        ui.status(),
+        "Removed {} view trees, {} left",
+        stats.removed,
+        stats.left
+    )?;
     Ok(())
 }
 

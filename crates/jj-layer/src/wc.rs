@@ -1310,6 +1310,61 @@ impl LayerWorkingCopy {
             && same(self.disk(), other.disk())
     }
 
+    /// The trees of this state in the view store: the view and the disk
+    /// tree (it differs at refused edits). The repo tree is in the backend.
+    fn view_roots(&self) -> Vec<TreeId> {
+        let (view, disk) = (self.view.tree_ids(), self.disk().tree_ids());
+        view.iter().chain(disk.iter()).cloned().collect()
+    }
+
+    /// `jj layer-gc`: remove the view trees that the state does not need,
+    /// under the working-copy lock.
+    pub(crate) async fn gc_view_store(
+        &self,
+        grace: std::time::Duration,
+    ) -> Result<view_store::GcStats, BoxError> {
+        let _lock = FileLock::lock(self.state_path.join("working_copy.lock"))?;
+        let wc = self.reopen()?;
+        view_store::gc(&wc.view_store, &wc.state_path, wc.view_roots(), grace).await
+    }
+
+    /// Run `gc` on the view store if it passed its threshold. Keep the
+    /// trees of the state before the command too: a command of this
+    /// workspace that started without the lock may still read them. A
+    /// failure only prints a warning: the operation is already done.
+    async fn auto_gc(&self, old_roots: &[TreeId]) {
+        let why = match view_store::needs_gc(&self.state_path) {
+            Ok(false) => return,
+            Ok(true) => {
+                let roots = self
+                    .view_roots()
+                    .into_iter()
+                    .chain(old_roots.iter().cloned());
+                let gc = view_store::gc(
+                    &self.view_store,
+                    &self.state_path,
+                    roots,
+                    view_store::GC_GRACE,
+                );
+                match gc.await {
+                    Ok(s) => {
+                        log_line(&format!(
+                            "view-store gc: {} removed, {} left",
+                            s.removed, s.left
+                        ));
+                        return;
+                    }
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e.into(),
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "Warning: Cannot clean the view store: {why}"
+        );
+    }
+
     /// Run `f` with the working-copy lock held, on the state read after
     /// taking the lock.
     pub(crate) fn with_lock<T>(
@@ -1442,6 +1497,7 @@ impl WorkingCopy for LayerWorkingCopy {
         Ok(Box::new(LockedLayerWorkingCopy {
             old_op: wc.state.op.clone(),
             old_tree: wc.repo_tree.clone(),
+            old_roots: wc.view_roots(),
             wc,
             dirty: false,
             pending_view: None,
@@ -1547,6 +1603,8 @@ struct LockedLayerWorkingCopy {
     wc: LayerWorkingCopy,
     old_op: OperationId,
     old_tree: MergedTree,
+    /// `LayerWorkingCopy::view_roots` before the command.
+    old_roots: Vec<TreeId>,
     dirty: bool,
     /// View to write to disk in `finish`, after jj commits the operation.
     pending_view: Option<MergedTree>,
@@ -2056,6 +2114,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         }
         self.wc.state.op = operation_id;
         self.wc.state.save(&self.wc.state_path)?;
+        self.wc.auto_gc(&self.old_roots).await;
         Ok(Box::new(self.wc))
     }
 }

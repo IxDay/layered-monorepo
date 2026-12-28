@@ -11,12 +11,17 @@
 //! The tree IDs are Git tree IDs, the same as the Git and jj-server
 //! backends give. A backend with other tree IDs, or a tree with a copy
 //! ID, keeps the old path: the tree goes to the backend.
+//!
+//! `gc` removes the objects that the state of the working copy does not
+//! reach. A check-out, an undo and an op restore build their view from
+//! the commit and the current view, so an older view tree is not needed.
 
+use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use futures::AsyncRead;
@@ -86,6 +91,148 @@ pub(crate) fn copy(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `finish` runs `gc` when the store has more loose objects than this and
+/// than twice the objects left by the last `gc`. A full view build at 100k
+/// files writes about 200 objects, so this is about 50 builds (a few
+/// tens of MB). The second bound stops a `gc` at each command for a view
+/// with more trees than this.
+const GC_THRESHOLD: usize = 10_000;
+
+/// `gc` keeps an object written less than this long ago. A command reads
+/// a view tree outside the working-copy lock (`jj layer-diff` builds and
+/// reads the view of another commit), so a new unreferenced tree can be
+/// in use.
+pub(crate) const GC_GRACE: Duration = Duration::from_secs(600);
+
+/// File in the store directory: the object count after the last `gc`.
+const GC_LEFT: &str = "gc-left";
+
+/// `GC_THRESHOLD`, or `JJ_LAYER_VIEW_GC_THRESHOLD` for tests.
+fn gc_threshold() -> usize {
+    std::env::var("JJ_LAYER_VIEW_GC_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(GC_THRESHOLD)
+}
+
+/// The loose objects of the store: Git ID and path.
+fn objects(dir: &Path) -> std::io::Result<Vec<(TreeId, PathBuf)>> {
+    let mut out = Vec::new();
+    let dirs = match std::fs::read_dir(dir) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for fan in dirs {
+        let fan = fan?;
+        let prefix = fan.file_name();
+        let Some(prefix) = prefix.to_str().filter(|p| p.len() == 2) else {
+            continue;
+        };
+        if !fan.file_type()?.is_dir() {
+            continue;
+        }
+        for object in std::fs::read_dir(fan.path())? {
+            let object = object?;
+            let name = object.file_name();
+            // gix writes a temp file in the store root, not here. Skip any
+            // other name.
+            let Some(id) = name
+                .to_str()
+                .filter(|n| n.len() == 38)
+                .and_then(|n| TreeId::try_from_hex(format!("{prefix}{n}")))
+            else {
+                continue;
+            };
+            out.push((id, object.path()));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `finish` must run `gc` on the store of `state_path`
+/// (`GC_THRESHOLD`).
+pub(crate) fn needs_gc(state_path: &Path) -> std::io::Result<bool> {
+    let dir = state_path.join(DIR);
+    let count = objects(&dir)?.len();
+    let left: usize = std::fs::read_to_string(dir.join(GC_LEFT))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    Ok(count > gc_threshold().max(left.saturating_mul(2)))
+}
+
+/// What a `gc` did.
+pub(crate) struct GcStats {
+    /// Objects left in the store.
+    pub(crate) left: usize,
+    pub(crate) removed: usize,
+}
+
+/// Remove each loose object of the store of `state_path` that no tree of
+/// `roots` reaches and that is older than `grace`. The caller holds the
+/// working-copy lock, so no command of this workspace changes the state
+/// meanwhile. The walk reads trees through `store`: a tree not in the
+/// view store (for example from before the view store) comes from the
+/// backend. Only objects of the view store go.
+pub(crate) async fn gc(
+    store: &Arc<Store>,
+    state_path: &Path,
+    roots: impl IntoIterator<Item = TreeId>,
+    grace: Duration,
+) -> Result<GcStats, Box<dyn std::error::Error + Send + Sync>> {
+    let dir = state_path.join(DIR);
+    let all = objects(&dir)?;
+    if all.is_empty() {
+        return Ok(GcStats {
+            left: 0,
+            removed: 0,
+        });
+    }
+    let mut reached = HashSet::new();
+    let mut todo: Vec<(RepoPathBuf, TreeId)> = roots
+        .into_iter()
+        .map(|id| (RepoPathBuf::root(), id))
+        .collect();
+    while let Some((path, id)) = todo.pop() {
+        if id == *store.empty_tree_id() || !reached.insert(id.clone()) {
+            continue;
+        }
+        let tree = store.backend().read_tree(&path, &id).await?;
+        for entry in tree.entries() {
+            if let TreeValue::Tree(sub) = entry.value() {
+                todo.push((path.join(entry.name()), sub.clone()));
+            }
+        }
+    }
+    let (mut left, mut removed) = (0, 0);
+    for (id, path) in all {
+        if reached.contains(&id) {
+            left += 1;
+            continue;
+        }
+        if !grace.is_zero() {
+            // A time in the future counts as new.
+            let age = std::fs::metadata(&path)?
+                .modified()?
+                .elapsed()
+                .unwrap_or_default();
+            if age < grace {
+                left += 1;
+                continue;
+            }
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // A lost write only makes the next `gc` come sooner.
+    let _ = std::fs::write(dir.join(GC_LEFT), format!("{left}\n"));
+    Ok(GcStats { left, removed })
 }
 
 struct ViewBackend {

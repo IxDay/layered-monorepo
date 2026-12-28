@@ -161,6 +161,19 @@ enum LayerCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Remove the view trees that this workspace no longer needs
+    ///
+    /// The view trees live in `.jj/working_copy/view-store/`. The working
+    /// copy needs only the trees of its current view: a check-out, `jj
+    /// undo` and `jj op restore` build the view again. A command runs this
+    /// itself when the store passes 10,000 objects. Trees written in the
+    /// last 10 minutes stay.
+    LayerGc {
+        /// Also remove the trees written in the last 10 minutes. A command
+        /// that runs in this workspace at the same time can then fail
+        #[arg(long)]
+        now: bool,
+    },
 }
 
 async fn run(
@@ -211,6 +224,7 @@ async fn run(
         }
         // `cmd::log` reads the raw arguments, so `jj log` gets them as typed.
         LayerCommand::LayerLog { .. } => cmd::log(ui, command).await,
+        LayerCommand::LayerGc { now } => cmd::gc(ui, command, now).await,
     }
 }
 

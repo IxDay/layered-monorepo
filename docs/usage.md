@@ -161,6 +161,7 @@ Commands in a layer workspace. All paths are view paths.
 | `layer-whiteout` | `jj layer-whiteout core/legacy.txt` | Hide the lower file in this view. |
 | `layer-restore` | `jj layer-restore core/LICENSE` | Write the view over refused edits. No path: all. |
 | `layer-rebase` | `jj layer-rebase --accept` | 3-way merge each stale override. `--accept` also refreshes stale whiteouts. |
+| `layer-gc` | `jj layer-gc` | Remove old view trees from `.jj/working_copy/view-store/`. Commands do it when the store passes 10,000 objects. `--now` also removes trees of the last 10 minutes. |
 
 Plain jj commands (`jj status`, `jj commit`, `jj git push`) work as
 usual. `jj diff` and `jj file show` show repo paths: use `layer-diff` and
