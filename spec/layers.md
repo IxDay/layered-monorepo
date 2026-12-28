@@ -297,7 +297,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 
 | Command | Does |
 |---|---|
-| `layer check [<layer>]` | Validate all layer files and contributions. Exit code 1 on any E code. |
+| `layer check` | Validate all layer files and contributions. It takes no layer argument. Exit code 1 on any E code. |
 | `layer view <layer> --out <dir>` | Write the resolved view to a directory (read-only export, for builds). |
 | `layer checkout <layer>` | Set Git sparse-checkout to the closure of the layer and record the layer in `.git/layer`. |
 | `layer override <path>` | Copy the lower content (what the view shows) into `.layer/tree/` of the current layer and add its record (§4.5). |
@@ -307,7 +307,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
 | `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. |
 | `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3: CI gets no reader names). Exit 1 on any error. |
-| `layer acl <names> [--url <base>]` | Proposed. Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. |
+| `layer acl <names> [--url <base>] [--ids]` | Proposed. Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. With `--ids`, prefix each line with the layer ID and a tab (for audience mirrors, `docs/secret-layers.md` §8). |
 
 ## 7. Known limits of v0
 
