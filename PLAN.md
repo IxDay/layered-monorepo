@@ -1,6 +1,6 @@
 # Layered monorepo: plan
 
-Date: 2026-12-04, status updated 2026-12-27. Sources: `research/jj/`,
+Date: 2026-12-04, status updated 2026-12-28. Sources: `research/jj/`,
 `research/google/`, `research/ecosystem/`. Each claim below is backed by a
 link in those notes.
 
@@ -76,15 +76,16 @@ tested prior art as a versioned feature, so it gets its own design:
 ## 4. Phases
 
 Each phase ends with a demo and a go/no-go. Stop after any phase if it is
-good enough. The status blocks give the state on 2026-12-27. The Git
-history keeps the dated log of each step.
+good enough. The status blocks give the state on 2026-12-28. The Git
+history keeps the dated log of each step. `docs/usage.md` is the user
+guide for what is built.
 
 Scale numbers: synthetic repo with 1M files, 200 layers and a view of
 385k files, on a loaded machine (times are upper bounds).
 
 ### Phase 0: Model and spec — DONE
 
-Status (2026-12-27): `spec/layers.md` defines `LAYER.toml`, model A
+Status (2026-12-28): `spec/layers.md` defines `LAYER.toml`, model A
 (§3), model B (§4), remap (§4.6), errors (§5) and the proposed server
 rules (§8). `fixtures/` builds a small monorepo with 5 layers (one is the
 secret layer `vault/`). `fixtures/gen-large.nu` builds the large repos.
@@ -95,54 +96,59 @@ Goal: `layer checkout <name>` with a partial clone, sparse patterns for
 the include closure, and hooks that refuse edits to read-only layers.
 Phase 1 gives no per-layer history and no remap.
 
-Status (2026-12-27):
+Status (2026-12-28):
 
 - The `layer` CLI has `check`, `view`, `checkout`, `override`,
   `whiteout`, `rebase`, `setup`, `acl`, `josh-filter`, the pre-commit
   hook, `hook pre-receive` and `hook ci` (the server rules on a pull
   request, example `docs/examples/layer-check.yml`).
+- `layer status`, `layer diff` and `layer switch` show the layer view in
+  a plain Git checkout or a Josh clone, as the jj commands do. `switch`
+  is for Phase 1 only (`docs/usage.md` §3.4).
 - At 1M files: `check` 0.54 s, `view` 0.78 s, `checkout` 7.6 s (bound
   by Git), `git commit` with the hook 1.0 s (`docs/scale.md`).
-- Open: `checkout` uses non-cone patterns (spec §7.3). The hook loads
-  the full file list. No test has deep history or large blobs.
+- The hooks read only the layer metadata, not the full file list. At
+  1M files, CPU: `hook pre-receive` of 1 commit 1.73 s to 0.42 s,
+  `hook pre-commit` 0.62 s to 0.24 s (`docs/scale.md`, "Hooks").
+- Open: `checkout` uses non-cone patterns (spec §7.3). No test has deep
+  history or large blobs.
 
 ### Phase 2: Per-layer repos with Josh — DONE for model A
 
 Goal: a layer is a normal small Git repo for plain Git clients.
 
-Status (2026-12-27):
+Status (2026-12-28):
 
 - `layer josh-filter <layer> [--remap] [--overlay]` generates the
   filter. Model A works: per-layer clone and history, exact push-back,
-  atomic cross-layer commits. The filter keeps the `.layer/` of every
-  closure layer, so a Josh clone has the same files as a Phase 1
-  checkout (`docs/clients.md` §3).
-- A remapped Josh clone is a full layer client: `layer setup --remap`,
-  the pre-commit hook, `view`, `override`, `whiteout` and `rebase` map
-  clone paths to repo paths (`docs/josh.md` §8.3).
-- josh-proxy 26.8.28 serves only the closure objects: a 28% layer
-  clones in 27 s and 27 MiB, a full clone in 83 s and 94 MiB
-  (`docs/josh.md` §7.3).
+  atomic cross-layer commits, the same files as a Phase 1 checkout
+  (`docs/clients.md` §3). A remapped clone is a full layer client
+  (`docs/josh.md` §8.3).
+- josh-proxy serves only the closure objects: a 28% layer clones in
+  27 s and 27 MiB, a full clone in 83 s and 94 MiB (26.8.28,
+  `docs/josh.md` §7.3). 26.12.4 (pinned by commit) fixes the pack-slot
+  bug (`docs/josh.md` §9.5).
 - `layer hook pre-receive` refuses new `layer check` errors, and E10
   changes by non-owners. E9 stays a client rule (`docs/josh.md` §8).
 - Model B through Josh fails for new, deleted and whited-out files, and
   one case loses an edit (`docs/josh.md` §4). Use jj for model B.
 - `mise run cross-client` checks Phase 1, Josh and jj on the fixture.
-  All 24 read cases and 130 edit cases match (`docs/clients.md`).
-- josh-proxy 26.8.28 failed every push after about 16 pushes per
-  process. 26.12.4 fixes it (`docs/josh.md` §9.5, §5 question 9 below).
+  All 24 read cases and 131 edit cases match (`docs/clients.md`).
 - Secret layers (`docs/secret-layers.md`): the gate in front of
   josh-proxy is a conditional go (§7.4). The mirror per audience is a
-  go on the fixture (§8). At 1M files, its refresh takes 3-7 s after a
-  push to a leaf layer, and 43-45 s after a push to a layer that all
-  200 layers include.
+  go on the fixture (§8). At 1M files, one `josh-filter -g` process
+  filters all changed layers: the refresh after a push to a layer that
+  all 200 layers include takes 2.35-2.57 s, down from 22.8-23.5 s
+  (§8.8). With one lock and one refresh round per upstream branch, push
+  throughput at 1M files with 2-4 branches is 1.3-2.2x the single lock,
+  and the refresh of one push is 1.8-2.2 s (§8.4, T1; `docs/scale.md`).
 - Open: no measurement of the Josh filter cost on a real repo. A new
-  mapping needs a server-side commit. One mirror lock per upstream
-  limits push throughput.
+  mapping needs a server-side commit. The mirror push-back (6-11 s
+  under its branch lock at 1M) now sets the pace (§8.6 item 1).
 
 ### Phase 3: jj-native layers — DONE
 
-Status (2026-12-27): `jj-layer` (jj 0.48.0 with a `layer` working copy)
+Status (2026-12-28): `jj-layer` (jj 0.48.0 with a `layer` working copy)
 shows the live layer view and maps each edit back. It does all model B
 cases, also the cases that fail with Josh. Items, in `docs/jj.md`:
 
@@ -155,9 +161,10 @@ cases, also the cases that fail with Josh. Items, in `docs/jj.md`:
 | Incremental view update: O(edits) in the layer code | Done | §5 item 5, §7.5-7.6 |
 | Opt-in remap, `layer-diff`, `layer-status`, `layer-file-show` | Done | §5 item 6 |
 | Commits from other clients: checked on the server or in CI | Partly: E9 stays a client rule | §5 item 7 |
-| Per-layer history: `jj layer-log [-- <path>...]` | Done | §5 item 8 |
+| Per-layer history: `jj layer-log [-- <path>...]`; the view root is the whole view | Done | §5 item 8, spec §4.6 rule 7 |
 | `jj layer-rebase [--accept]` | Done | §5 item 9 |
 | Watchman, clone of a clean workspace, parallel first check-out | Done | §7.7-7.9 |
+| View trees in a local view store (no tree upload at check-out or switch), gc above 10,000 objects (`jj layer-gc`) | Done | §4 |
 
 Numbers at 1M files (`docs/jj.md` §7, `docs/scale.md`):
 
@@ -173,44 +180,55 @@ Numbers at 1M files (`docs/jj.md` §7, `docs/scale.md`):
 Goal: a checkout costs O(edits), not O(view), at large scale. Do this
 only when the Phase 1-3 checkouts are too slow.
 
-Status (2026-12-27), from `docs/phase4.md` §3 and `docs/jj-vfs-eval.md`:
+Status (2026-12-28), from `docs/phase4.md` §3, `docs/jj-vfs-eval.md`
+and `docs/s3.md`:
 
 | Step | Decision | Where |
 |---|---|---|
-| Watchman in the layer working copy | Go, built | `docs/phase4.md` §3.1 |
-| Clone of a clean workspace (`jj layer-add --from`) | Go, built (macOS) | `docs/phase4.md` §3.2 |
-| Parallel first check-out (8 threads) | Go, built | `docs/phase4.md` §3.4 |
+| Watchman, workspace clone (`jj layer-add --from`, macOS), parallel first check-out (8 threads) | Go, built | `docs/phase4.md` §3.1, §3.2, §3.4 |
 | jj-vfs as the file system | Wait: Linux only, writes need a jj fork. Review each quarter, first 2027-03 | `docs/jj-vfs-eval.md` §4 |
 | jj-server as the store | Go as an optional store. No-go as the main store | `docs/jj-vfs-eval.md` §6.7 |
-| jj-server state in S3 | Done: blobs in S3, SQLite metadata replicated by Litestream; restore on a new disk passes | `docs/s3.md` §5-6 |
-| jj-server in kind | Done (test cluster): image from pinned sources, StatefulSet with a Litestream restore and sidecar; survives pod loss and volume loss, replication goes on | `docs/s3.md` §7 |
+| jj-server state on S3-compatible storage | Done in a test cluster (below) | `docs/s3.md` §5-8 |
 | Our own VFS (NFS front-end) | Not started. Only if the target scale needs it and jj-vfs does not reach macOS | `docs/phase4.md` §2.c |
 
 - On jj-server, a layer workspace downloads only closure objects, with
-  the same tree IDs as on the Git backend. The code is the crate
-  `crates/jj-layer-server`, outside the root workspace, with its own
-  `Cargo.lock`. The default build does not fetch jj-server.
+  the same tree IDs as on Git (`crates/jj-layer-server`, own workspace).
 - Left: the first check-out (file writes, bound by the APFS create
   rate) and the full view build after a `sealed` or `include` change.
 
+#### S3-compatible remote state
+
+Goal: the loss of the server disk loses no remote state. Test target:
+SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
+`jj-layer-server` need no change.
+
+- File contents: jj-server `--blob-store s3`. Tree IDs equal the Git
+  backend, and each server blob is an object in the bucket. 8 of 8
+  e2e tests pass (`docs/s3.md` §5).
+- Metadata: the SQLite file stays on the server disk. Litestream 0.5.21
+  replicates it to the same bucket. Lag: median 0.27 s, max 0.68 s.
+  Disaster test: delete the server data, restore in 0.07 s, same
+  digest for each of 14 tables. A new client checks out the same view
+  (`docs/s3.md` §6).
+- Deployment: StatefulSet in kind with a Litestream restore init
+  container and a sidecar, image from pinned sources. Pod loss: ready
+  in 2.5 s. Volume loss: ready in 4.0-5.2 s, restored from the bucket
+  with the same rows; replication goes on (`docs/s3.md` §7).
+- Auth: a static Bearer token; a client without it gets
+  `Unauthenticated` (`docs/s3.md` §8). Limits: one replica, a 1.4 MB
+  database, SeaweedFS in an `emptyDir`, no TLS (§5 questions 10-12).
+
 ## 5. Open questions
 
-1. ~~Model A or model B?~~ Answered: both, A first (§2). The override
-   record is in `<layer>/.layer/contrib.toml`, the copy in
-   `<layer>/.layer/tree/` (spec §4.1).
+1. ~~Model A or model B?~~ Answered: both, A first (§2, spec §4.1).
 2. Remap: partly answered. Remap works as an opt-in per client in Josh
    and jj (spec §4.6). Real paths stay the default. Open: is remap the
    better default? A Phase 1 plain Git checkout cannot remap.
 3. Secret layers: partly answered. The design and prototype are done
-   (`docs/secret-layers.md`). The owner must still decide:
-   - Must the names and the existence of a secret layer stay hidden, or
-     only the content (§9 question 1 there)?
-   - A public push that breaks a hidden layer: refuse it with a redacted
-     message, or accept it and notify the owners (§9 question 2 there)?
-   - Can the monorepo host be closed to restricted users, with all
-     their access through the gate or the mirror (§9 question 4 there)?
-   - Gate or mirror per audience (§8.5 there)? Is the leak of
-     cross-layer commit messages acceptable (§9 question 3 there)?
+   (`docs/secret-layers.md`). The owner must still decide the scope:
+   hide names or only content; refuse or accept a public push that
+   breaks a hidden layer; close the host to restricted users; gate or
+   mirror; the commit message leak (§8.5 and §9 questions 1-4 there).
 4. Target scale: open. Files, view size, commits per day, developers,
    workspaces per developer and per agent. The answer decides if
    Phase 4 needs a VFS (`docs/phase4.md` §4).
@@ -218,37 +236,42 @@ Status (2026-12-27), from `docs/phase4.md` §3 and `docs/jj-vfs-eval.md`:
    and any host. `layer hook ci` covers hosts without a pre-receive hook
    (GitHub). jj stays an optional client. Open: must plain Git stay the
    main path?
-6. Developer machines: open. May a machine run a daemon (watchman now,
-   a VFS later)? Is Windows in scope? Where may layer workspaces live
-   (the watchman root)? See `docs/phase4.md` §4.
-7. `jj layer-log -- .` in a remapped workspace: open. The root maps to
-   the own directory of the layer only, so the log leaves out the
-   included layers. It fails if an included layer is nested in the own
-   directory. `jj layer-rebase .` takes the root as the whole view.
-   Decide one rule for the root.
-8. Upstream posts: open. Nothing is posted yet. The owner must approve
-   the jj requests (`docs/jj-upstream.md`) and the jj-vfs and jj-server
-   questions (`docs/jj-vfs-eval.md` §5). The josh-proxy pack-slot report
-   (`docs/josh-upstream.md`) is obsolete: 26.12.4 fixes the bug.
-9. josh-proxy pack-slot bug: fixed in 26.12.4 (`docs/josh.md` §9.5).
-   26.8.28 failed after a few dozen pushes per process (§9.4). Run a
-   long-lived josh-proxy with `--gc` and background housekeeping (no
-   `--no-background`): it then repacks the overlay at 500 packs. Without
-   them, a process has 4096 pack slots (about 2000 pushes). The mirror
-   per audience does not use josh-proxy.
+6. Developer machines: partly answered. Layer workspaces may live
+   anywhere: `jj layer-add` sets the watchman root (`docs/phase4.md` §4).
+   Open: may a machine run a daemon (watchman, a VFS)? Windows in scope?
+7. ~~`jj layer-log -- .` in a remapped workspace~~ Answered (decided
+   2026-12-28): the view root is the whole view in each command that
+   takes view paths (spec §4.6 rule 7, `docs/jj.md` §5 item 8).
+8. Upstream posts: open. The owner must approve the jj requests
+   (`docs/jj-upstream.md`) and the jj-vfs and jj-server questions
+   (`docs/jj-vfs-eval.md` §5). The Josh post is obsolete (question 9).
+9. ~~josh-proxy pack-slot bug~~ Answered: fixed in 26.12.4. Run a
+   long-lived josh-proxy with `--gc` (`docs/josh.md` §9.5).
+10. Production auth for jj-server: open. Proposal: OIDC for people and
+    CI, TokenReview for pods, TLS in front (jj-server has none), static
+    tokens only as break-glass (`docs/s3.md` §8).
+11. High availability: open. The test runs one replica: a restart stops
+    the server for 2.5-4 s. SQLite has one writer, so more replicas need
+    jj-server on PostgreSQL (`docs/s3.md` §5, §8).
+12. Client retry after a rollout: open. A new pod is Ready before the
+    Service sends it traffic: first reads failed for up to 0.43 s in 2
+    of 10 restarts. jj-server-lib retries only through its daemon. Who
+    retries a direct connection (`docs/s3.md` §8)?
 
 ## 6. Where to read more
 
 | Topic | File |
 |---|---|
+| User guide: clients, overrides, server hooks, mise tasks | `docs/usage.md` |
 | Layer spec: file format, models A and B, remap, errors, server rules | `spec/layers.md` |
-| Phase 1 scale test, jj-layer scale summary | `docs/scale.md` |
+| Phase 1 scale test, jj-layer scale summary, mirror throughput | `docs/scale.md` |
 | Phase 2: Josh filters, josh-proxy, server hooks, pack-slot limit | `docs/josh.md` |
 | Cross-client check: Phase 1, Josh and jj | `docs/clients.md` |
-| Phase 3: jj layer working copy, limits (§5), scale (§7) | `docs/jj.md` |
+| Phase 3: jj layer working copy, view store (§4), limits (§5), scale (§7) | `docs/jj.md` |
 | Secret layers: threat model, gate, mirror per audience | `docs/secret-layers.md` |
 | Phase 4: checkout cost at scale, watchman, clone, parallel writes | `docs/phase4.md` |
 | jj-vfs and jj-server evaluation, jj-server spike | `docs/jj-vfs-eval.md` |
+| S3 test environment, jj-server on S3, Litestream, kind, auth | `docs/s3.md` |
 | Drafts: jj requests, josh-proxy bug report | `docs/jj-upstream.md`, `docs/josh-upstream.md` |
 | jj backends, working copy, sparse v2, op log, Google's use | `research/jj/README.md` |
 | HN / lobste.rs / GitHub threads about jj | `research/jj/discussions.md` |
