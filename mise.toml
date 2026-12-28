@@ -12,6 +12,10 @@ nushell = "0.117.0"
 "cargo:https://github.com/josh-project/josh" = { version = "rev:2d56f1b33a71ca0566bcb65b4e2b61c898c8382d", crate = "josh-proxy", locked = true }
 # Prebuilt release. mise.lock has the asset digests that GitHub publishes.
 "github:meta/watchman" = "2026.12.14.00"
+# Local S3 test environment (docs/s3.md). kubectl 1.37 matches the kind
+# node image (Kubernetes 1.37.0).
+"aqua:kubernetes-sigs/kind" = "0.33.0"
+"aqua:kubernetes/kubectl" = "1.37.4"
 
 [settings]
 # Build cargo tools from source with their Cargo.lock, not prebuilt binaries.
@@ -96,3 +100,15 @@ run = "nu scripts/cross-client.nu"
 description = "josh-proxy pack-limit repro (docs/josh.md §9): [steps] [--reduce] [--keep-going] [--port N]"
 depends = ["release"]
 run = "nu scripts/josh-proxy-repro.nu"
+
+[tasks.s3-up]
+description = "Start the local S3 test environment: kind + SeaweedFS (docs/s3.md)"
+run = "nu scripts/s3-env.nu up"
+
+[tasks.s3-down]
+description = "Delete the local S3 test environment (docs/s3.md)"
+run = "nu scripts/s3-env.nu down"
+
+[tasks.s3-smoke]
+description = "Put, get, list and delete one object on the local S3 (docs/s3.md)"
+run = "nu scripts/s3-env.nu smoke"
