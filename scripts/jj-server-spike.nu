@@ -23,6 +23,13 @@
 # checks that each blob of the server is an object in the bucket, restarts
 # the server, and reads the state back with a second, new client.
 #
+# With --s3 --replicate, Litestream (mise.toml) also replicates the SQLite
+# file of jj-server to the same bucket, under jj-server-spike/<random>/.
+# The script measures the replication lag, then does a disaster test: stop
+# the server, delete its data dir, restore the SQLite file from the bucket
+# into a new dir, start a server on it, and read the state back with a
+# third, new client (docs/s3.md §6).
+#
 # The script makes its work directory (with a marker file), and deletes it
 # at the end (unless --keep). It stops only the processes it started. It
 # does not delete objects in the bucket.
@@ -252,14 +259,14 @@ def s3-check [s3: record, db: path, before: list] {
   }
 }
 
-# Start jj-server with SQLite in <work>/server, and file contents in a disk
+# Start jj-server with SQLite in <work>/<dir>, and file contents in a disk
 # directory there or, with `s3`, in that bucket. Put count-proxy in front of
 # it, on free ports. Clients use `url`. A second call reuses the database.
-def start-server [work: path, server_bin: path, s3: any = null] {
+def start-server [work: path, server_bin: path, s3: any = null, --dir: string = "server"] {
   let port = free-port 18100 18199
   let metrics = free-port 18200 18299
   let pport = free-port 18300 18399
-  let srv = $work | path join server
+  let srv = $work | path join $dir
   mkdir $srv
   let db = $srv | path join meta.sqlite
   let blob_args = if $s3 == null {
@@ -310,23 +317,193 @@ def second-client [work: path, server_bin: path, s3: record, before: list, db: p
   stop-server $work
   sleep 500ms
   let started = start-server $work $server_bin $s3
-  let mono = $work | path join mono-second
-  ^($server_bin | path join jj) server init --server $started.url --repo-id spike --workspace-name second --working-copy-type local $mono
+  let c = new-client $work $server_bin $started.url second $layer $own $view
+  $bucket | merge {second_client_checkout_secs: $c.secs, second_client_view_tree: "equal", second_client_edited_files: $c.edited}
+}
+
+# A new client on `url`: a new `mono` workspace (`mono-<name>`) and a new
+# layer workspace (`ws-<name>`) at commit `hundred`. Its view tree must
+# equal `view`, and the 100 edited files must have the edit.
+def new-client [work: path, server_bin: path, url: string, name: string, layer: string, own: list<string>, view: string] {
+  let mono = $work | path join $"mono-($name)"
+  ^($server_bin | path join jj) server init --server $url --repo-id spike --workspace-name $name --working-copy-type local $mono
   jj $mono sparse set --clear | ignore
   jj $mono new main | ignore
-  jj $mono layer-add ../ws-second $layer | ignore
-  let ws = $work | path join ws-second
+  jj $mono layer-add $"../ws-($name)" $layer | ignore
+  let ws = $work | path join $"ws-($name)"
   let secs = jj $ws new 'description(exact:"hundred\n")'
   let got = view-tree $ws
   if $got != $view {
-    error make {msg: $"second client: view tree ($got), expected ($view)"}
+    error make {msg: $"($name) client: view tree ($got), expected ($view)"}
   }
   let want = $own | first 100
   let edited = $want | where {|f| open --raw ($ws | path join $f) | str contains "edit 100" } | length
   if $edited != ($want | length) {
-    error make {msg: $"second client: ($edited) of ($want | length) edited files have the edit"}
+    error make {msg: $"($name) client: ($edited) of ($want | length) edited files have the edit"}
   }
-  $bucket | merge {second_client_checkout_secs: $secs, second_client_view_tree: "equal", second_client_edited_files: $edited}
+  {secs: $secs, edited: $edited}
+}
+
+# Write the Litestream config for `db` into the work dir. The replica is
+# the bucket of the environment, under `prefix`. The config has no keys:
+# Litestream reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY itself.
+def litestream-config [work: path, db: path, s3: record, prefix: string] {
+  let cfg = $work | path join litestream.yml
+  {
+    dbs: [{
+      path: $db
+      replica: {
+        type: s3
+        bucket: $s3.bucket
+        path: $prefix
+        endpoint: $s3.endpoint
+        region: $s3.region
+        force-path-style: true
+      }
+    }]
+  } | to yaml | save --force $cfg
+  $cfg
+}
+
+def start-litestream [work: path, cfg: path] {
+  job spawn {
+    try { ^litestream replicate -no-expand-env -config $cfg o+e>> ($work | path join litestream.log) }
+  } | ignore
+}
+
+def stop-litestream [work: path] {
+  ps --long | where name == litestream and ($it.command | str contains $work) | each {|p| kill $p.pid } | ignore
+}
+
+def txid [hex: string] { if $hex == "-" { 0 } else { $hex | into int --radix 16 } }
+
+# The local TXID (the last LTX file that Litestream made from the WAL) and
+# the replica TXID (the highest TXID of an LTX file in the bucket).
+def ls-pos [cfg: path, db: path] {
+  let local = ^litestream status -no-expand-env -config $cfg -json $db | from json | get -o 0.local_txid | default "-"
+  let replica = ^litestream ltx -no-expand-env -config $cfg -level all -json $db | from json | get -o max_txid | default [] | each {|t| txid $t } | append 0 | math max
+  {local: (txid $local), replica: $replica}
+}
+
+def now-secs [] { (date now | into int) / 1e9 }
+
+# Replication lag: do `n` small writes (one bookmark each, through the
+# client), each after Litestream is idle. For each write, the time from its
+# end until Litestream has its last LTX file (local) and until that file is
+# in the bucket (replica). A write can give more than one LTX file, so the
+# last one is known only when the local TXID stays the same for 1.5 s
+# (more than the 1 s monitor interval); that wait is not in the times.
+def ls-lag [cfg: path, db: path, ws: path, n: int] {
+  1..$n | each {|i|
+    ls-drain $cfg $db | ignore
+    let before = (ls-pos $cfg $db).local
+    jj $ws bookmark create $"lag-($i)" -r "@-" | ignore
+    let t0 = now-secs
+    mut local = $before
+    mut t_local = 0.0
+    mut t_replica = 0.0
+    loop {
+      let p = ls-pos $cfg $db
+      let t = now-secs
+      if $p.local != $local { $local = $p.local; $t_local = $t; $t_replica = 0.0 }
+      if $local > $before and $t_replica == 0.0 and $p.replica >= $local { $t_replica = $t }
+      if $t_replica > 0.0 and $t - $t_local >= 1.5 { break }
+      if $t - $t0 > 60 { error make {msg: $"lag sample ($i): no replica after 60 s \(($p)\)"} }
+      sleep 50ms
+    }
+    {sample: $i, ltx_files: ($local - $before), local_secs: ($t_local - $t0 | math round --precision 2), replica_secs: ($t_replica - $t0 | math round --precision 2)}
+  }
+}
+
+# Wait until Litestream has all of the WAL in the bucket: the local TXID
+# did not change for 3 s and the replica has it. Returns the seconds.
+def ls-drain [cfg: path, db: path] {
+  let t0 = now-secs
+  mut last = -1
+  mut since = $t0
+  loop {
+    let p = ls-pos $cfg $db
+    let t = now-secs
+    if $p.local != $last { $last = $p.local; $since = $t }
+    if $t - $since >= 3 and $p.replica >= $p.local and $p.local > 0 { break }
+    if $t - $t0 > 120 { error make {msg: $"litestream did not drain in 120 s \(($p)\)"} }
+    sleep 200ms
+  }
+  (now-secs) - $t0 | math round --precision 2
+}
+
+# Rows of each table of a SQLite file: count and a digest of the sorted
+# rows. Two files with the same result hold the same data.
+def db-digest [db: path] {
+  let conn = open $db
+  $conn | query db "select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name" | get name | each {|t|
+    let rows = $conn | query db $"select * from \"($t)\""
+    let digest = $rows | each { to nuon } | sort | str join "\n" | hash sha256 | str substring 0..<16
+    {table: $t, rows: ($rows | length), sha256: $digest}
+  }
+}
+
+# Disaster test: stop the server, wait for Litestream to drain, stop it,
+# delete the server data dir, restore the SQLite file from the bucket into
+# <work>/server-restored, start a server on it and read the state back
+# with a new client. The restored data must equal the lost data, and the
+# client must see the same commits, view tree and edits.
+def disaster [work: path, server_bin: path, s3: record, cfg: path, db: path, before: list, layer: string, own: list<string>, view: string, trees: record] {
+  stop-server $work
+  let drain = ls-drain $cfg $db
+  stop-litestream $work
+  sleep 500ms
+  let lost = db-digest $db
+  let lost_mb = ^du -sk ($db | path dirname) | split row "\t" | first | into int | $in / 1024 | math round --precision 1
+  let replica_kb = ^litestream ltx -no-expand-env -config $cfg -level all -json $db | from json | get size | math sum | $in / 1024 | math round
+  # The server dir is inside the work dir, which has the marker.
+  if not ($work | path join $MARKER | path exists) { error make {msg: $"($work) has no marker"} }
+  rm -r ($db | path dirname)
+
+  let fresh = $work | path join server-restored
+  mkdir $fresh
+  let out = $fresh | path join ($db | path basename)
+  let t0 = now-secs
+  ^litestream restore -no-expand-env -config $cfg -integrity-check quick -o $out $db
+  let restore_secs = (now-secs) - $t0 | math round --precision 2
+  let got = db-digest $out
+  if $got != $lost {
+    let diff = $lost | zip $got | where {|p| $p.0 != $p.1 } | each {|p| {lost: $p.0, restored: $p.1} }
+    error make {msg: $"restored data differs from the lost data: ($diff | to nuon)"}
+  }
+
+  let t1 = now-secs
+  let started = start-server $work $server_bin $s3 --dir server-restored
+  let start_secs = (now-secs) - $t1 | math round --precision 2
+  let c = new-client $work $server_bin $started.url third $layer $own $view
+  let export = $work | path join export-restored.git
+  ^($server_bin | path join jj) server export-git --server $started.url --repo-id spike --bare --git-dir $export
+  let got_trees = {
+    one: (^git -C $export rev-parse "spike-one^{tree}" | str trim)
+    hundred: (^git -C $export rev-parse "spike-hundred^{tree}" | str trim)
+  }
+  if $got_trees != $trees {
+    error make {msg: $"restored server: trees ($got_trees), expected ($trees)"}
+  }
+  let bucket = s3-check $s3 $out $before
+  if $bucket.missing_in_bucket > 0 {
+    error make {msg: $"restored server: ($bucket.missing_in_bucket) blobs missing in the bucket"}
+  }
+  {
+    drain_secs: $drain
+    lost_dir_mb: $lost_mb
+    replica_ltx_kb: $replica_kb
+    restore_secs: $restore_secs
+    restored_tables: ($got | length)
+    restored_rows: ($got | get rows | math sum)
+    restored_data: "equal"
+    server_start_secs: $start_secs
+    third_client_checkout_secs: $c.secs
+    third_client_view_tree: "equal"
+    third_client_edited_files: $c.edited
+    restored_trees: "equal"
+    restored_blobs_missing_in_bucket: $bucket.missing_in_bucket
+  }
 }
 
 # Run the jj-layer e2e tests against a local jj-server: the harness runs
@@ -377,8 +554,12 @@ def main [
   --skip-git # Run the jj-server steps only
   --verify # Set JJ_LAYER_VERIFY_VIEW=1
   --s3 # Keep file contents in the S3 bucket of the environment (docs/s3.md)
+  --replicate # With --s3: replicate the SQLite file with Litestream, measure the lag, run the disaster test
+  --lag-samples: int = 5 # With --replicate: number of writes for the lag measure
 ] {
   let root = $env.FILE_PWD | path dirname
+  if $replicate and not $s3 { error make {msg: "--replicate needs --s3"} }
+  if $replicate and (which litestream | is-empty) { error make {msg: "litestream not found: run through mise (mise.toml)"} }
   let target = $env.CARGO_TARGET_DIR? | default ($root | path join target)
   let bin = $bin | default ($target | path join release) | path expand
   let client = client-bin $root $client_bin
@@ -406,6 +587,7 @@ def main [
 
   let cleanup = {||
     stop-server $work
+    stop-litestream $work
     if not $keep and ($work | path join $MARKER | path exists) { rm -r $work }
   }
 
@@ -444,6 +626,12 @@ def main [
     let s = {server: ($started | insert closure (closure $gen $layer))}
     let db = $started.db
     let srv = $started.dir
+    # Litestream starts on the new, empty database, before the import.
+    let ls_cfg = if $replicate {
+      let cfg = litestream-config $work $db $s3 $"jj-server-spike/(random chars --length 8 | str lowercase)"
+      start-litestream $work $cfg
+      $cfg
+    }
 
     let c0 = counters $s.server
     let t0 = date now
@@ -472,7 +660,9 @@ def main [
       one: (^git -C $export rev-parse "spike-one^{tree}" | str trim)
       hundred: (^git -C $export rev-parse "spike-hundred^{tree}" | str trim)
     }
-    let remote = if $s3 != null { second-client $work $server_bin $s3 $before $db $layer $own $r.views.1 }
+    # Before second-client: it restarts the server on new ports, and the
+    # workspace ws-server knows the old URL only.
+    let lag = if $replicate { ls-lag $ls_cfg $db $wss $lag_samples }
     let disk = {
       server_db_mb: (^du -sk $db | split row "\t" | first | into int | $in / 1024 | math round)
       server_blobs_mb: (if $s3 == null { ^du -sk ($srv | path join blobs) | split row "\t" | first | into int | $in / 1024 | math round })
@@ -480,6 +670,8 @@ def main [
       ws_jj_kb: (^du -sk ($wss | path join .jj) | split row "\t" | first | into int)
       git_repo_mb: (^du -sk ($gen | path join .git) | split row "\t" | first | into int | $in / 1024 | math round)
     }
+    let remote = if $s3 != null { second-client $work $server_bin $s3 $before $db $layer $own $r.views.1 }
+    let dr = if $replicate { disaster $work $server_bin $s3 $ls_cfg $db $before $layer $own $r.views.1 $trees }
 
     print "\njj-server steps (daemon off; kB through the proxy; RPC counts; new rows in the server store):"
     print ($pre ++ $r.rows | to md)
@@ -489,6 +681,14 @@ def main [
     print $"trees on jj-server: ($trees)"
     if $remote != null {
       print $"\nS3 bucket and second client: ($remote)"
+    }
+    if $lag != null {
+      print "\nLitestream lag (seconds from the end of a write; sync-interval 1 s):"
+      print ($lag | to md)
+      print $"replica_secs: min ($lag.replica_secs | math min), median ($lag.replica_secs | math median), max ($lag.replica_secs | math max)"
+    }
+    if $dr != null {
+      print $"\ndisaster test: ($dr)"
     }
     if $git_run != null {
       print "\nGit backend steps:"
