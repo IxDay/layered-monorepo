@@ -131,7 +131,7 @@ run = "nu scripts/jj-server-env.nu deploy"
 
 [tasks.jj-server-test]
 description = "Test jj-server in kind from the host: layer workspace, lag, pod restart, restart loop, disaster (docs/s3.md §7): --server-bin <dir>"
-run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins && nu scripts/jj-server-env.nu test"
+run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-env.nu test"
 
 [tasks.jj-server-undeploy]
 description = "Delete jj-server from the S3 kind cluster (docs/s3.md §7): [--rmi]"
