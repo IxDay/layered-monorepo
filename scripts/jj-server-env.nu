@@ -122,10 +122,12 @@ def layer-read [ws: path, args: list<string>] {
     do { cd $ws; ^$env.JJ_LAYER_BIN --ignore-working-copy ...$args } | complete
   }
   {
+    start: $t0
     exit: $r.exit_code
     secs: (secs-since $t0)
     retries: ($r.stderr | lines | where $it =~ "; retrying" | length)
-    error: (if $r.exit_code != 0 { $r.stderr | lines | where $it =~ "(?i)error|status" | str join " | " | str substring 0..300 })
+    error: (if $r.exit_code != 0 { $r.stderr | ansi strip | lines | where $it !~ "DEBUG|; retrying" | str join " | " | str substring 0..400 })
+    stderr: (if $r.exit_code != 0 { $r.stderr | ansi strip })
   }
 }
 
@@ -162,11 +164,12 @@ def restart-loop [ws: path, n: int, work: path] {
       let rows = try {
         1..$n | each {|i|
           let uid = (pod).metadata.uid
+          let deleted_at = now-secs
           kc -n $NS delete pod $POD --wait=false | ignore
           let ready = wait-ready $uid
           # Let some reads reach the new pod before the next restart.
           sleep 1sec
-          {restart: $i, ready_secs: $ready}
+          {restart: $i, deleted_at: $deleted_at, ready_secs: $ready}
         }
       } catch {|e| touch $done; error make {msg: $e.msg} }
       touch $done
@@ -196,7 +199,10 @@ def restart-loop [ws: path, n: int, work: path] {
     max_read_secs_without_retry: ($rows | where retries == 0 | get secs | append 0 | math max)
   }
   if ($failed | is-not-empty) {
-    error make {msg: $"\(e\) ($failed | length) of ($rows | length) reads failed: ($summary | to nuon)\n($failed | to md)"}
+    # Outside the work directory, so that it stays after the cleanup.
+    let log = repo | path join .work.noindex jj-server-env-failed-reads.nuon
+    {summary: $summary, restarts: $restarts, failed: $failed} | to nuon | save --force $log
+    error make {msg: $"\(e\) ($failed | length) of ($rows | length) reads failed: ($summary | to nuon)\n($failed | reject stderr | to md)\nFull log: ($log)"}
   }
   $summary
 }
@@ -376,9 +382,9 @@ def "main undeploy" [
 }
 
 # Tests from the host on a fresh deploy: (a) a layer workspace on the
-# in-cluster server, (d) the replication lag, (b) a pod restart, (e) pod
-# restarts while a client reads, (c) the loss of the pod and its volume,
-# restored from S3.
+# in-cluster server, (f) duplicate writes, (d) the replication lag, (b) a
+# pod restart, (e) pod restarts while a client reads, (c) the loss of the
+# pod and its volume, restored from S3.
 def "main test" [
   --server-bin: path # Directory with the jj-server CLI `jj` (host build)
   --client-bin: path # Directory with jj-layer-server. Default: <crate target>/release
@@ -403,7 +409,7 @@ def "main test" [
   let server_bin = $server_bin | path expand
   $env.PATH = $env.PATH | prepend $bin
   $env.JJ_LAYER_BIN = $client | path join jj-layer-server
-  for f in [($bin | path join layer) $env.JJ_LAYER_BIN ($server_bin | path join jj)] {
+  for f in [($bin | path join layer) $env.JJ_LAYER_BIN ($server_bin | path join jj) ($client | path join examples dup-write)] {
     if not ($f | path exists) { error make {msg: $"($f) not found"} }
   }
   if not (token-file | path exists) { error make {msg: $"(token-file) not found: run `mise run jj-server-deploy` first"} }
@@ -497,6 +503,16 @@ def "main test" [
     print "\nauth: clients without the right token (the token of the deploy passes all steps below):"
     print ($auth | to md)
     print $"\n\(a\) layer workspace on the in-cluster server: ($a)"
+
+    # (f) The client retries content-addressed writes: a second write of an
+    # object that exists must pass and give the same ID. Batched (the
+    # default) and one RPC per write.
+    let dup = $client | path join examples dup-write
+    for batch in ["1" "0"] {
+      let r = with-env {JJ_SERVER_BATCH_WRITES: $batch} { ^$dup ($mono | path join .jj repo) | complete }
+      print $"\n\(f\) duplicate writes, JJ_SERVER_BATCH_WRITES=($batch):\n($r.stdout)($r.stderr)"
+      if $r.exit_code != 0 { error make {msg: $"\(f\) a duplicate write failed or changed its ID \(JJ_SERVER_BATCH_WRITES=($batch)\)"} }
+    }
 
     # (d) Replication lag.
     let d = lag $h $ws $lag_samples
