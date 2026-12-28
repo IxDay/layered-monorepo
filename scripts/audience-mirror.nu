@@ -17,8 +17,13 @@
 #   config.nuon   {upstream, branches, audiences: [{name, readers, mirror}]}
 #   users.tsv     columns `user owners`: the owner names (E10) of each
 #                 mirror user, as the host would map them
-#   lock          symlink, held by a refresh, a push-back and a gc; its
-#                 target records the holder (see `with-lock`)
+#   locks/        symlink locks; a target records the holder (`with-lock`):
+#                 `branch.<branch>` (push-backs to that upstream branch),
+#                 `refresh` (the refresh), `josh` (each josh-filter run:
+#                 its sled cache allows one process); gc takes them all
+#   refresh-req/  one file per waiting refresh request (`request-refresh`)
+#   inflight/     mirror refs whose push-back is between the upstream push
+#                 and the ref update of its receive-pack: refresh skips them
 #
 # Tools on PATH: git, josh-filter (mise), layer (`mise run release`).
 
@@ -31,6 +36,9 @@ const BRANCHES = [main "release/*"]
 # A lock older than this (seconds) is stale, also when its holder lives.
 # Env AUDIENCE_MIRROR_LOCK_TIMEOUT overrides it.
 const LOCK_TIMEOUT = 600
+# An inflight marker older than this (seconds) is ignored: its push died
+# between the hook and the ref update. Env AUDIENCE_MIRROR_INFLIGHT_TIMEOUT.
+const INFLIGHT_TIMEOUT = 120
 
 def builder [state: path] { $state | path join builder.git }
 
@@ -97,43 +105,168 @@ def take-over [lock: path, holder: string, why: string] {
   rm -f $guard
 }
 
-# Run `body` with the lock of the state held. The lock is a symlink whose
-# target records the holder: `pid=..;start=..;host=..;since=..`. A waiter
-# takes over a lock whose holder does not run on this host, or that is
-# older than the timeout. The body must be safe to run again after a kill
-# at any point (`refresh` and `push-back` are).
-def with-lock [state: path, body: closure] {
-  let lock = $state | path join lock
-  if ($lock | path type) == dir {
-    error make {msg: $"($lock) is a directory \(old lock format\): remove it if no refresh or push-back runs"}
+def locks [state: path] { $state | path join locks }
+
+# Ref and file name part for a branch name (`/` is not allowed in a file
+# name; `release/1.0` and `release/1.0/x` must not clash as refs).
+def enc [name: string] { $name | str replace --all "%" "%25" | str replace --all "/" "%2F" }
+
+def branch-lock [state: path, branch: string] { locks $state | path join $"branch.(enc $branch)" }
+
+def refresh-lock [state: path] { locks $state | path join refresh }
+
+def josh-lock [state: path] { locks $state | path join josh }
+
+# Holder record of this process without `since`: `pid=..;start=..;host=..`.
+def holder-prefix [] { $"pid=($nu.pid);start=(proc-start $nu.pid);host=(hostname)" }
+
+# One try to take `lock`. Every 10th try (`tries`) first takes over a stale
+# lock. Returns the holder record, or null if another process holds it.
+def lock-try [lock: path, prefix: string, tries: int] {
+  let me = $"($prefix);since=(now-s)"
+  if (try-lock $lock $me) { return $me }
+  if $tries mod 10 != 0 { return null }
+  let h = read-lock $lock
+  if $h == null { return null }
+  let why = stale-reason $h
+  if $why == null { return null }
+  take-over $lock $h $why
+  if (try-lock $lock $me) { $me } else { null }
+}
+
+def lock-release [lock: path, me: string] {
+  if (read-lock $lock) == $me {
+    rm -f $lock
+  } else {
+    print -e $"mirror: lock: another process took over the lock ($lock | path basename) of pid ($nu.pid)"
   }
-  let me = $"pid=($nu.pid);start=(proc-start $nu.pid);host=(hostname);since=(now-s)"
+}
+
+# Run `body` with `lock` held. The lock is a symlink whose target records
+# the holder: `pid=..;start=..;host=..;since=..`. A waiter takes over a
+# lock whose holder does not run on this host, or that is older than the
+# timeout. The body must be safe to run again after a kill at any point
+# (`refresh` and `push-back` are).
+def with-lock [lock: path, body: closure, --poll: duration = 100ms] {
+  mkdir ($lock | path dirname)
+  let prefix = holder-prefix
   mut tries = 0
-  while not (try-lock $lock $me) {
-    if $tries mod 10 == 0 {
-      let h = read-lock $lock
-      if $h != null {
-        let why = stale-reason $h
-        if $why != null { take-over $lock $h $why }
-      }
-    }
+  mut me = lock-try $lock $prefix $tries
+  while $me == null {
     $tries += 1
-    sleep 100ms
+    sleep $poll
+    $me = lock-try $lock $prefix $tries
   }
-  let release = {||
-    if (read-lock $lock) == $me {
-      rm -f $lock
-    } else {
-      print -e $"mirror: lock: another process took over the lock of pid ($nu.pid)"
-    }
-  }
+  let me = $me
   let r = try { do $body } catch {|e|
-    do $release
+    lock-release $lock $me
     print -e $e.rendered
     error make {msg: $e.msg}
   }
-  do $release
+  lock-release $lock $me
   $r
+}
+
+# Run one josh-filter command in the builder under the josh lock, as
+# `complete` returns it. josh-filter keeps its cache in a sled database
+# that one process opens at a time: a second process fails at once.
+def --wrapped josh [state: path, ...args] {
+  let b = builder $state
+  with-lock --poll 20ms (josh-lock $state) { do { cd $b; ^josh-filter ...$args } | complete }
+}
+
+# Ask for a refresh of all mirrors and wait until a refresh that started
+# after the request has finished. Requests that wait together share one
+# refresh: each request is a file in `refresh-req/`. The process that gets
+# the refresh lock runs one refresh for all files that exist when it
+# starts, removes them and releases the lock (one round per hold, so a
+# busy server never outlives the lock timeout). A request that arrives
+# during a round waits for the next one. A killed server leaves the lock,
+# which a waiter takes over.
+def request-refresh [state: path] {
+  let dir = $state | path join refresh-req
+  mkdir $dir
+  let mine = $dir | path join $"($nu.pid)-(random int 0..1000000000)"
+  touch $mine
+  let lock = refresh-lock $state
+  mkdir (locks $state)
+  let prefix = holder-prefix
+  mut tries = 0
+  while ($mine | path exists) {
+    let me = lock-try $lock $prefix $tries
+    if $me == null {
+      $tries += 1
+      sleep 50ms
+      continue
+    }
+    try {
+      let reqs = ls $dir | get name
+      if ($reqs | is-not-empty) {
+        refresh $state
+        rm -f ...$reqs
+      }
+    } catch {|e|
+      lock-release $lock $me
+      print -e $e.rendered
+      error make {msg: $e.msg}
+    }
+    lock-release $lock $me
+  }
+}
+
+def inflight-file [state: path, mirror: path, ref: string] {
+  $state | path join inflight ($"($mirror)\t($ref)" | hash sha256)
+}
+
+# Mark a mirror ref as set by a push in progress: its receive-pack sets
+# the ref after the hook, with a check of the old value. A refresh that
+# set the ref first would make that update (and the push) fail.
+def inflight-add [state: path, mirror: path, ref: string] {
+  mkdir ($state | path join inflight)
+  {mirror: $mirror, ref: $ref, since: (now-s)} | to nuon | save --force (inflight-file $state $mirror $ref)
+}
+
+def inflight-remove [state: path, mirror: path, ref: string] {
+  rm -f (inflight-file $state $mirror $ref)
+}
+
+# "<mirror>\t<ref>" of each push in progress. A marker older than the
+# timeout belongs to a push that died; it is removed.
+def inflight [state: path] {
+  let dir = $state | path join inflight
+  if not ($dir | path exists) { return [] }
+  let timeout = $env.AUDIENCE_MIRROR_INFLIGHT_TIMEOUT? | default $INFLIGHT_TIMEOUT | into int
+  ls $dir | get name | each {|f|
+    let m = try { open --raw $f | from nuon } catch { null }
+    if $m == null or ((now-s) - $m.since) > $timeout {
+      rm -f $f
+      null
+    } else {
+      $"($m.mirror)\t($m.ref)"
+    }
+  } | compact
+}
+
+# Test hook for the e2e: append `<branch>\t<start ms>\t<end ms>` of each
+# branch lock hold to `trace.tsv` if the file `test-trace` exists.
+def trace [state: path, branch: string, t0: datetime] {
+  if ($state | path join test-trace | path exists) {
+    let ms = {|t| $t | format date "%s%3f" }
+    $"($branch)\t(do $ms $t0)\t(do $ms (date now))\n" | save --append ($state | path join trace.tsv)
+  }
+}
+
+# Test hook for the e2e: if the file `test-delay` holds `<point>
+# <seconds>`, the process removes it, creates `test-delayed` and sleeps.
+def delay-point [state: path, point: string] {
+  let f = $state | path join test-delay
+  if not ($f | path exists) { return }
+  let d = open --raw $f | str trim | split row " "
+  if $d.0 == $point {
+    rm -f $f
+    touch ($state | path join test-delayed)
+    sleep ($d.1 | into int | into duration --unit sec)
+  }
 }
 
 # Test hook for the e2e: if the file `test-pause` names this point, the
@@ -158,7 +291,7 @@ def fetch-upstream [state: path, cfg: record] {
   let b = builder $state
   let pats = branch-patterns $cfg
   let specs = $pats | each {|p| $"+refs/heads/($p):refs/heads/($p)" }
-  ^git -C $b fetch -q --prune $cfg.upstream ...$specs
+  ^git -C $b fetch -q --prune --no-write-fetch-head $cfg.upstream ...$specs
   let res = $pats | each {|p| pattern-regex $p }
   for r in (^git -C $b for-each-ref '--format=%(refname:lstrip=2)' refs/heads | lines) {
     if not ($res | any {|x| $r =~ $x }) { ^git -C $b update-ref -d $"refs/heads/($r)" }
@@ -206,8 +339,9 @@ def plan [state: path, cfg: record, audiences: list] {
 }
 
 # Filter one branch of the builder for one layer.
-def filter-layer [b: path, row: record] {
-  let r = do { cd $b; ^josh-filter $row.filter $"refs/heads/($row.branch)" --update $row.src } | complete
+def filter-layer [state: path, row: record] {
+  let input = $row.input? | default $"refs/heads/($row.branch)"
+  let r = josh $state $row.filter $input --update $row.src
   if $r.exit_code != 0 {
     error make {msg: $"josh-filter ($row.id) ($row.branch): ($r.stderr | str trim)"}
   }
@@ -217,13 +351,13 @@ def filter-layer [b: path, row: record] {
 # as {src, hash}, or null if the query fails. josh-filter 26.8.28 prints
 # the tip of its positional filter first, then the JSON; an error in any
 # field gives `null` and exit 0. The query uses the same josh cache.
-def filter-query [b: path, rows: list] {
+def filter-query [state: path, rows: list] {
   let fields = $rows | enumerate | each {|r|
     $"f($r.index): rev\(at: ($"refs/heads/($r.item.branch)" | to json), filter: ($r.item.filter | to json)\) { hash }"
   }
   let q = $"query { ($fields | str join ' ') }"
   let input = $"refs/heads/($rows.0.branch)"
-  let r = do { cd $b; ^josh-filter -g $q ':/' $input --update FILTERED_HEAD } | complete
+  let r = josh $state -g $q ':/' $input --update FILTERED_HEAD
   if $r.exit_code != 0 { return null }
   let json = $r.stdout | lines | skip until {|l| $l starts-with "{" } | str join "\n"
   let data = try { $json | from json } catch { null }
@@ -241,10 +375,11 @@ def filter-query [b: path, rows: list] {
 # filter keeps no commit) leaves the ref as is, as `josh-filter --update`
 # does. AUDIENCE_MIRROR_NO_BATCH: one process per row (to compare).
 # Returns the number of josh-filter processes.
-def filter-batch [b: path, rows: list] {
+def filter-batch [state: path, rows: list] {
+  let b = builder $state
   if ($rows | is-empty) { return 0 }
   if ($env.AUDIENCE_MIRROR_NO_BATCH? | is-not-empty) {
-    for row in $rows { filter-layer $b $row }
+    for row in $rows { filter-layer $state $row }
     return ($rows | length)
   }
   mut chunks = []
@@ -258,11 +393,11 @@ def filter-batch [b: path, rows: list] {
   $chunks = $chunks | append [$cur]
   mut procs = 0
   for chunk in $chunks {
-    let tips = filter-query $b $chunk
+    let tips = filter-query $state $chunk
     $procs += 1
     if $tips == null {
       print -e $"mirror: josh-filter -g failed for ($chunk | length) refs; filtering them one by one"
-      for row in $chunk { filter-layer $b $row }
+      for row in $chunk { filter-layer $state $row }
       $procs += ($chunk | length)
       continue
     }
@@ -325,7 +460,7 @@ def filter-rows [state: path, rows: list] {
     }
     if $skip and $verify {
       let check = $row | update src $"refs/verify/($row.id)/heads/($row.branch)"
-      filter-layer $b $check
+      filter-layer $state $check
       if (git-out -C $b rev-parse $check.src) != (git-out -C $b rev-parse $row.src) {
         error make {msg: $"skip check: ($row.id) ($row.branch): josh-filter gives another tip"}
       }
@@ -334,23 +469,36 @@ def filter-rows [state: path, rows: list] {
     if not $skip { $run = $run | append $row }
     $out = $out | append {src: $row.src, filter: $row.filter, from: $tip}
   }
-  let procs = filter-batch $b $run
+  let procs = filter-batch $state $run
   $out | to nuon | save --force $"($file).tmp"
   mv --force $"($file).tmp" $file
   {runs: ($run | length), procs: $procs}
 }
 
+# The layer refs of a mirror as {ref, oid}.
+def mirror-refs [mirror: path] {
+  ^git -C $mirror for-each-ref '--format=%(refname) %(objectname)' refs/heads/layer | lines | parse "{ref} {oid}"
+}
+
 # Fetch the upstream, filter each mirrored branch for each layer that an
 # audience may read, and push the filtered refs to each mirror. Refs of a
 # mirror that are no longer planned (layer left the allowlist, branch
-# deleted) are deleted. `skip`: "<mirror>\t<ref>" whose own push is in
-# progress (its receive-pack sets the ref). Call it with the lock held. It
-# is safe to run again after a kill at any point: every step sets refs to
-# the values it computes from the upstream.
-def refresh [state: path, --skip: string = ""] {
+# deleted) are deleted. Call it with the refresh lock held (see
+# `request-refresh`); push-backs run meanwhile. It is safe to run again
+# after a kill at any point: every step sets refs to the values it
+# computes from the upstream.
+#
+# Two rules keep it safe next to push-backs. (1) It does not touch a ref
+# with an inflight marker: that push's receive-pack sets the ref, and
+# then asks for a refresh. (2) Each mirror push is a compare-and-swap
+# against the mirror refs read before the fetch: a ref that a push set
+# meanwhile is newer than this refresh, so it is left as is (that push
+# asks for a refresh of its own).
+def refresh [state: path] {
   let cfg = config $state
   let b = builder $state
   let t0 = date now
+  let seen = $cfg.audiences | each {|a| {mirror: $a.mirror, refs: (mirror-refs $a.mirror)} }
   fetch-upstream $state $cfg
   let t1 = date now
   let rows = plan $state $cfg $cfg.audiences
@@ -361,15 +509,30 @@ def refresh [state: path, --skip: string = ""] {
   for r in (^git -C $b for-each-ref '--format=%(refname)' refs/filtered | lines | where $it not-in $srcs) {
     ^git -C $b update-ref -d $r
   }
+  delay-point $state refresh-before-push
   let t3 = date now
+  let busy = inflight $state
   for a in $cfg.audiences {
+    let old = $seen | where mirror == $a.mirror | get 0?.refs | default []
+    let lease = {|dst| $"--force-with-lease=($dst):($old | where ref == $dst | get 0?.oid | default '')" }
     let mine = $rows | where audience == $a.name
-    let push = $mine | where {|r| $"($a.mirror)\t($r.dst)" != $skip } | each {|r| $"+($r.src):($r.dst)" }
     let dsts = $mine | each { get dst }
-    let gone = ^git -C $a.mirror for-each-ref '--format=%(refname)' refs/heads/layer | lines | where $it not-in $dsts
-    let specs = $push ++ ($gone | each {|r| $":($r)" })
-    if ($specs | is-not-empty) {
-      with-env {LAYER_MIRROR_REFRESH: "1"} { ^git -C $b push -q $a.mirror ...$specs }
+    let gone = mirror-refs $a.mirror | get ref | where $it not-in $dsts
+    let push = $mine | each {|r| {src: $r.src, dst: $r.dst} } | append ($gone | each {|g| {src: "", dst: $g} }) | where {|r| $"($a.mirror)\t($r.dst)" not-in $busy }
+    if ($push | is-not-empty) {
+      let args = ($push | each {|r| do $lease $r.dst }) ++ ($push | each {|r| $"($r.src):($r.dst)" })
+      let p = with-env {LAYER_MIRROR_REFRESH: "1"} { ^git -C $b push --porcelain $a.mirror ...$args | complete }
+      if $p.exit_code != 0 {
+        # A rejected ref that a push changed since the read is a race that
+        # this refresh loses on purpose; any other rejection is an error.
+        let now = mirror-refs $a.mirror
+        let failed = $p.stdout | lines | where ($it starts-with "!") | each {|l| $l | split row "\t" | get 1 | split row ":" | last }
+        let real = $failed | where {|d| ($now | where ref == $d | get 0?.oid) == ($old | where ref == $d | get 0?.oid) }
+        if ($failed | is-empty) or ($real | is-not-empty) {
+          error make {msg: $"push to ($a.mirror) failed: ($p.stderr | str trim) ($real | str join ', ')"}
+        }
+        print -e $"mirror: refresh: ($failed | length) ref\(s\) of ($a.name) changed by a push meanwhile; left as is"
+      }
     }
     # A ref whose branch the upstream deleted needs no gc: its objects
     # were readable. Any other gone ref (a layer left the allowlist) does.
@@ -425,16 +588,19 @@ def "main build" [
     touch ($out | path join $MARK)
   }
   let script = $env.CURRENT_FILE
-  let hook = $"#!/bin/sh\nexec '($nu.current-exe)' --stdin '($script)' pre-receive '($state)' '($audience)'\n"
-  $hook | save --force ($out | path join hooks pre-receive)
-  chmod +x ($out | path join hooks pre-receive)
+  for h in [[name, cmd]; [pre-receive $"pre-receive '($state)' '($audience)'"] [post-receive $"mirror-post-receive '($state)'"]] {
+    $"#!/bin/sh\nexec '($nu.current-exe)' --stdin '($script)' ($h.cmd)\n" | save --force ($out | path join hooks $h.name)
+    chmod +x ($out | path join hooks $h.name)
+  }
   let entry = {name: $audience, readers: $readers, mirror: $out}
-  with-lock $state {
+  with-lock (refresh-lock $state) {
     let cfg = config $state
     let cfg = if $branches == null { $cfg } else { $cfg | upsert branches ($branches | split row "," | str trim | compact --empty) }
-    $cfg | update audiences ($cfg.audiences | where name != $audience | append $entry) | save --force ($state | path join config.nuon)
-    refresh $state
+    let file = $state | path join config.nuon
+    $cfg | update audiences ($cfg.audiences | where name != $audience | append $entry) | to nuon | save --force $"($file).tmp"
+    mv --force $"($file).tmp" $file
   }
+  request-refresh $state
   let refs = ^git -C $out for-each-ref '--format=%(refname)' refs/heads/layer | lines
   let head = $refs | where ($it | str ends-with "/main") | append $refs
   if ($head | is-not-empty) {
@@ -447,38 +613,61 @@ def "main build" [
 def "main refresh" [
   --state: path # State directory
 ] {
-  let state = $state | path expand
-  with-lock $state { refresh $state }
+  request-refresh ($state | path expand)
+}
+
+# Run `body` with the lock of each branch held, taken in sorted order.
+def with-branch-locks [state: path, bs: list, body: closure] {
+  if ($bs | is-empty) { return (do $body) }
+  with-lock (branch-lock $state ($bs | first)) { with-branch-locks $state ($bs | skip 1) $body }
 }
 
 # Pack the loose objects of each mirror and of the builder. A mirror loses
 # its unreachable objects at once (`--prune=now`): a mirror must hold no
-# object that its refs do not reach. Runs under the lock, so no push-back
-# writes meanwhile. Returns the object counts before and after.
+# object that its refs do not reach. Runs under the refresh lock and the
+# lock of each branch, so no refresh or push-back writes meanwhile.
+# Returns the object counts before and after.
 def "main gc" [
   --state: path # State directory
 ] {
   let state = $state | path expand
   let count = {|dir| ^git -C $dir count-objects -v | lines | parse "{k}: {v}" | transpose -rd | select count in-pack }
-  with-lock $state {
+  with-lock (refresh-lock $state) {
     let cfg = config $state
-    let repos = $cfg.audiences | each {|a| {name: $a.name, dir: $a.mirror, prune: "now"} } | append {name: builder, dir: (builder $state), prune: "2.weeks.ago"}
-    $repos | each {|r|
-      let before = do $count $r.dir
-      if $r.prune == now { ^git -C $r.dir reflog expire --expire=now --all }
-      ^git -C $r.dir gc -q $"--prune=($r.prune)"
-      let after = do $count $r.dir
-      {repo: $r.name, loose_before: $before.count, packed_before: $before.in-pack, loose_after: $after.count, packed_after: $after.in-pack}
+    let bs = branches $state | append (upstream-branches $cfg) | uniq | sort
+    with-branch-locks $state $bs {
+      let repos = $cfg.audiences | each {|a| {name: $a.name, dir: $a.mirror, prune: "now"} } | append {name: builder, dir: (builder $state), prune: "2.weeks.ago"}
+      $repos | each {|r|
+        let before = do $count $r.dir
+        if $r.prune == now { ^git -C $r.dir reflog expire --expire=now --all }
+        ^git -C $r.dir gc -q $"--prune=($r.prune)"
+        let after = do $count $r.dir
+        {repo: $r.name, loose_before: $before.count, packed_before: $before.in-pack, loose_after: $after.count, packed_after: $after.in-pack}
+      }
     }
   }
 }
 
 # Upstream post-receive hook: refresh all mirrors after a direct push. A
-# push-back refreshes itself.
+# push-back asks for its refresh in the mirror's post-receive.
 def "main post-receive" [state: path] {
   if ($env.LAYER_MIRROR_PUSHBACK? | is-not-empty) { return }
   hide-env --ignore-errors ...$QUARANTINE
-  with-lock $state { refresh $state }
+  request-refresh $state
+}
+
+# Mirror post-receive hook: receive-pack has set the pushed refs. Drop
+# their inflight markers and refresh the other refs of all mirrors. The
+# client waits for it, so all mirrors are fresh when its push returns.
+def "main mirror-post-receive" [state: path] {
+  let input = $in
+  if ($env.LAYER_MIRROR_REFRESH? | is-not-empty) { return }
+  let mirror = $env.PWD
+  hide-env --ignore-errors ...$QUARANTINE
+  for line in ($input | lines | where ($it | is-not-empty)) {
+    inflight-remove $state $mirror ($line | split row " " | get 2)
+  }
+  request-refresh $state
 }
 
 # Mirror pre-receive hook: map each pushed layer ref back onto the upstream
@@ -492,49 +681,98 @@ def "main pre-receive" [state: path, audience: string] {
   hide-env --ignore-errors ...$QUARANTINE
   # The mirror's own auth: git-http (or the host) sets REMOTE_USER.
   let user = $env.REMOTE_USER? | default ""
+  let cmds = $input | lines | where ($it | is-not-empty) | each { split row " " }
   mut errors = []
-  for line in ($input | lines | where ($it | is-not-empty)) {
-    let p = $line | split row " "
-    let e = with-lock $state { push-back $state $audience $mirror $user $quarantine $p.0 $p.1 $p.2 }
-    $errors = $errors ++ $e
+  mut refresh = false
+  for p in $cmds {
+    let r = push-back $state $audience $mirror $user $quarantine $p.0 $p.1 $p.2
+    $errors = $errors ++ $r.errors
+    $refresh = $refresh or $r.refresh
   }
   for e in $errors { print -e $"mirror: ($e)" }
-  if ($errors | is-not-empty) { exit 1 }
+  if ($errors | is-not-empty) {
+    # Git sets no ref and runs no post-receive. A ref of this push that
+    # reached the upstream comes from the refresh.
+    for p in $cmds { inflight-remove $state $mirror $p.2 }
+    if $refresh { request-refresh $state }
+    exit 1
+  }
 }
 
 def is-ancestor [b: path, a: string, c: string] {
   (^git -C $b merge-base --is-ancestor $a $c | complete).exit_code == 0
 }
 
+# Upstream branches that the mirrors carry.
+def upstream-branches [cfg: record] {
+  let res = branch-patterns $cfg | each {|p| pattern-regex $p }
+  ^git ls-remote --heads $cfg.upstream | lines | parse "{oid}\t{ref}" | get ref | str replace "refs/heads/" "" | where {|br| $res | any {|x| $br =~ $x } }
+}
+
 # Map one pushed filtered commit back onto its upstream branch and push it
-# there with the pusher's identity. Returns the refusal messages (none:
-# accepted). Messages name no hidden path.
+# there with the pusher's identity. Returns {errors, refresh}: the refusal
+# messages (none: accepted), and whether the mirrors need a refresh now.
+# Messages name no hidden path.
+#
+# Push-backs to different upstream branches run at the same time: each
+# holds the lock of its branch only, and works on private builder refs
+# (`refs/pushback/<branch>/`). The refresh runs later, outside the lock
+# (`mirror-post-receive`).
+def push-back [state: path, audience: string, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string] {
+  if $new == $ZERO {
+    return {errors: [$"($ref): delete refused: a mirror ref cannot delete an upstream branch, which holds other layers too"], refresh: false}
+  }
+  let cfg = config $state
+  let a = $cfg.audiences | where name == $audience | first
+  let prefix = "refs/heads/layer/"
+  # The branch is the end of the ref: `layer/<layer id>/<branch>`. Both may
+  # hold `/`, so each upstream branch that ends the ref is a candidate.
+  let cands = if ($ref | str starts-with $prefix) {
+    let rest = $ref | str substring ($prefix | str length)..
+    upstream-branches $cfg | where {|br| $rest | str ends-with $"/($br)" } | each {|br| {branch: $br, id: ($rest | str substring 0..(-2 - ($br | str length)))} }
+  } else { [] }
+  for c in $cands {
+    let r = with-lock (branch-lock $state $c.branch) {
+      let t0 = date now
+      let r = push-back-branch $state $cfg $a $mirror $user $quarantine $old $new $ref $c.branch $c.id
+      trace $state $c.branch $t0
+      $r
+    }
+    if $r != null { return $r }
+  }
+  {errors: [$"($ref): not a layer ref of this mirror \(the upstream must have the branch, and the audience must read the layer\)"], refresh: false}
+}
+
+# The push-back of one ref to one upstream branch, with the lock of that
+# branch held. Null if the audience may not read layer `id` there.
 #
 # Idempotent, keyed by the pushed commit: if a killed push-back already
 # moved the upstream, the filtered tip is the pushed commit (or an
 # ancestor of a new push), and the push-back only refreshes the mirrors.
-def push-back [state: path, audience: string, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string] {
-  let cfg = config $state
-  let a = $cfg.audiences | where name == $audience | first
+def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string, branch: string, id: string] {
   let b = builder $state
-  if $new == $ZERO {
-    return [$"($ref): delete refused: a mirror ref cannot delete an upstream branch, which holds other layers too"]
-  }
-  fetch-upstream $state $cfg
-  let row = plan $state $cfg [$a] | where dst == $ref
-  if ($row | is-empty) {
-    return [$"($ref): not a layer ref of this mirror \(the upstream must have the branch, and the audience must read the layer\)"]
-  }
-  let row = $row | first
-  filter-layer $b $row
+  let w = $"refs/pushback/(enc $branch)"
+  let base = $"($w)/base"
+  let main_ref = if $branch == main { $base } else { $"($w)/main" }
+  let specs = [$"+refs/heads/($branch):($base)"] ++ (if $branch == main { [] } else { [$"+refs/heads/main:($main_ref)"] })
+  let f = ^git -C $b fetch -q --no-write-fetch-head --no-auto-gc $cfg.upstream ...$specs | complete
+  if $f.exit_code != 0 { return null }
+  # As in `plan`: a layer on another branch must also be readable on main.
+  let on_main = acl $state $a.readers $main_ref
+  let layers = if $branch == main { $on_main } else { acl $state $a.readers $base | where id in ($on_main | get id) }
+  let layer = $layers | where id == $id
+  if ($layer | is-empty) { return null }
+  let row = {id: $id, filter: $layer.0.filter, branch: $branch, input: $base, src: $"($w)/filtered"}
+  ^git -C $b update-ref -d $row.src
+  filter-layer $state $row
   let tip = git-out -C $b rev-parse $row.src
   if $tip == $new {
     print -e $"mirror: ($ref): the upstream already has this commit \(an earlier push-back stopped before the end\)"
-    refresh $state --skip $"($mirror)\t($ref)"
-    return []
+    inflight-add $state $mirror $ref
+    return {errors: [], refresh: false}
   }
   # The pushed objects are in the quarantine of this push.
-  with-env $quarantine { ^git push -q --force $b $"($new):refs/pushback/new" }
+  with-env $quarantine { ^git push -q --force $b $"($new):($w)/new" }
   if not (is-ancestor $b $tip $new) {
     let why = if $tip == $old {
       "not a fast-forward"
@@ -543,43 +781,34 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
     } else {
       "the mirror was behind the upstream; fetch, rebase and push again"
     }
-    if $tip != $old { refresh $state }
-    return [$"($ref): ($why)"]
+    return {errors: [$"($ref): ($why)"], refresh: ($tip != $old)}
   }
   ^git -C $b update-ref $row.src $new
-  let undo = {||
-    ^git -C $b update-ref $row.src $tip
-    fetch-upstream $state $cfg
-  }
-  let r = do { cd $b; ^josh-filter --reverse --check-roundtrip $row.filter $"refs/heads/($row.branch)" --update $row.src } | complete
+  let r = josh $state --reverse --check-roundtrip $row.filter $row.input --update $row.src
   # josh-filter prints "Roundtrip failed" and exits 0 when the reverse
   # does not map back to the pushed commit: a change outside the filter.
   if $r.exit_code != 0 or ($r.stdout | str trim) !~ '^[0-9a-f]{40}$' {
-    do $undo
     let why = if ($r.stdout =~ "Roundtrip failed") {
       $"the push changes paths outside the filter of layer ($row.id)"
     } else {
       $"josh-filter --reverse failed: ($r.stderr | lines | first 1 | str join)"
     }
-    return [$"($ref): ($why)"]
+    return {errors: [$"($ref): ($why)"], refresh: false}
   }
   let users = open ($state | path join users.tsv)
   let owners = $users | where user == $user | get owners.0? | default ""
   let env_id = {LAYER_READERS: $a.readers, LAYER_OWNERS: $owners, LAYER_MIRROR_PUSHBACK: "1"}
-  let spec = $"refs/heads/($row.branch):refs/heads/($row.branch)"
-  let p = with-env $env_id { ^git -C $b push $cfg.upstream $spec | complete }
+  # From here a refresh can see the new upstream tip: it must leave the
+  # mirror ref to this push's receive-pack.
+  inflight-add $state $mirror $ref
+  let p = with-env $env_id { ^git -C $b push $cfg.upstream $"($base):refs/heads/($branch)" | complete }
   $p.stderr | lines | where ($it | str starts-with "remote:") | each { print -e ($in | str replace "remote: " "upstream: ") } | ignore
   if $p.exit_code != 0 {
-    do $undo
-    return [$"($ref): the upstream refused the push"]
+    inflight-remove $state $mirror $ref
+    return {errors: [$"($ref): the upstream refused the push"], refresh: false}
   }
   pause-point $state after-upstream-push
-  refresh $state --skip $"($mirror)\t($ref)"
-  let tip = git-out -C $b rev-parse $row.src
-  if $tip != $new {
-    print -e $"mirror: ($ref): the upstream filtered tip ($tip) differs from the pushed commit"
-  }
-  []
+  {errors: [], refresh: false}
 }
 
 def main [] {

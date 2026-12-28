@@ -1,7 +1,8 @@
 #!/usr/bin/env nu
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
-# loop, the refresh of the other mirrors, a killed push-back and stale
-# locks (K1-K4), release branches (B1-B4) and gc (GC1). Tools: `mise install`
+# loop, the refresh of the other mirrors, concurrent pushes (C1-C4), a
+# killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
+# (GC1) and a throughput run (T1, `--bench`). Tools: `mise install`
 # (josh-filter), `cargo build --release` (layer, example git-http).
 #
 # Upstream: a bare fixture repo on disk with `layer hook pre-receive` and
@@ -97,6 +98,8 @@ def main [
   --port: int = 8901 # git-http port for the mirrors
   --bin: path # Directory with layer and examples/git-http. Default: target/release
   --loop: int = 30 # Pushes in the loop case
+  --only: string # Case groups to run, comma separated: G,L,C,K,B,GC,A (default: all)
+  --bench: int = 0 # T1: pushes to two branches in parallel (0: skip)
 ] {
   let root = $env.FILE_PWD | path dirname
   let work = $work | default ($root | path join .work audience-mirror-e2e) | path expand
@@ -156,7 +159,8 @@ def main [
   let base = $"127.0.0.1:($port)"
   let res = try {
     wait-for $"http://bob:x@($base)/vault.git"
-    cases $work $base $mono $state $pub $vlt $loop
+    let groups = if $only == null { [G L C K B GC A] } else { $only | split row "," | str trim }
+    cases $work $base $mono $state $pub $vlt $loop $groups $bench
   } catch {|e|
     stop $job $work
     print -e $e.rendered
@@ -174,18 +178,41 @@ def stop [job: int, work: path] {
   ps --long | where name == git-http and ($it.command | str contains $work) | each {|p| kill $p.pid } | ignore
 }
 
-def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: path, n: int] {
+def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: path, n: int, groups: list, bench: int] {
   let alice = $"http://alice:x@($base)/public.git"
   let carol = $"http://carol:x@($base)/public.git"
-  let bob = $"http://bob:x@($base)/vault.git"
   mut results = []
 
+  # Clones of alice (platform), carol (core) and a reader of the upstream.
+  let clone = $work | path join alice
+  ^git clone -q -b layer/platform/main $alice $clone
+  let cc = $work | path join carol
+  ^git clone -q -b layer/core/main $carol $cc
+  let rd = $work | path join reader
+  ^git clone -q $mono $rd
+
+  if G in $groups { $results = $results | append (core-cases $work $base $mono $pub $vlt $clone $cc $rd) }
+  if L in $groups { $results = $results | append (loop-case $mono $pub $clone $n) }
+  if C in $groups { $results = $results | append (concurrency-cases $work $alice $mono $state $pub $vlt $clone $cc $rd) }
+  if $bench > 0 { $results = $results | append (bench-case $work $alice $mono $state $pub $vlt $rd $bench) }
+  if K in $groups {
+    $results = $results | append (kill-cases $work $mono $state $pub $vlt $clone)
+    $results = $results | append (lock-cases $work $mono $state $pub $vlt $clone)
+  }
+  if B in $groups { $results = $results | append (branch-cases $work $mono $state $pub $vlt $clone $rd) }
+  if GC in $groups { $results = $results | append (gc-case $work $base $mono $state $pub $vlt) }
+  if A in $groups { $results = $results | append (final-cases $mono $state $pub $vlt $clone $cc) }
+  $results
+}
+
+def core-cases [work: path, base: string, mono: path, pub: path, vlt: path, clone: path, cc: path, rd: path] {
+  let alice = $"http://alice:x@($base)/public.git"
+  let bob = $"http://bob:x@($base)/vault.git"
+  mut results = []
   let h = hidden $mono
   print $"\nhidden objects in the upstream: vault ($h.vault | length), commits ($h.commits | length), root trees ($h.roots | length)"
 
   title "G1' alice clones platform from the public mirror; whole store check"
-  let clone = $work | path join alice
-  ^git clone -q -b layer/platform/main $alice $clone
   let rows = [
     ({repo: "public.git (server store)"} | merge (store $pub $h))
     ({repo: "alice clone"} | merge (store $clone $h))
@@ -270,9 +297,8 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   let same = (git-out -C $mono rev-parse main) == $main_before and (git-out -C $pub rev-parse layer/platform/main) == $mref
   ^git reset -q --hard origin/layer/platform/main
   print "  carol (@core-team) makes the same edit:"
-  let cc = $work | path join carol
-  ^git clone -q -b layer/core/main $carol $cc
   cd $cc
+  ^git pull -q --ff-only
   write core/LICENSE 'license by carol'
   let r = push layer/core/main "core: license"
   let c_ok = $r.exit_code == 0 and (git-out -C $mono show main:core/LICENSE) == "license by carol"
@@ -325,9 +351,8 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   $results = $results | append {id: "G3'b reader push", result: (verdict ($r.exit_code == 0 and $landed and $pub_same))}
 
   title "G5' a reader pushes one commit over vault/ and platform/ to the upstream"
-  let rd = $work | path join reader
-  ^git clone -q $mono $rd
   cd $rd
+  ^git pull -q --ff-only
   write vault/keys.txt 'rotated keys'
   write platform/server.txt 'server for rotated keys'
   ^git add -A
@@ -340,7 +365,13 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   print-lines "  alice sees: " ($shown | str join "\n")
   let g5 = $r.exit_code == 0 and ($shown | first) =~ "rotate vault keys" and ($shown | skip 1) == [platform/server.txt]
   $results = $results | append {id: "G5'", result: (if $g5 { "PASS (known leak: message)" } else { "FAIL" })}
+  $results
+}
 
+def loop-case [mono: path, pub: path, clone: path, n: int] {
+  cd $clone
+  ^git pull -q --ff-only
+  mut results = []
   title $"L1 ($n) pushes in a row through the public mirror"
   mut times = []
   mut fails = 0
@@ -364,7 +395,11 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   print $"  push time ms: min ($times | math min | math round), median ($times | math median | math round), max ($times | math max | math round)"
   print $"  public.git: ($packs) packs, ($loose)"
   $results = $results | append {id: $"L1 ($n) pushes", result: (verdict ($fails == 0 and $up_loop == $n and $tip_ok))}
+  $results
+}
 
+def concurrency-cases [work: path, alice: string, mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path] {
+  mut results = []
   title "C1 alice (platform) and carol (core) push at the same time"
   cd $cc
   ^git pull -q --ff-only
@@ -392,11 +427,150 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   ^git fetch -q
   ^git reset -q --hard origin/layer/platform/main
 
-  $results = $results | append (kill-cases $work $mono $state $pub $vlt $clone)
-  $results = $results | append (lock-cases $work $state)
-  $results = $results | append (branch-cases $work $mono $state $pub $vlt $clone $rd)
-  $results = $results | append (gc-case $work $base $mono $state $pub $vlt)
+  let reader = {LAYER_READERS: "@vault-team", LAYER_OWNERS: ""}
+  title "C2 alice pushes to main and to release/c2 at the same time (different branches)"
+  cd $rd
+  ^git fetch -q origin
+  let r = with-env $reader { ^git push -q origin origin/main:refs/heads/release/c2 | complete }
+  let rc = $work | path join alice-c2
+  ^git clone -q -b layer/platform/release/c2 $alice $rc
+  cd $clone
+  ^git pull -q --ff-only
+  write platform/server.txt 'c2 main'
+  ^git commit -qam "platform: c2 main"
+  cd $rc
+  write platform/server.txt 'c2 release'
+  ^git commit -qam "platform: c2 release"
+  let trace = $state | path join trace.tsv
+  rm -f $trace
+  touch ($state | path join test-trace)
+  let rows = [[who, dir, ref]; [main $clone layer/platform/main] [release $rc layer/platform/release/c2]] | par-each {|p|
+    let t0 = date now
+    let r = ^git -C $p.dir push -q origin $"HEAD:($p.ref)" | complete
+    {who: $p.who, exit: $r.exit_code, ms: (((date now) - $t0) / 1ms | math round), err: ($r.stderr | lines | where ($it =~ 'mirror:') | str join " ")}
+  } | sort-by who
+  rm -f ($state | path join test-trace)
+  print ($rows | table --width 160)
+  # Hold time of each branch lock, from the push-back trace (ms since epoch).
+  let holds = if ($trace | path exists) { open --raw $trace } else { "" } | lines | split column "\t" branch start end | update start { into int } | update end { into int }
+  print ($holds | update start {|h| $h.start - ($holds.start | math min) } | update end {|h| $h.end - ($holds.start | math min) } | table --width 160)
+  let m = $holds | where branch == main
+  let rel = $holds | where branch == release/c2
+  let overlap = if ($m | is-empty) or ($rel | is-empty) { 0 } else { ([$m.0.end $rel.0.end] | math min) - ([$m.0.start $rel.0.start] | math max) }
+  let landed = (count-subject $mono main "platform: c2 main") == 1 and (count-subject $mono release/c2 "platform: c2 release") == 1
+  let tips = tips-ok $state [$pub $vlt]
+  print $"  branch lock holds overlap: ($overlap) ms; both landed: ($landed); mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
+  let ok = $r.exit_code == 0 and ($rows | all {|x| $x.exit == 0 }) and $landed and $overlap > 0 and $tips and not (lock-left $state)
+  $results = $results | append {id: "C2 two branches", result: $"(verdict $ok) \(overlap ($overlap) ms\)"}
+  cd $rd
+  let r = with-env $reader { ^git push -q origin :release/c2 | complete }
+  if $r.exit_code != 0 { error make {msg: "C2: cannot delete release/c2"} }
+  # The deleted branch leaves readable, unreachable objects (as B4); gc
+  # removes them, so later store checks stay strict.
+  ^nu ($env.FILE_PWD | path join audience-mirror.nu) gc --state $state | ignore
 
+  title "C3 two clones push the same layer of the same branch at the same time"
+  let a2 = $work | path join alice2
+  ^git clone -q -b layer/platform/main $alice $a2
+  cd $clone
+  ^git pull -q --ff-only
+  write platform/c3-a.txt 'c3 a'
+  ^git add -A
+  ^git commit -qm "platform: c3 a"
+  cd $a2
+  write platform/c3-b.txt 'c3 b'
+  ^git add -A
+  ^git commit -qm "platform: c3 b"
+  let rows = [[who, dir]; [a $clone] [b $a2]] | par-each {|p|
+    let r = ^git -C $p.dir push -q origin HEAD:layer/platform/main | complete
+    {who: $p.who, dir: $p.dir, exit: $r.exit_code, refusal: ($r.stderr | lines | where ($it =~ 'mirror:') | str join " " | str replace -r '.*mirror: ' '')}
+  } | sort-by who
+  print ($rows | reject dir | table --width 160)
+  # One lands. The other lands too, or is refused as behind; then it
+  # rebases and pushes again. No commit is lost or doubled.
+  let one = ($rows | where exit == 0 | length) >= 1 and ($rows | all {|x| $x.exit == 0 or ($x.refusal =~ "behind") })
+  mut retry = 0
+  for x in ($rows | where exit != 0) {
+    cd $x.dir
+    ^git pull -q --rebase
+    let r = ^git push -q origin HEAD:layer/platform/main | complete
+    print $"  ($x.who) rebases and pushes again: exit ($r.exit_code)"
+    $retry = $retry + $r.exit_code
+  }
+  let once = (count-subject $mono main "platform: c3 a") == 1 and (count-subject $mono main "platform: c3 b") == 1
+  let tips = tips-ok $state [$pub $vlt]
+  print $"  each commit once on upstream main: ($once); mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
+  $results = $results | append {id: "C3 same branch", result: (verdict ($one and $retry == 0 and $once and $tips and not (lock-left $state)))}
+
+  title "C4 alice pushes while a refresh runs"
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let log = $work | path join c4-refresh.nuon
+  rm -f ($state | path join test-delayed) $log
+  "refresh-before-push 4" | save --force ($state | path join test-delay)
+  job spawn { ^nu $script refresh --state $state | complete | to nuon | save --force $log } | ignore
+  wait-file ($state | path join test-delayed)
+  cd $clone
+  ^git pull -q --ff-only
+  write platform/server.txt 'c4'
+  ^git commit -qam "platform: c4"
+  let t0 = date now
+  let p = ^git push origin HEAD:layer/platform/main | complete
+  let ms = ((date now) - $t0) / 1ms | math round
+  wait-file $log
+  let rf = open $log
+  print-lines "  refresh: " ($rf.stderr | str trim)
+  print $"  push: exit ($p.exit_code) in ($ms) ms; refresh: exit ($rf.exit_code)"
+  # A fresh build from the same upstream gives the same mirror refs.
+  let fresh = $work | path join c4-fresh
+  mkdir $fresh
+  ^nu $script build public --readers "" --upstream $mono --state ($fresh | path join state) --out ($fresh | path join public.git) | ignore
+  ^nu $script build vault --readers "@vault-team" --upstream $mono --state ($fresh | path join state) --out ($fresh | path join vault.git) | ignore
+  let refs = {|m| ^git -C $m for-each-ref '--format=%(refname) %(objectname)' refs/heads/layer | lines }
+  let same = (do $refs $pub) == (do $refs ($fresh | path join public.git)) and (do $refs $vlt) == (do $refs ($fresh | path join vault.git))
+  let landed = (count-subject $mono main "platform: c4") == 1
+  print $"  landed: ($landed); mirror refs = fresh build: ($same); lock left: (lock-left $state)"
+  $results = $results | append {id: "C4 push during refresh", result: (verdict ($p.exit_code == 0 and $rf.exit_code == 0 and $landed and $same and not (lock-left $state)))}
+  $results
+}
+
+# T1: `n` pushes of one layer, half to main and half to release/t1, from
+# two clones in parallel. Each clone pushes in a row.
+def bench-case [work: path, alice: string, mono: path, state: path, pub: path, vlt: path, rd: path, n: int] {
+  let reader = {LAYER_READERS: "@vault-team", LAYER_OWNERS: ""}
+  title $"T1 throughput: ($n) pushes, two branches in parallel"
+  cd $rd
+  ^git fetch -q origin
+  with-env $reader { ^git push -q origin origin/main:refs/heads/release/t1 }
+  let k = $n // 2
+  let dirs = [[who, branch, dir]; [main main ($work | path join t1-main)] [rel release/t1 ($work | path join t1-rel)]]
+  for d in $dirs { ^git clone -q -b $"layer/platform/($d.branch)" $alice $d.dir }
+  let t0 = date now
+  let rows = $dirs | par-each {|d|
+    cd $d.dir
+    mut times = []
+    mut fails = 0
+    for i in 1..$k {
+      write platform/t1.txt $"t1 ($d.who) ($i)"
+      ^git add platform/t1.txt
+      ^git commit -qm $"t1 ($d.who) ($i)"
+      let s = date now
+      let r = ^git push -q origin $"HEAD:layer/platform/($d.branch)" | complete
+      $times = $times | append (((date now) - $s) / 1ms)
+      if $r.exit_code != 0 { $fails += 1; print-lines $"  ($d.who) ($i): " $r.stderr }
+    }
+    let landed = ^git -C $mono log --format=%s $d.branch | lines | where ($it | str starts-with $"t1 ($d.who) ") | length
+    {who: $d.who, fails: $fails, landed: $landed, median_ms: ($times | math median | math round), max_ms: ($times | math max | math round)}
+  }
+  let wall = ((date now) - $t0) / 1sec
+  print ($rows | table --width 160)
+  print $"  ($k * 2) pushes in ($wall | math round --precision 1) s: (($k * 2) / $wall | math round --precision 2) pushes/s"
+  with-env $reader { ^git push -q origin :release/t1 }
+  let ok = ($rows | all {|r| $r.fails == 0 and $r.landed == $k }) and (tips-ok $state [$pub $vlt])
+  {id: $"T1 ($k * 2) pushes", result: $"(verdict $ok) \(($wall | math round --precision 1) s\)"}
+}
+
+def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc: path] {
+  mut results = []
   title "G1' again: whole stores after all pushes"
   let h = hidden $mono
   print $"  hidden objects now: vault ($h.vault | length), commits ($h.commits | length), root trees ($h.roots | length)"
@@ -429,7 +603,14 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   $results
 }
 
-def lock-left [state: path] { ($state | path join lock | path type) != null }
+
+# Any lock (a branch lock, the refresh lock, the josh lock) left in the state.
+def lock-left [state: path] {
+  let dir = $state | path join locks
+  ($dir | path exists) and (ls -a $dir | is-not-empty)
+}
+
+def lock-path [state: path, name: string] { $state | path join locks $name }
 
 # Each layer ref of each mirror equals its filtered tip in the builder,
 # and each mirror has at least one ref.
@@ -467,7 +648,7 @@ def killed-push [work: path, state: path, dir: path, ref: string, tag: string] {
   wait-file $log
   sleep 200ms
   let r = open $log
-  let lock = ^readlink ($state | path join lock) | complete | get stdout | str trim
+  let lock = ^readlink (lock-path $state "branch.main") | complete | get stdout | str trim
   {exit: $r.exit_code, pid: $pid, lock: $lock}
 }
 
@@ -518,18 +699,27 @@ def kill-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
   $results
 }
 
-def lock-cases [work: path, state: path] {
+def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone: path] {
   let script = $env.FILE_PWD | path join audience-mirror.nu
-  let lock = $state | path join lock
+  let lock = lock-path $state refresh
   mut results = []
 
-  title "K3 a lock from another host, older than the timeout"
+  title "K3 locks from another host, older than the timeout: the refresh lock, then the lock of main"
   let old = (date now | format date "%s" | into int) - 3600
   ^ln -s $"pid=1;start=x;host=elsewhere.invalid;since=($old)" $lock
   let r = ^nu $script refresh --state $state | complete
-  print-lines "  " ($r.stderr | str trim)
-  let ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(held for") and not (lock-left $state)
-  $results = $results | append {id: "K3 old foreign lock", result: (verdict $ok)}
+  print-lines "  refresh: " ($r.stderr | str trim)
+  let refresh_ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(held for") and not (lock-left $state)
+  ^ln -s $"pid=1;start=x;host=elsewhere.invalid;since=($old)" (lock-path $state "branch.main")
+  cd $clone
+  ^git pull -q --ff-only
+  write platform/server.txt 'k3'
+  ^git commit -qam "platform: k3"
+  let r = ^git push origin HEAD:layer/platform/main | complete
+  print-lines "  push: " ($r.stderr | lines | where ($it =~ 'mirror:|->') | str join "\n")
+  let push_ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(held for") and (count-subject $mono main "platform: k3") == 1 and (tips-ok $state [$pub $vlt]) and not (lock-left $state)
+  print $"  refresh took over: ($refresh_ok); push took over and landed: ($push_ok)"
+  $results = $results | append {id: "K3 old foreign locks", result: (verdict ($refresh_ok and $push_ok))}
 
   title "K4 a live holder on this host, past a 2 s timeout"
   let start = ^ps -o lstart= -p $nu.pid | str trim
