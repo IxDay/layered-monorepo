@@ -322,3 +322,29 @@ refresh after it. Both run in the same script run.
 First build of a mirror of all layers: 6.1 s to 1.7 s at 100k, 34.0 s
 to 11.6 s at 1M. After each commit, the mirror refs of `full` (no skip,
 one process per layer), `serial` and `all` are equal.
+
+## Audience mirror push throughput, 2026-12-28
+
+`mise run audience-mirror-bench` (`scripts/audience-mirror-bench.nu`)
+times parallel pushes through the mirror per audience
+(`docs/secret-layers.md` §8.4, T1 at 1M files). Repo: `fixtures/gen-large.nu
+--files 1000000 --layers 200 --seed 1`. Audiences `pub` (1 layer) and
+`all` (200 layers). 8 pushes of `group0/l0`, one client per upstream
+branch, the clients in parallel. "Before": one lock for all push-backs,
+refresh inside the lock. "After": one lock per upstream branch, refresh
+after the lock. Old and new ran as interleaved pairs, one run at a time,
+at a 1-minute load average of 7.4-8.8 at the start (another session
+shared the machine).
+
+| Branches | Wall time before | Wall time after | Pushes/s before | Pushes/s after | Gain |
+|---|---|---|---|---|---|
+| 2 | 64.5 s; 80.0 s | 48.3 s; 39.7 s | 0.12; 0.10 | 0.17; 0.20 | 1.3x; 2.0x |
+| 4 | 94.9 s; 86.1 s | 43.4 s; 50.1 s (*) | 0.08; 0.09 | 0.18; 0.16 | 2.2x; 1.7x |
+
+(*) Maximum load 12.6 against 7.9 for its pair: a lower bound.
+
+A push-back alone costs about 6-7 s, a refresh 2-5 s (it grows with the
+number of mirrored branches). One refresh runs at a time, so the gain
+stays at 1.3-2.2x and does not grow with the branch count. Same output:
+after each run, the mirror refs equal a fresh build from the same
+upstream (8 of 8 runs).

@@ -77,6 +77,11 @@ description = "Mirror refresh and push-back timings (docs/secret-layers.md §8.7
 depends = ["release"]
 run = "nu scripts/audience-mirror-scale.nu"
 
+[tasks.audience-mirror-bench]
+description = "Mirror push throughput on a generated repo (docs/secret-layers.md §8.4, T1 at scale): <repo> --work DIR [--script PATH] [--branches N] [--pushes N] [--solo N]"
+depends = ["release"]
+run = "nu scripts/audience-mirror-bench.nu"
+
 [tasks.jj-scale]
 description = "jj-layer timings on a generated repo (docs/jj.md §7): [--files N] [--layers N] [--layer L] [--switch N,N] [--fsmonitor] [--clone-from] [--first-checkout 1,4,8] [--checkout-only] [--keep]"
 depends = ["release"]

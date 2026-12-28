@@ -711,6 +711,7 @@ nu scripts/audience-mirror-e2e.nu .work.noindex/mirror-e2e --port 8901 --bin tar
 nu scripts/audience-mirror-e2e.nu .work.noindex/mirror-t1 --port 8901 --bin target/release --only T --bench 10   # T1 only
 nu scripts/audience-mirror.nu gc --state <dir>
 nu scripts/audience-mirror-scale.nu --files 100000 --layers 50   # §8.7
+nu scripts/audience-mirror-bench.nu <gen-large repo> --work <dir> --branches 4 [--script <old audience-mirror.nu>]   # §8.4, T1 at 1M
 ```
 
 ### 8.3 Cost
@@ -804,10 +805,76 @@ one, two runs each:
 Gain: about 1.5x with two branches. The limit is the refresh: one runs
 at a time (about 0.5 s on the fixture), and a push waits for a refresh
 that starts after its request. On the fixture, the push-back under the
-branch lock (about 0.6-0.8 s) costs about as much as the refresh. At 1M
-files a push-back costs 23-26 s and a refresh 2-3 s (§8.7, §8.8), so the
-gain there should come close to the number of branches that receive
-pushes; not measured.
+branch lock (about 0.6-0.8 s) costs about as much as the refresh.
+
+**T1 at 1M files (2026-12-28).** `scripts/audience-mirror-bench.nu`
+(`mise run audience-mirror-bench`) on a repo from `fixtures/gen-large.nu
+--files 1000000 --layers 200 --seed 1` (1,003,219 files). Setup as in
+§8.7: every layer outside `group0/` is secret. Two audiences: `pub`
+(readers `""`: `group0/l0` only) and `all` (readers `@secret`: 200
+layers, so 200 mirror refs per branch). The upstream has 2 or 4 branches
+(`main`, `release/b1`, ...) at the same commit. One client per branch
+clones `layer/group0/l0/<branch>` of `pub.git` and pushes a change of one
+file in `group0/l0` over the local transport (no HTTP). Each push changes
+the filtered history of all 200 layers of `all`. 8 pushes per run, the
+clients in parallel, each client in a row. Old script: `main` before the
+change (`4c077f9^`). josh-filter 26.12.4, Git 2.56.1. Old and new run as
+interleaved pairs (old-2, new-2, old-4, new-4, then again), one run at a
+time. Another session shared the machine: a run starts when the 1-minute
+load average is under 9; the start and maximum load are sampled every 5 s.
+
+| Branches | Run | Script | Load start / max | Wall time | Pushes/s | Median push | Refresh rounds | Median refresh | Median branch lock hold |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 1 | before | 8.4 / 9.8 | 64.5 s | 0.12 | 15.9 s | 8 | 2.1 s | n/a |
+| 2 | 1 | after | 8.8 / 11.2 | 48.3 s | 0.17 | 10.8 s | 8 | 2.7 s | 7.7 s |
+| 2 | 2 | before | 8.8 / 9.9 | 80.0 s | 0.10 | 20.2 s | 8 | 2.6 s | n/a |
+| 2 | 2 | after | 8.0 / 8.1 | 39.7 s | 0.20 | 9.3 s | 8 | 2.4 s | 6.3 s |
+| 4 | 1 | before | 8.7 / 12.6 | 94.9 s | 0.08 | 34.5 s | 8 | 4.1 s | n/a |
+| 4 | 1 | after | 8.8 / 11.4 | 43.4 s | 0.18 | 18.9 s | 5 | 4.9 s | 10.4 s |
+| 4 | 2 | before | 7.4 / 7.9 | 86.1 s | 0.09 | 21.9 s | 8 | 3.9 s | n/a |
+| 4 | 2 | after (*) | 7.9 / 12.6 | 50.1 s | 0.16 | 18.6 s | 5 | 6.3 s | 9.0 s |
+
+(*) The maximum loads of this pair differ by 4.7 (more than 3). The new
+script ran at the higher load, so its gain in this pair is a lower bound.
+
+Gain (wall time before / after): 1.3x and 2.0x with 2 branches; 2.2x and
+1.7x (*) with 4 branches. "Refresh" is the sum of the stages of the
+`timing:` line (fetch, `layer acl`, filter, push to the mirrors). "Branch
+lock hold" is the push-back under the lock of its branch (test hook
+`test-trace`); the old script has one lock and does not record it.
+
+Solo pushes (one push at a time, before the parallel part; median of 2):
+
+| Branches | Script | Push | Refresh in it | Push-back (difference) |
+|---|---|---|---|---|
+| 2 | before | 7.6-8.7 s | 1.9-2.1 s | about 6 s |
+| 2 | after | 8.4-9.5 s | 2.4-2.5 s | about 6-7 s |
+| 4 | before | 9.9-13.4 s | 3.5-4.0 s | about 6-9 s |
+| 4 | after | 11.2-12.1 s | 4.6-4.7 s | about 7 s |
+
+Same output: after each run, every push landed once on its branch, no
+lock was left, and the refs of `pub.git` and `all.git` equal those of a
+fresh build from the same upstream in a new state (8 of 8 runs).
+
+Findings:
+
+1. The gain does not come close to the number of branches. It is
+   1.3-2.0x with 2 branches and 1.7-2.2x with 4. Going from 2 to 4
+   branches adds little.
+2. The push-back costs about 6-7 s alone and the refresh 2-5 s, so the
+   push-back is about 2-3x the refresh, not 10x. The 12-26 s of §8.7 and
+   §8.8 was a whole push (push-back and refresh) at a higher load.
+3. The refresh grows with the number of mirrored branches: it plans,
+   filters and pushes 200 refs of `all` per branch (2.1-2.7 s with 2
+   branches, 3.9-6.3 s with 4). One refresh runs at a time, and all
+   pushes wait for one. With 4 branches, 8 pushes shared 5 rounds of
+   about 5 s: about 25-30 s of the 43-50 s wall time.
+4. Under parallel load, the branch lock hold rises from about 6-7 s
+   (solo) to 6.3-7.7 s with 2 branches and 9.0-10.4 s with 4. The josh
+   lock serializes the `josh-filter` runs of all push-backs and of the
+   refresh, and the push-backs share the CPU.
+5. What would help next: a push that returns before its refresh, or a
+   refresh that pushes only the branch that changed (§8.6 item 1).
 
 ### 8.5 Gate or mirror
 
@@ -839,7 +906,8 @@ gc are in place (K1-K4, B1-B4, GC1).
 
 1. **Lock.** Done: stale-lock takeover, kill-safe push-back (§8.2, K1-K4),
    one lock per upstream branch and the refresh after the lock (§8.2,
-   C2-C4; 1.5x throughput with two branches, §8.4 T1). A per-layer lock
+   C2-C4; 1.5x throughput with two branches on the fixture, 1.3-2.2x with
+   2-4 branches at 1M files, §8.4 T1). A per-layer lock
    is not safe: the push-back moves a shared upstream branch. The
    timeout must be longer than the longest critical section, or a live
    holder loses the lock (it logs this when it ends). The longest
