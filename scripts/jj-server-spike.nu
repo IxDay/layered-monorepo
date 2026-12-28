@@ -33,13 +33,15 @@
 # The script makes its work directory (with a marker file), and deletes it
 # at the end (unless --keep). It stops only the processes it started. It
 # does not delete objects in the bucket.
+#
+# scripts/jj-server-env.nu uses the exported client helpers.
 
 use noindex.nu
 
 const MARKER = ".jj-server-spike-work"
 
 # Each own source file of the layer in its view, as view paths.
-def own-files [repo: path, layer: string] {
+export def own-files [repo: path, layer: string] {
   ^layer --repo $repo view $layer
   | lines
   | parse "{path}\t{source}\t{kind}"
@@ -48,7 +50,7 @@ def own-files [repo: path, layer: string] {
 }
 
 # The layer with the biggest view.
-def biggest [repo: path] {
+export def biggest [repo: path] {
   ^git -C $repo ls-tree -r --name-only main
   | lines
   | where ($it | str ends-with "/LAYER.toml")
@@ -80,7 +82,7 @@ def closure [repo: path, layer: string] {
 }
 
 # A branch `name` on top of main that changes the content of `paths`.
-def branch [repo: path, name: string, paths: list<string>] {
+export def branch [repo: path, name: string, paths: list<string>] {
   let msg = $"spike: ($name)"
   let head = $"commit refs/heads/($name)\ncommitter t <t@example.invalid> 1767398400 +0000\ndata ($msg | str length)\n($msg)\nfrom refs/heads/main\n"
   let body = $paths | each {|p|
@@ -91,7 +93,7 @@ def branch [repo: path, name: string, paths: list<string>] {
 }
 
 # Run jj-layer; return the wall time. A failure stops the script.
-def --wrapped jj [cwd: path, ...args: string] {
+export def --wrapped jj [cwd: path, ...args: string] {
   let t0 = date now
   let r = do { cd $cwd; ^$env.JJ_LAYER_BIN ...$args } | complete
   let secs = (date now) - $t0
@@ -179,12 +181,12 @@ def --wrapped step [s: record, name: string, cwd: path, ...args: string] {
 }
 
 # The view tree ID in the layer state of a workspace.
-def view-tree [ws: path] {
+export def view-tree [ws: path] {
   open --raw ($ws | path join .jj working_copy layer_state) | lines | where ($it | str starts-with "view ") | first | str substring 5..
 }
 
 # The layer workspace steps of scripts/jj-scale.nu, on one backend.
-def steps [s: record, mono: path, ws: path, layer: string, own: list<string>, big: string] {
+export def steps [s: record, mono: path, ws: path, layer: string, own: list<string>, big: string] {
   mut rows = []
   $rows ++= [(step $s "layer-add ws <layer>" $mono layer-add $"../($ws | path basename)" $layer)]
   $rows ++= [(step $s "new main (first check-out)" $ws new main)]
@@ -222,7 +224,7 @@ def s3-env [] {
 
 # The jj-server blob objects in the bucket (keys under blobs/, with size),
 # by ListObjectsV2 with SigV4. curl reads the keys from stdin, not argv.
-def s3-keys [s3: record] {
+export def s3-keys [s3: record] {
   let auth = $"user = \"($env.AWS_ACCESS_KEY_ID):($env.AWS_SECRET_ACCESS_KEY)\"\n"
   mut keys = []
   mut token = ""
@@ -244,7 +246,7 @@ def s3-keys [s3: record] {
 
 # Check that each blob that the server keeps outside SQLite is an object in
 # the bucket (key blobs/<2 hex>/<2 hex>/<blob id>).
-def s3-check [s3: record, db: path, before: list] {
+export def s3-check [s3: record, db: path, before: list] {
   let keys = s3-keys $s3
   let have = $keys | get key
   let blobs = open $db | query db "select lower(hex(blob_id)) as id from blobs where inline_content is null and content_size > 0"
@@ -324,7 +326,7 @@ def second-client [work: path, server_bin: path, s3: record, before: list, db: p
 # A new client on `url`: a new `mono` workspace (`mono-<name>`) and a new
 # layer workspace (`ws-<name>`) at commit `hundred`. Its view tree must
 # equal `view`, and the 100 edited files must have the edit.
-def new-client [work: path, server_bin: path, url: string, name: string, layer: string, own: list<string>, view: string] {
+export def new-client [work: path, server_bin: path, url: string, name: string, layer: string, own: list<string>, view: string] {
   let mono = $work | path join $"mono-($name)"
   ^($server_bin | path join jj) server init --server $url --repo-id spike --workspace-name $name --working-copy-type local $mono
   jj $mono sparse set --clear | ignore
@@ -375,7 +377,7 @@ def stop-litestream [work: path] {
   ps --long | where name == litestream and ($it.command | str contains $work) | each {|p| kill $p.pid } | ignore
 }
 
-def txid [hex: string] { if $hex == "-" { 0 } else { $hex | into int --radix 16 } }
+export def txid [hex: string] { if $hex == "-" { 0 } else { $hex | into int --radix 16 } }
 
 # The local TXID (the last LTX file that Litestream made from the WAL) and
 # the replica TXID (the highest TXID of an LTX file in the bucket).
@@ -434,7 +436,7 @@ def ls-drain [cfg: path, db: path] {
 
 # Rows of each table of a SQLite file: count and a digest of the sorted
 # rows. Two files with the same result hold the same data.
-def db-digest [db: path] {
+export def db-digest [db: path] {
   let conn = open $db
   $conn | query db "select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name" | get name | each {|t|
     let rows = $conn | query db $"select * from \"($t)\""

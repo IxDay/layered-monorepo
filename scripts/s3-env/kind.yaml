@@ -13,3 +13,9 @@ nodes:
         hostPort: 18333
         listenAddress: 127.0.0.1
         protocol: TCP
+      # jj-server gRPC NodePort 30880 -> 127.0.0.1:18880 on the host only
+      # (deploy/jj-server, docs/s3.md §7).
+      - containerPort: 30880
+        hostPort: 18880
+        listenAddress: 127.0.0.1
+        protocol: TCP

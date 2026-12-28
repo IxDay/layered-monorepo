@@ -1,0 +1,213 @@
+# jj-server in the kind test cluster (docs/s3.md §7).
+# One StatefulSet pod:
+#   1. init container `restore`: Litestream restores the SQLite file from
+#      S3 when the volume has no database and the bucket has a replica.
+#   2. native sidecar `litestream`: replicates the SQLite file to S3.
+#   3. container `jj-server`: SQLite metadata on the volume, file contents
+#      (blobs) in the SeaweedFS bucket.
+# The image comes from deploy/jj-server/Dockerfile; `kind load` puts it on
+# the node, so imagePullPolicy is Never.
+# Needs the cluster of scripts/s3-env.nu (SeaweedFS, bucket layered-test).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jj-server
+---
+# TEST-ONLY S3 keys: the fixed, public values of scripts/s3-env.nu and
+# scripts/s3-env/seaweedfs.yaml. Not secrets. Do not use them elsewhere.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-test-keys
+  namespace: jj-server
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: layeredtestkey
+  AWS_SECRET_ACCESS_KEY: layeredtestsecret
+---
+# Litestream reads the keys from AWS_ACCESS_KEY_ID and
+# AWS_SECRET_ACCESS_KEY; the config has none.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litestream
+  namespace: jj-server
+data:
+  litestream.yml: |
+    dbs:
+      - path: /data/meta.sqlite
+        replica:
+          type: s3
+          bucket: layered-test
+          path: jj-server-kind
+          endpoint: http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333
+          region: us-east-1
+          force-path-style: true
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: jj-server
+  namespace: jj-server
+spec:
+  replicas: 1
+  serviceName: jj-server
+  selector:
+    matchLabels:
+      app: jj-server
+  template:
+    metadata:
+      labels:
+        app: jj-server
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Restore only on an empty volume, and only if a replica exists:
+        # a first start begins with an empty database.
+        - name: restore
+          image: layered-jj-server:44ce9be
+          imagePullPolicy: Never
+          command: [/usr/local/bin/litestream]
+          args:
+            - restore
+            - -config=/etc/litestream/litestream.yml
+            - -no-expand-env
+            - -if-db-not-exists
+            - -if-replica-exists
+            - -integrity-check=quick
+            - /data/meta.sqlite
+          envFrom:
+            - secretRef:
+                name: s3-test-keys
+          securityContext: &restricted
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources: &small
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts: &ls-mounts
+            - name: data
+              mountPath: /data
+            - name: litestream
+              mountPath: /etc/litestream
+        # Native sidecar (restartPolicy Always): it starts before jj-server
+        # and stops after it, so the last writes reach S3.
+        - name: litestream
+          image: layered-jj-server:44ce9be
+          imagePullPolicy: Never
+          restartPolicy: Always
+          command: [/usr/local/bin/litestream]
+          args:
+            - replicate
+            - -config=/etc/litestream/litestream.yml
+            - -no-expand-env
+          envFrom:
+            - secretRef:
+                name: s3-test-keys
+          securityContext: *restricted
+          resources: *small
+          volumeMounts: *ls-mounts
+      containers:
+        - name: jj-server
+          image: layered-jj-server:44ce9be
+          imagePullPolicy: Never
+          env:
+            - name: HOST
+              value: 0.0.0.0
+            - name: PORT
+              value: "8080"
+            - name: METRICS_LISTEN
+              value: 0.0.0.0:9090
+            # Test cluster only: the gRPC port is on 127.0.0.1 of the host
+            # (scripts/s3-env/kind.yaml). A real deployment sets an auth
+            # option (JJ_SERVER_AUTH_TOKEN_FILE, OIDC or TokenReview).
+            - name: JJ_SERVER_ALLOW_UNAUTHENTICATED
+              value: "true"
+            - name: STORE_TYPE
+              value: sqlite
+            - name: SQLITE_PATH
+              value: /data/meta.sqlite
+            - name: BLOB_STORE
+              value: s3
+            - name: S3_BUCKET
+              value: layered-test
+            - name: S3_ENDPOINT
+              value: http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333
+            - name: S3_REGION
+              value: us-east-1
+            - name: SPILL_DIR
+              value: /tmp
+          envFrom:
+            - secretRef:
+                name: s3-test-keys
+          ports:
+            - name: grpc
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          readinessProbe:
+            grpc:
+              port: 8080
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext: *restricted
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: litestream
+          configMap:
+            name: litestream
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+---
+# gRPC on node port 30880; kind maps it to 127.0.0.1:18880 on the host.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-server
+  namespace: jj-server
+spec:
+  type: NodePort
+  selector:
+    app: jj-server
+  ports:
+    - name: grpc
+      port: 8080
+      targetPort: grpc
+      nodePort: 30880
