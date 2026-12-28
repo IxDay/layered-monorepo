@@ -568,3 +568,18 @@ as in §6.5 (the `jj undo` meets the oracle's bookmark operation).
 Tests that read jj's Git store directly (`tests/sequences.rs`, and
 `parallel_check_out_never_writes_over_a_file` in `tests/e2e.rs`) do not
 have a jj-server mode.
+
+### 6.9 File contents on S3-compatible storage, 2026-12-28
+
+jj-server can keep the file contents in an S3-compatible bucket
+(`--blob-store s3`, with an endpoint override and path-style URLs). The
+metadata (commits, trees, operations) stays in SQLite on the server
+disk. `jj-layer-server` needs no change. `jj-server-spike.nu --s3` and
+`e2e --s3` run on this setup. Decision, settings and full results:
+[s3.md](s3.md#jj-server-on-s3).
+
+Result on SeaweedFS 4.59 (2,117 files, 10 layers, `--verify`): the tree
+IDs equal the Git backend; each server blob is an object in the bucket;
+after a server restart, a second, new client checks out `hundred` with
+the same view tree and the edited files. 8 of 8 selected e2e tests pass
+with S3 blobs.
