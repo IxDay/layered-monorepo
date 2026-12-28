@@ -316,7 +316,8 @@ field is not layer-specific. jj-server needs a CLA (§1.1).
    person on it?
 6. jj-server: jj-server-lib uploads tree objects that no published
    commit names (we write a view tree at each check-out; the spike
-   confirms the upload, §6.4). Can a client skip that upload?
+   confirms the upload, §6.4). Can a client skip that upload? (No longer
+   needed: our view trees stay in a local store, §6.4.)
 7. jj-server: will path ACLs and server policy gates allow a check per
    changed path at publish time (our layer write rules, today a Git
    pre-receive hook)?
@@ -338,8 +339,8 @@ Short answer: yes. `jj-layer-server` (the `jj-layer` CLI plus the
 jj-server store) opens a repo on a local jj-server (SQLite and a disk blob store). The scripted
 commits get the same tree IDs as on the Git backend. After one fix in
 our code (§6.3), `layer-add` and the first check-out read only objects
-of the include closure. Our view trees go to the server (question 6:
-yes). The e2e tests pass on jj-server, except one test that the test
+of the include closure. Our view trees went to the server (question 6:
+yes); they now stay in a local store (§6.4). The e2e tests pass on jj-server, except one test that the test
 oracle breaks (§6.5). Verdict: go for jj-server as an optional store
 (§6.7). It does not replace the Git path yet, and it does not make the
 first check-out cheaper: that still needs a VFS.
@@ -461,6 +462,19 @@ client `gc` is a no-op at this commit, so these trees stay on the
 server. Options, if this matters later: write view trees to a local
 store only (they never leave the workspace), or ask upstream for a way
 to skip trees that no commit names.
+
+Answered, 2026-12-28: the first option is built (docs/jj.md §4). The
+layer working copy writes view trees to a local view store in
+`.jj/working_copy/view-store/` and forwards only files, symlinks,
+copies and commits to the backend. jj 0.48 needs no change:
+`Store::new` takes any `Backend`, and `TreeState` takes any `Store`.
+jj-server-lib gives Git tree IDs (its empty tree is Git's), so the
+view store keeps the same tree IDs on jj-server. A check-out, a
+snapshot without edits and a layer switch now upload no tree. A
+snapshot with edits uploads only the commit tree and the files. Not
+measured on a server yet: the tests prove it on the Git backend
+(`git fsck --unreachable` finds no tree, and the workspace works after
+`git gc --prune=now`). Question 6 in §5 is no longer needed.
 
 ### 6.5 Tests
 

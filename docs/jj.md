@@ -158,6 +158,37 @@ M platform/.layer/tree/core/config.yaml
   repo tree ID, view tree ID) in `.jj/working_copy/`. A state file without
   the remap line (from before remap) loads as no remap. The layer and
   remap lines are a cache of the operation log (§5, item 4).
+- View trees stay in the workspace. No commit names a view tree, so the
+  repo's backend must not keep it: on Git it is an unreferenced object,
+  on jj-server an upload that the server keeps. `TreeState` needs a
+  `MergedTree` whose trees it can read from its `Store`, so the working
+  copy gives `TreeState` a second `Store`, the view store
+  (`crates/jj-layer/src/view_store.rs`). Its backend writes each tree
+  as a loose Git object in `.jj/working_copy/view-store/`, and forwards
+  files, symlinks, copies and commits to the repo's backend. A tree
+  read tries the local objects first, then the backend. So commit trees
+  stay readable, and so do the view trees of a workspace from before
+  the view store. The tree IDs are Git tree IDs, as the Git and
+  jj-server backends give, so a view tree has the same ID as before. A
+  backend with other tree IDs, or a tree with a copy ID, keeps the old
+  path: the tree goes to the backend.
+- What goes to the backend: the commit tree of a snapshot, the files of
+  the edits (also of refused edits), and the trees of `jj layer-rebase`
+  and the other `layer-*` commands that rewrite a commit. A check-out, a
+  snapshot without edits and a view build write nothing to it; a layer
+  switch writes only its rewritten commit.
+  Measured on the fixture (Git backend): before, each check-out left
+  unreferenced view trees in the backend (5 at the first check-out, 2
+  more at a snapshot with one edit, 3 more at a layer switch); after,
+  the check-out and the switch write no tree, the snapshot writes only
+  its 2 commit trees, `git fsck --unreachable` finds none, and the
+  workspace works after `git gc --prune=now` on the backend
+  (`crates/jj-layer/tests/e2e.rs`, `view_trees_stay_out_of_the_backend`
+  and `workspace_works_after_gc_of_the_backend`).
+- `layer-add --from` copies the view store with the tree state (a hard
+  link per object). Nothing removes old objects from a view store yet:
+  it grows by the view trees of each check-out (O(changed directories),
+  about 200 small objects for a full view build at 100k files).
 
 jj API surface used:
 
@@ -167,6 +198,7 @@ jj API surface used:
 | `local_working_copy::{TreeState, TreeStateSettings}` | Disk state of the view tree: `init`, `load`, `snapshot`, `check_out`, `reset`, `recover`, `set_sparse_patterns`, `save`. |
 | `merged_tree::MergedTree` (`entries`, `diff`, `tree_ids`), `merged_tree_builder::MergedTreeBuilder` | Read the repo tree, diff view trees, write trees. |
 | `store::Store` (`read_file`, `write_file`, `empty_merged_tree`) | Blobs of `LAYER.toml`, `contrib.toml` and `.layer/tree/`; new `contrib.toml`. |
+| `backend::Backend`, `store::Store::new`, `signing::Signer` | The view store: a `Backend` that keeps trees local and forwards the rest. |
 | `lock::FileLock` | Working-copy lock, as in `LocalWorkingCopy`. |
 | `workspace::Workspace::init_workspace_with_existing_repo` | `jj layer-add`. |
 | `jj_cli::cli_util::CliRunner` (`add_working_copy_factories`, `add_subcommand`) | The binary. |

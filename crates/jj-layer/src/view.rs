@@ -49,7 +49,9 @@ async fn view_of(
     if let Some(view) = wc.view_of(tree) {
         return Ok(view.clone());
     }
-    view_tree(tree, wc.layer(), wc.remap()).await.map_err(user)
+    view_tree(tree, wc.layer(), wc.remap(), wc.view_store())
+        .await
+        .map_err(user)
 }
 
 /// The merged tree of the parents of `commit`.

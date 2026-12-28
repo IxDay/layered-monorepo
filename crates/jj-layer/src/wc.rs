@@ -58,6 +58,7 @@ use layer::writeback::{Change, RepoChange, contrib_file, tree_path, write_back};
 
 use crate::op_desc::{self, OpDesc};
 use crate::par_checkout;
+use crate::view_store;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -488,16 +489,17 @@ pub(crate) fn path_map(repo: &Repo, layer: &str, remap: bool) -> Result<Remap, B
     Remap::new(repo, layer).map_err(|e| other(e.to_string()))
 }
 
-/// The view tree of `layer` for a repo tree. A conflicted source path
+/// The view tree of `layer` for a repo tree, written to `store` (the view
+/// store of a workspace, `crate::view_store`). A conflicted source path
 /// gives the same conflict at its view path. With `remap`, each path is
 /// mapped; a collision fails the view.
 pub(crate) async fn view_tree(
     tree: &MergedTree,
     layer: &str,
     remap: bool,
+    store: &Arc<Store>,
 ) -> Result<MergedTree, BoxError> {
     let (rt, sources) = view_sources(tree, layer, remap).await?;
-    let store = tree.store();
     // A commit without the layer (`jj new root()`) has an empty view.
     if sources.is_empty() {
         return Ok(store.empty_merged_tree());
@@ -845,13 +847,15 @@ async fn patch_view(
 }
 
 /// The view of `new`: a patch of `old_view` when it is sure, else a full
-/// build. `old_view` is the exact view of `old`, or `None`.
+/// build. `old_view` is the exact view of `old`, or `None`. Both write to
+/// `store`, the view store of `old_view`.
 async fn next_view(
     old: &MergedTree,
     old_view: Option<&MergedTree>,
     new: &MergedTree,
     layer: &str,
     remap: bool,
+    store: &Arc<Store>,
 ) -> Result<MergedTree, BoxError> {
     let patched = match old_view {
         Some(old_view) => patch_view(old, old_view, new, layer, remap).await?,
@@ -859,10 +863,10 @@ async fn next_view(
     };
     log_view("view", patched.as_ref().map(|_| ()).map_err(|e| *e));
     let Ok(patched) = patched else {
-        return view_tree(new, layer, remap).await;
+        return view_tree(new, layer, remap, store).await;
     };
     if verify() {
-        let full = view_tree(new, layer, remap).await?;
+        let full = view_tree(new, layer, remap, store).await?;
         if !same(&patched, &full) {
             return Err(other(format!(
                 "JJ_LAYER_VERIFY_VIEW: the incremental view {:?} differs from the full view \
@@ -1208,6 +1212,9 @@ impl OpLayers {
 
 pub struct LayerWorkingCopy {
     store: Arc<Store>,
+    /// Store of the view trees (`crate::view_store`): `tree_state` and
+    /// `view` read and write their trees there.
+    view_store: Arc<Store>,
     wc_path: PathBuf,
     state_path: PathBuf,
     settings: TreeStateSettings,
@@ -1236,6 +1243,11 @@ impl LayerWorkingCopy {
     /// View of the repo tree. The disk differs from it at refused edits.
     pub(crate) fn view(&self) -> &MergedTree {
         &self.view
+    }
+
+    /// Store of the view trees (`crate::view_store`).
+    pub(crate) fn view_store(&self) -> &Arc<Store> {
+        &self.view_store
     }
 
     /// Tree on disk at the last snapshot.
@@ -1371,8 +1383,9 @@ impl LayerWorkingCopy {
         let settings = TreeStateSettings::try_from_user_settings(user_settings)
             .map_err(|e| err("tree state settings", e))?;
         let state = LayerState::load(&state_path)?;
+        let view_store = view_store::open(&store, &state_path);
         let tree_state = TreeState::load(
-            store.clone(),
+            view_store.clone(),
             wc_path.clone(),
             state_path.clone(),
             &settings,
@@ -1380,11 +1393,12 @@ impl LayerWorkingCopy {
         .map_err(|e| err("load tree state", e))?;
         let repo_tree = merged_tree(&store, &state.tree);
         let view = match &state.view {
-            Some(view) => merged_tree(&store, view),
+            Some(view) => merged_tree(&view_store, view),
             None => tree_state.current_tree().clone(),
         };
         Ok(Self {
             store,
+            view_store,
             wc_path,
             state_path,
             settings,
@@ -1439,11 +1453,13 @@ impl WorkingCopy for LayerWorkingCopy {
 
 /// Give the new working copy in `state_path` the tree state, repo tree and
 /// view of `src`, after a clone of its files. Its operation and workspace
-/// stay. The file states hold mtime and size, which a clone keeps.
+/// stay. The file states hold mtime and size, which a clone keeps. The
+/// view store comes too: the trees of the tree state are there.
 pub(crate) fn adopt_state(
     src: &LayerWorkingCopy,
     state_path: &std::path::Path,
 ) -> Result<(), WorkingCopyStateError> {
+    view_store::copy(&src.state_path, state_path).map_err(|e| err("copy the view store", e))?;
     let tmp = state_path.join("tree_state.tmp");
     fs::copy(src.state_path.join("tree_state"), &tmp).map_err(|e| err("copy tree_state", e))?;
     fs::rename(&tmp, state_path.join("tree_state")).map_err(|e| err("copy tree_state", e))?;
@@ -1484,7 +1500,7 @@ impl WorkingCopyFactory for LayerWorkingCopyFactory {
         let tree_settings = TreeStateSettings::try_from_user_settings(settings)
             .map_err(|e| err("tree state settings", e))?;
         TreeState::init(
-            store.clone(),
+            view_store::open(&store, &state_path),
             working_copy_path.clone(),
             state_path.clone(),
             &tree_settings,
@@ -1735,7 +1751,7 @@ impl LockedLayerWorkingCopy {
     /// Show `s` for the repo tree: `finish` writes the new view to disk.
     /// Refused edits are saved first, as a check-out does.
     async fn switch(&mut self, s: Selection) -> Result<(), BoxError> {
-        let view = view_tree(&self.wc.repo_tree, &s.layer, s.remap).await?;
+        let view = view_tree(&self.wc.repo_tree, &s.layer, s.remap, &self.wc.view_store).await?;
         self.wc.save_refused(&EverythingMatcher).await?;
         self.wc.state.layer = s.layer;
         self.wc.state.remap = s.remap;
@@ -1830,9 +1846,16 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             view
         } else {
             let old_view = self.wc.exact_view();
-            next_view(&self.wc.repo_tree, old_view, &mapped.tree, &layer, remap)
-                .await
-                .map_err(snap_err)?
+            next_view(
+                &self.wc.repo_tree,
+                old_view,
+                &mapped.tree,
+                &layer,
+                remap,
+                &self.wc.view_store,
+            )
+            .await
+            .map_err(snap_err)?
         };
         // Disk after `finish`: the new view (a removed contribution can
         // uncover a lower file), with the refused edits left as they are.
@@ -1885,6 +1908,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             &tree,
             layer,
             remap,
+            &self.wc.view_store,
         )
         .await
         .map_err(co_err)?;
@@ -1897,7 +1921,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         let parallel = if par_checkout::is_first(&self.wc.tree_state) {
             let wc = &self.wc;
             let r = par_checkout::first_check_out(
-                &wc.store,
+                &wc.view_store,
                 &wc.state_path,
                 &wc.settings,
                 &wc.tree_state,
@@ -1937,9 +1961,14 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
 
     async fn reset(&mut self, commit: &Commit) -> Result<(), ResetError> {
         let tree = commit.tree();
-        let view = view_tree(&tree, &self.wc.state.layer, self.wc.state.remap)
-            .await
-            .map_err(reset_err)?;
+        let view = view_tree(
+            &tree,
+            &self.wc.state.layer,
+            self.wc.state.remap,
+            &self.wc.view_store,
+        )
+        .await
+        .map_err(reset_err)?;
         self.pending_view = None;
         self.wc.tree_state.reset(&view).await?;
         self.set_trees(tree, view);
@@ -1948,9 +1977,14 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
 
     async fn recover(&mut self, commit: &Commit) -> Result<(), ResetError> {
         let tree = commit.tree();
-        let view = view_tree(&tree, &self.wc.state.layer, self.wc.state.remap)
-            .await
-            .map_err(reset_err)?;
+        let view = view_tree(
+            &tree,
+            &self.wc.state.layer,
+            self.wc.state.remap,
+            &self.wc.view_store,
+        )
+        .await
+        .map_err(reset_err)?;
         self.pending_view = None;
         self.wc.tree_state.recover(&view).await?;
         self.set_trees(tree, view);
@@ -2013,7 +2047,7 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
                 .map_err(|e| err("move tree state", e))?;
             fs::remove_dir_all(&dir).map_err(|e| err("move tree state", e))?;
             wc.tree_state = TreeState::load(
-                wc.store.clone(),
+                wc.view_store.clone(),
                 wc.wc_path.clone(),
                 wc.state_path.clone(),
                 &wc.settings,

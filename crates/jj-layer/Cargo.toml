@@ -19,6 +19,9 @@ libc = "=0.2.191"
 # dependencies of jj-lib (same versions in Cargo.lock).
 jj-local-working-copy = "=0.48.0"
 prost = "=0.14.6"
+# Loose Git objects for the local view store (src/view_store.rs); already
+# a dependency of jj-lib (same version in Cargo.lock).
+gix = { version = "=0.90.0", default-features = false }
 anyhow = "1.0.105"
 async-trait = "0.1.89"
 clap = { version = "4.6.10", features = ["derive"] }

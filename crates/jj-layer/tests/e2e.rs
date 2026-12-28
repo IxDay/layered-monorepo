@@ -2544,3 +2544,115 @@ fn layer_add_keeps_an_existing_watchmanconfig() {
     ws.name.set("ws2");
     assert_watchmanconfig_stays_out(&ws, mine, false);
 }
+
+// View trees stay in the workspace (docs/jj.md §4): no commit names them,
+// so they must not reach the repo's backend. Git backend only: the checks
+// read jj's Git store.
+
+fn backend(ws: &Ws) -> std::path::PathBuf {
+    ws.mono().join(".jj/repo/store/git")
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Trees in the backend that no ref reaches: trees that no commit names.
+fn unreachable_trees(ws: &Ws) -> Vec<String> {
+    let out = git_in(
+        &backend(ws),
+        &["fsck", "--unreachable", "--no-reflogs", "--no-progress"],
+    );
+    out.lines()
+        .filter(|l| l.starts_with("unreachable tree "))
+        .map(String::from)
+        .collect()
+}
+
+/// Loose objects in the view store of the current workspace.
+fn view_store_objects(ws: &Ws) -> usize {
+    let dir = ws.dir().join(".jj/working_copy/view-store");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| fs::read_dir(e.ok()?.path()).ok())
+        .map(|d| d.count())
+        .sum()
+}
+
+#[test]
+fn view_trees_stay_out_of_the_backend() {
+    if server().is_some() {
+        return;
+    }
+    for (ws, main) in [
+        (Ws::new("product"), "product/main.txt"),
+        (Ws::remapped("product"), "main.txt"),
+    ] {
+        assert_eq!(unreachable_trees(&ws), Vec::<String>::new(), "check-out");
+        assert!(view_store_objects(&ws) > 0);
+        // A snapshot with an edit, a new commit, a switch and back.
+        ws.write(main, "v2");
+        assert_eq!(ws.summary(), ["M product/main.txt"]);
+        ws.ok(&ws.dir(), &["new"]);
+        ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+        ws.ok(&ws.dir(), &["layer-switch", "product"]);
+        ws.ok(&ws.dir(), &["new", "main"]);
+        assert_eq!(unreachable_trees(&ws), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn workspace_works_after_gc_of_the_backend() {
+    if server().is_some() {
+        return;
+    }
+    let ws = Ws::new("product");
+    ws.write("product/main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    // Removes each object that no commit names.
+    git_in(&backend(&ws), &["gc", "--prune=now", "--quiet"]);
+    let status = ws.ok(&ws.dir(), &["status"]);
+    assert!(status.contains("M product/main.txt"), "{status}");
+    ws.write("core/branding/logo.txt", "new logo");
+    assert_eq!(
+        ws.summary(),
+        [
+            "M product/.layer/tree/core/branding/logo.txt",
+            "M product/main.txt"
+        ]
+    );
+    ws.ok(&ws.dir(), &["new", "main"]);
+    ws.assert_disk_is_view("product");
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    ws.assert_disk_is_view("platform");
+}
+
+#[test]
+fn layer_add_from_copies_the_view_store() {
+    if server().is_some() {
+        return;
+    }
+    let ws = Ws::new("product");
+    let err = add_from(&ws);
+    assert_eq!(err.contains("(cloned "), CLONES, "{err}");
+    assert!(view_store_objects(&ws) > 0);
+    // The copied tree state reads its tree from the copied view store.
+    git_in(&backend(&ws), &["gc", "--prune=now", "--quiet"]);
+    let status = ws.ok(&ws.dir(), &["status"]);
+    assert!(
+        status.contains("The working copy has no changes"),
+        "{status}"
+    );
+    ws.write("product/main.txt", "v2");
+    assert_eq!(ws.summary(), ["M product/main.txt"]);
+    ws.assert_disk_is_view("product");
+}

@@ -7,6 +7,7 @@ mod cmd;
 mod op_desc;
 mod par_checkout;
 mod view;
+mod view_store;
 mod wc;
 
 use std::io::Write as _;
@@ -248,7 +249,7 @@ async fn layer_add(
     }
     if remap {
         // Refuse a remap that collides in @ before anything is created.
-        wc::view_tree(&commit.tree(), &layer, true)
+        wc::view_sources(&commit.tree(), &layer, true)
             .await
             .map_err(|e| user_error(e.to_string()))?;
     }

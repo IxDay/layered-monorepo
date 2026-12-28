@@ -33,7 +33,7 @@ use layer::remap::Remap;
 
 use crate::wc::{
     LayerWorkingCopy, Selection, check_metadata, has_layer, load_repo, path_map, read_tree,
-    record_selection, repo_path, view_tree,
+    record_selection, repo_path, view_sources,
 };
 
 pub(crate) fn user(e: impl ToString) -> CommandError {
@@ -319,7 +319,7 @@ pub async fn switch(
             new.layer
         )));
     }
-    view_tree(&tree, &new.layer, new.remap)
+    view_sources(&tree, &new.layer, new.remap)
         .await
         .map_err(user)?;
 

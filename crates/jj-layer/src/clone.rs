@@ -190,9 +190,14 @@ pub async fn layer_add_from(
             .and_then(|r| r),
     };
     if cloned.is_ok() && wc::verify() {
-        let want = wc::view_tree(&commit.tree(), &src_layer, src_wc.remap())
-            .await
-            .map_err(user)?;
+        let want = wc::view_tree(
+            &commit.tree(),
+            &src_layer,
+            src_wc.remap(),
+            src_wc.view_store(),
+        )
+        .await
+        .map_err(user)?;
         if want.tree_ids_and_labels() != src_wc.view().tree_ids_and_labels() {
             return Err(user(
                 "JJ_LAYER_VERIFY_VIEW: the view of the source differs from a full build",
