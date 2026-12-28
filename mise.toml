@@ -4,8 +4,12 @@
 [tools]
 rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
 nushell = "0.117.0"
-"cargo:josh-cli" = { version = "26.8.28", locked = true }
-"cargo:josh-proxy" = { version = "26.8.28", locked = true }
+# Josh r26.12.04 (26.12.4) from its Git repo at the release commit: the
+# crates.io packages have no Cargo.lock and cannot resolve (docs/josh.md
+# §9.5). One crate per tool key, so the two keys name the same repo with
+# and without ".git". Bump both revs together.
+"cargo:https://github.com/josh-project/josh.git" = { version = "rev:2d56f1b33a71ca0566bcb65b4e2b61c898c8382d", crate = "josh-cli", locked = true }
+"cargo:https://github.com/josh-project/josh" = { version = "rev:2d56f1b33a71ca0566bcb65b4e2b61c898c8382d", crate = "josh-proxy", locked = true }
 # Prebuilt release. mise.lock has the asset digests that GitHub publishes.
 "github:meta/watchman" = "2026.12.14.00"
 

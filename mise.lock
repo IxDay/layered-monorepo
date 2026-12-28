@@ -2,20 +2,22 @@
 
 lockfile_version = 4
 
-[[tools."cargo:josh-cli"]]
-version = "26.8.28"
-backend = "cargo:josh-cli"
-specifiers = ["26.8.28"]
+[[tools."cargo:https://github.com/josh-project/josh"]]
+version = "rev:2d56f1b33a71ca0566bcb65b4e2b61c898c8382d"
+backend = "cargo:https://github.com/josh-project/josh"
+specifiers = ["rev:2d56f1b33a71ca0566bcb65b4e2b61c898c8382d"]
 
-[tools."cargo:josh-cli".options]
+[tools."cargo:https://github.com/josh-project/josh".options]
+crate = "josh-proxy"
 locked = "true"
 
-[[tools."cargo:josh-proxy"]]
-version = "26.8.28"
-backend = "cargo:josh-proxy"
-specifiers = ["26.8.28"]
+[[tools."cargo:https://github.com/josh-project/josh.git"]]
+version = "rev:2d56f1b33a71ca0566bcb65b4e2b61c898c8382d"
+backend = "cargo:https://github.com/josh-project/josh.git"
+specifiers = ["rev:2d56f1b33a71ca0566bcb65b4e2b61c898c8382d"]
 
-[tools."cargo:josh-proxy".options]
+[tools."cargo:https://github.com/josh-project/josh.git".options]
+crate = "josh-cli"
 locked = "true"
 
 [[tools."github:meta/watchman"]]
