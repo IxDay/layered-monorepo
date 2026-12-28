@@ -2427,3 +2427,172 @@ fn switch_refuses_a_josh_clone() {
         stderr(&out)
     );
 }
+
+/// Stage a file at a raw (maybe non-UTF-8) path, with no file on disk.
+fn stage_raw(repo: &Path, path: &[u8]) {
+    let c = raw_commit(repo, &rev(repo, "HEAD"), path, "x\n");
+    ok(&git(repo, &["read-tree", &c]));
+}
+
+/// Undo the staged and working tree changes of a case.
+fn reset_case(repo: &Path) {
+    ok(&git(repo, &["reset", "-q"]));
+    ok(&git(repo, &["clean", "-fdq"]));
+    ok(&git(repo, &["checkout", "-q", "HEAD", "--", "."]));
+}
+
+/// A pre-commit case: name, staging, exit code, stderr.
+type HookCase<'a> = (&'a str, &'a dyn Fn(&Path), i32, &'a str);
+
+/// The exit code and stderr of `layer hook pre-commit` for each case. The
+/// expected output is the one from before `Rules`, byte for byte.
+fn assert_pre_commit(repo: &Path, cases: &[HookCase]) {
+    for (name, stage, code, want) in cases {
+        reset_case(repo);
+        stage(repo);
+        let out = layer(repo, &["hook", "pre-commit"]);
+        assert_eq!(out.status.code(), Some(*code), "{name}: {}", stderr(&out));
+        assert_eq!(stderr(&out), *want, "{name}");
+    }
+}
+
+fn edit_and_add(paths: &'static [&'static str]) -> impl Fn(&Path) {
+    move |repo: &Path| {
+        for p in paths {
+            let f = repo.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "changed\n").unwrap();
+        }
+        let mut args = vec!["add", "--sparse"];
+        args.extend(paths.iter());
+        ok(&git(repo, &args));
+    }
+}
+
+#[test]
+fn pre_commit_refusals_keep_their_output() {
+    let (_tmp, repo) = fixture();
+    ok(&layer(&repo, &["checkout", "platform"]));
+    let e9 = |p: &str, o: &str| {
+        format!("E9\tplatform\t{p}\tnot writable from platform (owned by {o})\n")
+    };
+    let many = edit_and_add(&[
+        "core/n01", "core/n02", "core/n03", "core/n04", "core/n05", "core/n06", "core/n07",
+        "core/n08", "core/n09", "core/n10", "core/n11", "core/n12", "core/n13", "core/n14",
+        "core/n15", "core/n16", "core/n17", "core/n18", "core/n19", "core/n20", "core/n21",
+        "core/n22",
+    ]);
+    let many_out = (1..=20)
+        .map(|i| e9(&format!("core/n{i:02}"), "core"))
+        .collect::<String>()
+        + "E9\tplatform\t\t2 more paths not shown\n";
+    assert_pre_commit(
+        &repo,
+        &[
+            (
+                "outside the closure",
+                &edit_and_add(&["platform/web/app.txt", "product/main.txt", "vault/x.txt"]),
+                1,
+                &(e9("platform/web/app.txt", "platform/web")
+                    + &e9("product/main.txt", "product")
+                    + &e9("vault/x.txt", "vault")),
+            ),
+            (
+                "new file in a read-only layer",
+                &edit_and_add(&["core/new.txt"]),
+                1,
+                &e9("core/new.txt", "core"),
+            ),
+            (
+                "staged delete",
+                &|r: &Path| {
+                    ok(&git(r, &["rm", "-q", "core/legacy.txt"]));
+                },
+                1,
+                &e9("core/legacy.txt", "core"),
+            ),
+            (
+                "rename across layers",
+                &|r: &Path| {
+                    ok(&git(r, &["mv", "platform/server.txt", "core/server.txt"]));
+                    ok(&git(r, &["mv", "core/LICENSE", "platform/LICENSE"]));
+                },
+                1,
+                &(e9("core/LICENSE", "core") + &e9("core/server.txt", "core")),
+            ),
+            (
+                "non-UTF-8 dir",
+                &|r: &Path| stage_raw(r, b"platform/d\xff/x"),
+                2,
+                "layer: non-UTF-8 path \"platform/d\u{fffd}/x\": a directory name is not \
+                 UTF-8, or it is in .layer/\n",
+            ),
+            (
+                "non-UTF-8 own file",
+                &|r: &Path| stage_raw(r, b"platform/x\xff"),
+                0,
+                "",
+            ),
+            (
+                "non-UTF-8 read-only file",
+                &|r: &Path| stage_raw(r, b"core/x\xff"),
+                1,
+                &e9("core/x\u{fffd}", "core"),
+            ),
+            (
+                "non-UTF-8 in .layer",
+                &|r: &Path| stage_raw(r, b"platform/.layer/x\xff"),
+                2,
+                "layer: non-UTF-8 path \"platform/.layer/x\u{fffd}\": a directory name is \
+                 not UTF-8, or it is in .layer/\n",
+            ),
+            ("more than 20 paths", &many, 1, &many_out),
+        ],
+    );
+
+    // The same rules with clone paths.
+    let (_tmp, _repo, clone) = remapped_clone();
+    ok(&layer(&clone, &["setup", "--remap", "product"]));
+    let e9 = |p: &str| format!("E9\tproduct\t{p}\tnot writable from product (owned by core)\n");
+    assert_pre_commit(
+        &clone,
+        &[
+            (
+                "new file in a read-only layer",
+                &edit_and_add(&["core/new.txt"]),
+                1,
+                &e9("core/new.txt"),
+            ),
+            (
+                "staged delete",
+                &|r: &Path| {
+                    ok(&git(r, &["rm", "-q", "core/legacy.txt"]));
+                },
+                1,
+                &e9("core/legacy.txt"),
+            ),
+            (
+                "rename across layers",
+                &|r: &Path| {
+                    ok(&git(r, &["mv", "main.txt", "core/main.txt"]));
+                    ok(&git(r, &["mv", "core/LICENSE", "LICENSE"]));
+                },
+                1,
+                &(e9("core/LICENSE") + &e9("core/main.txt")),
+            ),
+            (
+                "non-UTF-8 dir",
+                &|r: &Path| stage_raw(r, b"d\xff/x"),
+                2,
+                "layer: non-UTF-8 path \"d\u{fffd}/x\": a directory name is not UTF-8, or it \
+                 is in .layer/\n",
+            ),
+            (
+                "non-UTF-8 read-only file",
+                &|r: &Path| stage_raw(r, b"core/x\xff"),
+                1,
+                &e9("core/x\u{fffd}"),
+            ),
+        ],
+    );
+}
