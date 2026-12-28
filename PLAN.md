@@ -182,6 +182,7 @@ Status (2026-12-27), from `docs/phase4.md` §3 and `docs/jj-vfs-eval.md`:
 | Parallel first check-out (8 threads) | Go, built | `docs/phase4.md` §3.4 |
 | jj-vfs as the file system | Wait: Linux only, writes need a jj fork. Review each quarter, first 2027-03 | `docs/jj-vfs-eval.md` §4 |
 | jj-server as the store | Go as an optional store. No-go as the main store | `docs/jj-vfs-eval.md` §6.7 |
+| jj-server state in S3 | Done: blobs in S3, SQLite metadata replicated by Litestream; restore on a new disk passes | `docs/s3.md` §5-6 |
 | Our own VFS (NFS front-end) | Not started. Only if the target scale needs it and jj-vfs does not reach macOS | `docs/phase4.md` §2.c |
 
 - On jj-server, a layer workspace downloads only closure objects, with
