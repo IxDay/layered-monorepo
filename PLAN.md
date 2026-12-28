@@ -129,8 +129,8 @@ Status (2026-12-27):
   one case loses an edit (`docs/josh.md` §4). Use jj for model B.
 - `mise run cross-client` checks Phase 1, Josh and jj on the fixture.
   All 24 read cases and 130 edit cases match (`docs/clients.md`).
-- josh-proxy 26.8.28 fails every push after about 16 pushes per
-  process (`docs/josh.md` §9, §5 question 9 below).
+- josh-proxy 26.8.28 failed every push after about 16 pushes per
+  process. 26.12.4 fixes it (`docs/josh.md` §9.5, §5 question 9 below).
 - Secret layers (`docs/secret-layers.md`): the gate in front of
   josh-proxy is a conditional go (§7.4). The mirror per audience is a
   go on the fixture (§8). At 1M files, its refresh takes 3-7 s after a
@@ -225,13 +225,15 @@ Status (2026-12-27), from `docs/phase4.md` §3 and `docs/jj-vfs-eval.md`:
    directory. `jj layer-rebase .` takes the root as the whole view.
    Decide one rule for the root.
 8. Upstream posts: open. Nothing is posted yet. The owner must approve
-   the josh-proxy pack-slot bug report (`docs/josh-upstream.md`), the
-   jj requests (`docs/jj-upstream.md`) and the jj-vfs and jj-server
-   questions (`docs/jj-vfs-eval.md` §5).
-9. josh-proxy 26.8.28: do not deploy a shared, long-running proxy. It
-   fails after a few dozen pushes (`docs/josh.md` §9.4). The mirror per
-   audience does not use josh-proxy. Open: wait for an upstream fix, or
-   use only mirrors?
+   the jj requests (`docs/jj-upstream.md`) and the jj-vfs and jj-server
+   questions (`docs/jj-vfs-eval.md` §5). The josh-proxy pack-slot report
+   (`docs/josh-upstream.md`) is obsolete: 26.12.4 fixes the bug.
+9. josh-proxy pack-slot bug: fixed in 26.12.4 (`docs/josh.md` §9.5).
+   26.8.28 failed after a few dozen pushes per process (§9.4). Run a
+   long-lived josh-proxy with `--gc` and background housekeeping (no
+   `--no-background`): it then repacks the overlay at 500 packs. Without
+   them, a process has 4096 pack slots (about 2000 pushes). The mirror
+   per audience does not use josh-proxy.
 
 ## 6. Where to read more
 

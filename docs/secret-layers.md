@@ -502,7 +502,9 @@ The gate of §7.4 works, but three problems stay:
    opens its overlay repo once with 32 gix pack slots, and each push adds
    one or two packs (`docs/josh.md` §9, "josh-proxy limit: 32 pack files
    per process", on branch `test/josh-proxy-repro`). A deployment must
-   restart the proxy often.
+   restart the proxy often. Update: josh-proxy 26.12.4 fixes this limit
+   (`docs/josh.md` §9.5). A long-lived proxy must run with `--gc` and
+   background housekeeping. Problems 1 and 2 stay.
 
 A mirror per audience removes the first two problems by construction, and
 it has no long-running josh process.
@@ -628,7 +630,9 @@ It sets the hook environment itself. No identity travels through a proxy.
 
 **Pack-slot bug.** No josh process lives longer than one command. Each
 `josh-filter` run opens the repo once and exits. `git http-backend` runs
-once per request. L1 below: 30 pushes in a row, no failure.
+once per request. L1 below: 30 pushes in a row, no failure. josh-proxy
+26.12.4 fixes the bug (`docs/josh.md` §9.5); the mirror does not need
+the fix.
 
 **Implementation choice.** A nushell script (`scripts/audience-mirror.nu`),
 not a `layer mirror` subcommand: every step is an external tool (`git`,
@@ -723,7 +727,7 @@ change; run 2 median 7.4 s (min 2.8 s, max 57 s), under load from other jobs.
 | `have` existence oracle | Yes: ACK for a hidden ID (§7.4 issue 2) | No ACK is possible for an object the store does not have (by construction; not measured) |
 | Pusher identity at the upstream hook | Needs a new channel (signed header) | Set by the push-back from the mirror's auth (G4'a, G4'c) |
 | Push of a path outside the filter | josh-proxy drops it, exit 0 (G4) | Refused with a message (G4'b) |
-| josh-proxy pack-slot bug | Applies (one proxy process, about 16 pushes) | Does not apply: no josh-proxy; 30 pushes pass (L1) |
+| josh-proxy pack-slot bug | Applied to 26.8.28 (one proxy process, about 16 pushes); fixed in 26.12.4 (`docs/josh.md` §9.5) | Does not apply: no josh-proxy; 30 pushes pass (L1) |
 | Components on the read path | Gate and josh-proxy | `git http-backend` only |
 | Freshness | Live: josh filters on request | After the refresh (inside the push for push-backs and post-receive) |
 | Storage | One josh cache | Builder plus one store per audience |
