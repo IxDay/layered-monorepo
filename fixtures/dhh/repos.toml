@@ -1,0 +1,27 @@
+# Pinned snapshot of the public GitHub org DHHwasRight, for
+# `scripts/dhh-fixture.nu` and `mise run e2e-dhh`. Each value is the
+# commit of the default branch (main) on 2026-12-29. Git checks each
+# object by its ID, so a pin needs no extra hash.
+#
+# Bump: take the new commit with
+#   gh api repos/DHHwasRight/<repo>/branches/main --jq .commit.sha
+# then run `nu scripts/dhh-fixture.nu`. It fetches only missing commits.
+
+org = "DHHwasRight"
+url = "https://github.com/DHHwasRight"
+
+# Each directory below one of these directories is a sub-layer.
+nested = ["brocanth/crates"]
+
+[repos]
+".github" = "bea9d8bb9fa1d1fb0ffcd8391ef9ff6b3c432025"
+brocanth = "414ddb501ea44a4a5f843d663a04a57b8d156f6e"
+brocanth-ui = "4a3d4f9d45d2225a5fdad5da809c43f5bbbc1335"
+d3set = "77b8c03db54d68633222e89b28449623dfea624e"
+depoth = "1d645f61d136c485aeadf9d2cc1499b6adb2856e"
+htmx = "a95d3e3a2fcccdcd23dc115d6fa64844493d46c6"
+jt = "5899d448bf5264bf7886c33d6a0ee48b71bc75a0"
+prerender = "91d7ba18de77b66243edaedc5aa659f370586037"
+rsx = "36d970f51b350ca1ae47c8b84fbca4aa3f9a1c5c"
+strata = "51b0b3c42a857a543cd34ab97d1f4fb876a2b5d0"
+zod = "25a58fd864c9fbf0089af650ed4cb51738154988"

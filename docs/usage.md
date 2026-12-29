@@ -19,7 +19,7 @@ The binaries:
 
 | Binary | What it is |
 |---|---|
-| `layer` | The layer CLI: check, view, checkout, switch, status, diff, hooks, Josh filters. |
+| `layer` | The layer CLI: check, view, checkout, switch, status, diff, clone, enter, hooks, Josh filters. |
 | `jj-layer` | The jj 0.48.0 CLI plus a `layer` working copy and the `layer-*` commands. This guide writes it as `jj`: `alias jj=jj-layer`. |
 
 Two global flags apply to each `layer` command: `--repo <dir>` (default
@@ -61,6 +61,7 @@ layer view product --out /tmp/view   # also write the view files
 | Phase 1 sparse Git | Model A: the closure at repo paths. | You use plain Git and a monorepo clone. |
 | Josh clone | Model A, optional remap. Per-layer history. | You want a small repo for one layer, with plain Git. |
 | jj layer workspace | Model B: the live view, contributions applied. | You edit overrides, slots or drop-ins, or you want the view on disk. |
+| Tree clone (Git) | Model A: all layer directories, empty; the files of the layers you enter. | You work in a tree of nested layers and want only what you open (§3.5). |
 
 Model A shows contributions as files under `<layer>/.layer/tree/`. Model
 B shows them at their target paths. `mise run cross-client` checks that
@@ -208,6 +209,64 @@ and runs `git diff` on them, so `--stat`, `--name-status` and
 | `layer status` | `jj layer-status` |
 | `layer diff [<rev> [<rev>]]` | `jj layer-diff --from <rev> --to <rev>` |
 | `layer switch <layer>` (Phase 1 only) | `jj layer-switch <layer>` |
+
+### 3.5 Tree clone: enter a layer on demand
+
+A tree clone is for a tree of nested layers, for example an org
+(the root layer), its repos (one layer each) and the crates of a repo
+(sub-layers). The clone shows all layer directories at once, empty.
+The files of a layer arrive only when you enter it. Rules: spec §3.5.
+
+```sh
+layer clone <monorepo url> mono    # partial clone: no blob, no file
+cd mono/DHHwasRight/jt && layer enter     # check out jt, fetch only its blobs
+layer enter DHHwasRight/brocanth   # its own files; its crates stay empty
+layer leave DHHwasRight/jt         # remove the files, keep the directory
+```
+
+- `layer clone` runs `git clone --filter=blob:none --no-checkout`. The
+  server must allow filters (`uploadpack.allowFilter`).
+- `layer enter <path>` (default `.`) finds the layer of the path: the
+  deepest layer directory at or above it. It checks out the own files of
+  that layer and of the layers it includes. Git fetches the missing
+  blobs in one request. Nested layers stay empty until you enter them.
+  The command prints the layers that came in.
+- `layer leave <path>` undoes `layer enter` of that layer. It refuses
+  when a file of a layer that leaves has a local change.
+- The entered layers are in the Git config (`layer.entered`). The sparse
+  patterns are in `.git/info/sparse-checkout`. No extra file goes into
+  the work tree, and the empty directories never show in `git status`.
+- `layer checkout` and `layer switch` are refused in a tree clone.
+
+**cd hook.** `layer enter --if-stub` is for a hook that runs on each
+`cd`. It does nothing, fast and silent, when the directory is not in a
+tree clone, is in no layer, or its layer is already checked out (about
+40 ms on the DHHwasRight tree). In a layer that is still empty, it
+enters the layer.
+
+nushell (`config.nu`):
+
+```nu
+$env.config.hooks.env_change.PWD = (
+  $env.config.hooks.env_change.PWD? | default [] | append {|before, after|
+    if (which layer | is-not-empty) { ^layer enter --if-stub $after }
+  }
+)
+```
+
+zsh (`.zshrc`):
+
+```zsh
+autoload -Uz add-zsh-hook
+_layer_enter() { command -v layer >/dev/null && layer enter --if-stub . }
+add-zsh-hook chpwd _layer_enter
+```
+
+`mise run e2e-dhh` runs a tree clone on a local monorepo of the 11
+public repos of the GitHub org DHHwasRight, at the commits that
+`fixtures/dhh/repos.toml` pins. `scripts/dhh-fixture.nu` builds it: one
+snapshot commit, no history. The first run fetches the pinned commits
+into `.work.noindex/dhh/cache.git`. Later runs are offline.
 
 ## 4. Refused edits and how to clear them
 
@@ -366,6 +425,8 @@ view update and the check-out path.
 | `fixture` | Build the small fixture repo. | `mise run fixture` |
 | `gen-large` | Generate a large repo. | `mise run gen-large -- .work.noindex/r100k --files 100000 --layers 50` |
 | `release` | Build the release binaries for the scripts. | `mise run release` |
+| `dhh-fixture` | Build the DHHwasRight tree monorepo from the pins. | `mise run dhh-fixture -- --offline` |
+| `e2e-dhh` | Tree clone e2e on the DHHwasRight monorepo. Not in `ci`. | `mise run e2e-dhh` |
 | `jj-scale` | jj-layer timings on a generated repo. | `mise run jj-scale -- --files 100000 --fsmonitor` |
 | `cross-client` | Phase 1, Josh and jj agree on the fixture. | `mise run cross-client -- --only platform` |
 | `e2e-watchman` | jj-layer e2e tests with watchman on. | `mise run e2e-watchman` |

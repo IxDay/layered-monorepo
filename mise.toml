@@ -51,6 +51,14 @@ run = "nu fixtures/build.nu"
 description = "Generate a large repo: <dir> [--files N] [--layers N] [--seed N]"
 run = "nu fixtures/gen-large.nu"
 
+[tasks.dhh-fixture]
+description = "Build the DHHwasRight tree monorepo from the pins in fixtures/dhh/repos.toml (docs/usage.md §3.5): [--work DIR] [--offline]"
+run = "nu scripts/dhh-fixture.nu"
+
+[tasks.e2e-dhh]
+description = "Tree clone e2e on the DHHwasRight monorepo: skeleton, enter of a repo, of brocanth and of a crate (docs/usage.md §3.5). Not in ci"
+run = "cargo build --release --locked --bin layer && nu scripts/dhh-e2e.nu"
+
 [tasks.release]
 description = "Build the release binaries that the scripts use"
 run = "cargo build --release --locked --workspace --bins --examples"
