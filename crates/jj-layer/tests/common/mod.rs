@@ -242,8 +242,10 @@ impl Ws {
         self.assert_disk_is(layer, Remap::new(&repo, layer).unwrap());
     }
 
+    /// `layer` can be an entered set (`layer::model::entered_id`).
     pub fn assert_disk_is(&self, layer: &str, remap: Remap) {
-        let (repo, mut blobs) = self.repo();
+        let (mut repo, mut blobs) = self.repo();
+        repo.add_entered(layer);
         let want: BTreeMap<String, String> = repo
             .view(layer, &mut Vec::new())
             .into_iter()

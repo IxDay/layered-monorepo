@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use layer::explicit::{self, Op};
 use layer::model::{
-    Blobs, Cone, LayerToml, Repo, check_paths, cone_for, containing_layer, glob_escape,
-    is_reserved, layer_candidates, layer_file_id, layers_under, sparse_patterns_for, sparse_rule,
-    writable_from,
+    Blobs, Cone, LayerToml, Repo, check_paths, cone_for, containing_layer, entered_id,
+    entered_layers, entered_of, glob_escape, is_reserved, layer_candidates, layer_file_id,
+    layers_under, sparse_patterns_for, sparse_rule, writable_from,
 };
 use layer::rebase;
 
@@ -1252,4 +1252,95 @@ fn writable_is_unchanged_for_phase_1() {
     assert_eq!(r.writable("a"), names(&["a", "c"]));
     // e marks d read-only, and the read-only mark goes on to e again.
     assert_eq!(r.writable("d"), names(&[]), "read-only through the cycle");
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn entered_id_round_trip() {
+    assert_eq!(entered_id(&ids(&["a"])), "a");
+    assert_eq!(entered_of("a"), None);
+    for set in [ids(&[]), ids(&["a", "b c"]), ids(&["b", "a", "a"])] {
+        let id = entered_id(&set);
+        let mut want = set.clone();
+        want.sort();
+        want.dedup();
+        assert_eq!(entered_layers(&id), want, "{id:?}");
+    }
+}
+
+/// Spec §3.5: the view of an entered set is the view of a layer that
+/// includes each entered layer. A higher layer wins at a path; two
+/// entered layers that do not include each other give E6 at a path that
+/// both contribute to.
+#[test]
+fn view_of_an_entered_set() {
+    let mut r = repo(&[
+        CORE,
+        TOP,
+        ("core/a", "a"),
+        ("core/slot", "default"),
+        ("top/t", "t"),
+        ("top/.layer/tree/core/slot", "top fill"),
+        ("mid/LAYER.toml", "include = [\"core\"]"),
+        ("mid/m", "m"),
+        ("mid/.layer/tree/core/slot", "mid fill"),
+        ("side/LAYER.toml", "include = [\"core\"]"),
+        ("side/s", "s"),
+    ]);
+    let both = entered_id(&ids(&["side", "top"]));
+    r.add_entered(&both);
+    let mut diags = Vec::new();
+    let view: Vec<(String, String)> = r
+        .view(&both, &mut diags)
+        .into_iter()
+        .map(|(p, e)| (p, e.oid))
+        .collect();
+    assert!(diags.is_empty(), "{diags:?}");
+    let want: Vec<(String, String)> = [
+        ("core/LAYER.toml", CORE.1),
+        ("core/a", "a"),
+        ("core/slot", "top fill"),
+        ("side/LAYER.toml", "include = [\"core\"]"),
+        ("side/s", "s"),
+        ("top/LAYER.toml", TOP.1),
+        ("top/t", "t"),
+    ]
+    .iter()
+    .map(|(p, c)| (p.to_string(), c.to_string()))
+    .collect();
+    assert_eq!(view, want);
+    // `mid` and `top` both fill the slot, and neither includes the other.
+    let unordered = entered_id(&ids(&["mid", "top"]));
+    r.add_entered(&unordered);
+    let mut diags = Vec::new();
+    let view = r.view(&unordered, &mut diags);
+    assert_eq!(view["core/slot"].oid, "default");
+    let e6: Vec<String> = diags
+        .iter()
+        .map(|d| format!("{} {}", d.code, d.path))
+        .collect();
+    assert_eq!(e6, ["E6 core/slot"]);
+    assert!(diags[0].msg.contains("mid") && diags[0].msg.contains("top"));
+}
+
+/// Spec §3.5: each entered layer is writable, and a closure layer is
+/// read-only if an include path from an entered layer marks it so.
+#[test]
+fn writable_of_an_entered_set() {
+    let mut r = repo(&[
+        CORE,
+        (
+            "ro/LAYER.toml",
+            "include = [\"core\", \"side\"]\nreadonly = [\"core\", \"side\"]",
+        ),
+        ("side/LAYER.toml", "include = [\"core\"]"),
+    ]);
+    let set = entered_id(&ids(&["ro", "side"]));
+    r.add_entered(&set);
+    assert_eq!(r.writable(&set), names(&["ro", "side"]));
+    // One layer: `side` is read-only through `ro`.
+    assert_eq!(r.writable("ro"), names(&["ro"]));
 }

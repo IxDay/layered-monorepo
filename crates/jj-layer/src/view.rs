@@ -37,6 +37,7 @@ use jj_lib::ui_path::RepoPathUiConverter;
 use layer::model::Kind;
 
 use crate::cmd::{layer_wc, user};
+use crate::prefetch;
 use crate::wc::{load_repo, path_map, read_tree, view_sources, view_tree};
 
 /// The view tree of `tree` in this workspace. The view of the last
@@ -49,6 +50,10 @@ async fn view_of(
     if let Some(view) = wc.view_of(tree) {
         return Ok(view.clone());
     }
+    // A partial clone: the blobs that differ from the checked-out tree.
+    prefetch::prefetch_view(tree, wc.layer(), Some(wc.repo_tree()))
+        .await
+        .map_err(user)?;
     view_tree(tree, wc.layer(), wc.remap(), wc.view_store())
         .await
         .map_err(user)
@@ -306,7 +311,7 @@ async fn not_in_view(
     let layer = wc.layer();
     let shown = ws.format_file_path(path);
     let mut rt = read_tree(&commit.tree(), layer).await.map_err(user)?;
-    let repo = load_repo(&mut rt).map_err(user)?;
+    let repo = load_repo(&mut rt, layer).map_err(user)?;
     let target = path_map(&repo, layer, wc.remap())
         .ok()
         .and_then(|m| m.to_repo(path.as_internal_file_string()).ok());

@@ -22,21 +22,27 @@ use jj_cli::ui::Ui;
 use jj_lib::backend::{CopyId, FileId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::default_index::DefaultMutableIndex;
+use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{MutableRepo, Repo as _};
-use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::store::Store;
+use jj_lib::working_copy::WorkingCopy as _;
 use layer::explicit::{self, Op};
-use layer::model::Blobs as _;
+use layer::model::{
+    Blobs as _, LAYER_FILE, ROOT, entered_of, layer_candidates, layer_file_id, layers_under,
+    prefix, view_name,
+};
 use layer::rebase;
 use layer::remap::Remap;
 
+use crate::prefetch;
 use crate::wc::{
-    LayerWorkingCopy, Selection, check_metadata, has_layer, load_repo, path_map, read_tree,
-    record_selection, repo_path, view_sources,
+    LayerWorkingCopy, Selection, check_metadata, closure_ids, has_layer, load_repo, path_map,
+    read_tree, record_selection, repo_path, view_sources,
 };
 
 pub(crate) fn user(e: impl ToString) -> CommandError {
@@ -109,7 +115,7 @@ pub async fn restore(
         .await?
         .ok_or_else(|| user("this workspace has no working-copy commit"))?;
     let mut rt = read_tree(&commit.tree(), wc.layer()).await.map_err(user)?;
-    let repo = load_repo(&mut rt).map_err(user)?;
+    let repo = load_repo(&mut rt, wc.layer()).map_err(user)?;
     check_metadata(&repo, &rt, wc.layer()).map_err(user)?;
     let mut todo = Vec::new();
     {
@@ -222,7 +228,7 @@ pub async fn log(ui: &mut Ui, command: &CommandHelper) -> Result<(), CommandErro
         .await?
         .ok_or_else(|| user("this workspace has no working-copy commit"))?;
     let mut rt = read_tree(&commit.tree(), &layer).await.map_err(user)?;
-    let repo = load_repo(&mut rt).map_err(user)?;
+    let repo = load_repo(&mut rt, &layer).map_err(user)?;
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
     }
@@ -335,6 +341,9 @@ pub async fn switch(
     ws.check_rewritable([commit.id()]).await?;
     // Refuse what would fail in `finish`, before the operation exists.
     let tree = commit.tree();
+    prefetch::prefetch_view(&tree, &new.layer, None)
+        .await
+        .map_err(user)?;
     if !has_layer(&tree, &new.layer).await.map_err(user)? {
         return Err(user(format!(
             "unknown layer {0}: no {0}/LAYER.toml in @",
@@ -379,6 +388,298 @@ pub async fn switch(
         "Workspace {} now shows layer {shown}",
         name.as_symbol()
     )?;
+    Ok(())
+}
+
+/// Refuse an entered set of more than one layer, or of none, for a command
+/// that writes the contributions of the current layer: the set owns no
+/// `.layer/`.
+fn one_layer(layer: &str) -> Result<(), CommandError> {
+    match entered_of(layer) {
+        None => Ok(()),
+        Some(_) => Err(user(format!(
+            "the workspace shows {}: this command writes to one layer. Run it in a workspace \
+             that shows one layer (`jj layer-switch <layer>`, then `jj undo` brings back the \
+             entered layers)",
+            view_name(layer)
+        ))),
+    }
+}
+
+/// The selection of the workspace at the operation that `ws` loaded (an
+/// older one with `--at-op`).
+async fn loaded_selection(ws: &WorkspaceCommandHelper) -> Result<Selection, CommandError> {
+    let wc = layer_wc(ws)?;
+    Ok(wc
+        .selection_at(ws.repo().op_id())
+        .await
+        .map_err(user)?
+        .unwrap_or_else(|| wc.selection()))
+}
+
+/// Refuse while a Git rebase runs in the Git repo behind the workspace (a
+/// colocated repo): Git keeps its own state of the rebase, and jj imports
+/// the moving `HEAD` of Git at each command.
+fn refuse_in_rebase(ws: &WorkspaceCommandHelper) -> Result<(), CommandError> {
+    match prefetch::git_dir(ws.repo().store()) {
+        Some(dir) if prefetch::rebase_running(&dir) => Err(user(format!(
+            "a Git rebase runs in {}: finish it (`git rebase --continue`) or abort it first",
+            dir.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The layer of a path argument in `tree` (spec §3.5): the deepest layer
+/// directory at or above it. The path need not exist on disk.
+async fn layer_of(
+    ws: &WorkspaceCommandHelper,
+    tree: &MergedTree,
+    path: &str,
+) -> Result<String, CommandError> {
+    let p = ws.parse_file_path(path)?;
+    for d in layer_candidates(p.as_internal_file_string()) {
+        let file = format!("{}{LAYER_FILE}", prefix(&d));
+        if layer_file_id(&file).as_deref() != Some(d.as_str()) {
+            continue;
+        }
+        if tree
+            .path_value(&repo_path(&file).map_err(user)?)
+            .await?
+            .is_present()
+        {
+            if d.contains(['\n', '\r']) {
+                return Err(user(format!(
+                    "E8 {d:?}: newline in a layer directory name: not supported"
+                )));
+            }
+            return Ok(d);
+        }
+    }
+    Err(user(format!("{path} is in no layer")))
+}
+
+/// Refuse an entered set whose view has a contribution conflict (E6) that
+/// no view of one entered layer has: two entered layers that do not
+/// include each other contribute to the same path (docs/jj.md §8).
+fn new_conflicts(repo: &layer::model::Repo, set: &Selection) -> Vec<String> {
+    let mut diags = Vec::new();
+    repo.winners(&set.layer, &mut diags);
+    let mut own = std::collections::BTreeSet::new();
+    for l in set.layers() {
+        let mut d = Vec::new();
+        repo.winners(&l, &mut d);
+        own.extend(d.into_iter().map(|d| d.path));
+    }
+    diags
+        .into_iter()
+        .filter(|d| d.code == "E6" && !own.contains(&d.path))
+        .map(|d| format!("{}: {}", d.path, d.msg))
+        .collect()
+}
+
+/// `jj layer-enter <path>`: add the layer of the path to the entered
+/// layers of the workspace (spec §3.5). Prints the layers that came in.
+pub async fn enter(ui: &mut Ui, command: &CommandHelper, path: &str) -> Result<(), CommandError> {
+    let ws = command.workspace_helper(ui).await?;
+    let old = loaded_selection(&ws).await?;
+    if old.remap {
+        return Err(user(
+            "the view is remapped and shows one layer: run `jj layer-switch <layer> --no-remap` \
+             first",
+        ));
+    }
+    let commit = ws
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user("this workspace has no working-copy commit"))?;
+    let layer = layer_of(&ws, &commit.tree(), path).await?;
+    let mut set = old.layers();
+    if !set.insert(layer.clone()) {
+        return Ok(());
+    }
+    let new = Selection::entered(&set, false);
+    change(
+        ui,
+        command,
+        ws,
+        &commit,
+        &old,
+        &new,
+        &format!("enters {layer}"),
+    )
+    .await
+}
+
+/// `jj layer-leave <path>`: undo `jj layer-enter` of the layer of the
+/// path (spec §3.5). Prints the layers that went out.
+pub async fn leave(ui: &mut Ui, command: &CommandHelper, path: &str) -> Result<(), CommandError> {
+    let ws = command.workspace_helper(ui).await?;
+    let old = loaded_selection(&ws).await?;
+    let commit = ws
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user("this workspace has no working-copy commit"))?;
+    let mut set = old.layers();
+    // A layer that `@` no longer has can leave by its ID.
+    let named = ws.parse_file_path(path)?;
+    let layer = match set.get(named.as_internal_file_string()) {
+        Some(l) => l.clone(),
+        None if named.is_root() && set.contains(ROOT) => ROOT.to_string(),
+        None => layer_of(&ws, &commit.tree(), path).await?,
+    };
+    if !set.remove(&layer) {
+        return Err(user(format!(
+            "layer {layer} is not entered: `jj layer-enter` did not name it"
+        )));
+    }
+    let new = Selection::entered(&set, old.remap);
+    change(
+        ui,
+        command,
+        ws,
+        &commit,
+        &old,
+        &new,
+        &format!("leaves {layer}"),
+    )
+    .await
+}
+
+/// One operation that sets the entered layers to `new` and rewrites `@`
+/// with the same content, as `jj layer-switch` does (see `switch`), so
+/// `jj undo` and `jj op restore` bring back the old set. Before the
+/// operation: the refusals of `switch`, a Git rebase, and new contribution
+/// conflicts of an enter. The blobs of the new view are fetched first in a
+/// partial clone (`prefetch`). With `--at-op` or `--ignore-working-copy`,
+/// only the operation is written: the next command in the workspace
+/// shows it.
+async fn change(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    mut ws: WorkspaceCommandHelper,
+    commit: &Commit,
+    old: &Selection,
+    new: &Selection,
+    what: &str,
+) -> Result<(), CommandError> {
+    let wc = layer_wc(&ws)?;
+    if !wc.disk_is_view() {
+        return Err(user(
+            "the workspace has refused edits: run `jj layer-restore` (or undo the edits) first",
+        ));
+    }
+    refuse_in_rebase(&ws)?;
+    let may_update =
+        !command.global_args().ignore_working_copy && wc.operation_id() == ws.repo().op_id();
+    ws.check_rewritable([commit.id()]).await?;
+    let tree = commit.tree();
+    prefetch::prefetch_view(&tree, &new.layer, None)
+        .await
+        .map_err(user)?;
+    view_sources(&tree, &new.layer, new.remap)
+        .await
+        .map_err(user)?;
+    let mut rt = read_tree(&tree, &new.layer).await.map_err(user)?;
+    let repo = load_repo(&mut rt, &new.layer).map_err(user)?;
+    let conflicts = new_conflicts(&repo, new);
+    if !conflicts.is_empty() {
+        let list = conflicts.join("\n  ");
+        if new.layers().len() > old.layers().len() {
+            return Err(user(format!(
+                "E6: the entered layers contribute to the same path, and neither includes the \
+                 other:\n  {list}\nLeave one of these layers first, or add an include between \
+                 them"
+            )));
+        }
+        writeln!(
+            ui.warning_default(),
+            "The view shows the lower file at these paths (E6):\n  {list}"
+        )?;
+    }
+    let before = closure_ids(&tree, &old.layer).await.map_err(user)?;
+    let after = closure_ids(&tree, &new.layer).await.map_err(user)?;
+
+    let name = ws.workspace_name().to_owned();
+    let mut tx = ws.start_transaction().into_inner();
+    let new_commit = rewrite_unchanged(tx.repo_mut(), commit).await?;
+    tx.repo_mut().rebase_descendants().await?;
+    if !tx.repo().has_changes() {
+        return Err(user("the rewrite of @ gave the same commit: run it again"));
+    }
+    record_selection(&mut tx, &name, new);
+    let repo = tx
+        .commit(format!("layer-{what}: workspace {}", name.as_symbol()))
+        .await
+        .map_err(user)?;
+    if may_update {
+        let (mut locked, _) = ws.start_working_copy_mutation().await?;
+        locked
+            .locked_wc()
+            .check_out(&new_commit)
+            .await
+            .map_err(user)?;
+        locked.finish(repo.op_id().clone()).await?;
+    }
+    let real = |s: &std::collections::BTreeSet<String>, o: &std::collections::BTreeSet<String>| {
+        s.difference(o)
+            .filter(|l| entered_of(l).is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for l in real(&after, &before)
+        .into_iter()
+        .chain(real(&before, &after))
+    {
+        writeln!(ui.stdout(), "{l}")?;
+    }
+    Ok(())
+}
+
+/// `jj layer-ls [<path>]`: one `<state>\t<layer>` line for each layer at
+/// or below the path (default: the current directory), as `layer ls`
+/// prints it (spec §3.5). State: `entered`, `closure` or `out`. Reads tree
+/// objects and the `LAYER.toml` files of the closure only.
+pub async fn ls(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    path: Option<&str>,
+) -> Result<(), CommandError> {
+    let ws = command.workspace_helper_no_snapshot(ui).await?;
+    let wc = layer_wc(&ws)?;
+    let sel = wc.selection();
+    let commit = ws
+        .get_wc_commit()
+        .await?
+        .ok_or_else(|| user("this workspace has no working-copy commit"))?;
+    let tree = commit.tree();
+    let dir = match (path, sel.remap) {
+        (None, true) => RepoPathBuf::root(),
+        (Some(_), true) => {
+            return Err(user(
+                "the view is remapped: run `jj layer-ls` without a path to list all layers",
+            ));
+        }
+        (p, false) => ws.parse_file_path(p.unwrap_or("."))?,
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    let matcher: Box<dyn Matcher> = match dir.is_root() {
+        true => Box::new(EverythingMatcher),
+        false => Box::new(PrefixMatcher::new([&dir])),
+    };
+    let mut entries = tree.entries_matching(matcher.as_ref());
+    while let Some((p, _)) = entries.next().await {
+        if let Some(id) = layer_file_id(p.as_internal_file_string()) {
+            ids.insert(id);
+        }
+    }
+    let entered: Vec<String> = sel.layers().into_iter().collect();
+    let closure = closure_ids(&tree, &sel.layer).await.map_err(user)?;
+    let mut out = String::new();
+    for (state, id) in layers_under(&ids, &entered, &closure, dir.as_internal_file_string()) {
+        out.push_str(&format!("{state}\t{id}\n"));
+    }
+    ui.stdout().write_all(out.as_bytes())?;
     Ok(())
 }
 
@@ -431,10 +732,11 @@ pub async fn explicit(
 
     let tree = commit.tree();
     let mut rt = read_tree(&tree, &layer).await.map_err(user)?;
-    let repo = load_repo(&mut rt).map_err(user)?;
+    let repo = load_repo(&mut rt, &layer).map_err(user)?;
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
     }
+    one_layer(&layer)?;
     // A rewrite of a conflicted `contrib.toml` would drop the other sides.
     check_metadata(&repo, &rt, &layer).map_err(user)?;
     let map = path_map(&repo, &layer, remap).map_err(user)?;
@@ -518,10 +820,11 @@ pub async fn rebase(
 
     let tree = commit.tree();
     let mut rt = read_tree(&tree, &layer).await.map_err(user)?;
-    let repo = load_repo(&mut rt).map_err(user)?;
+    let repo = load_repo(&mut rt, &layer).map_err(user)?;
     if !repo.layers.contains_key(&layer) {
         return Err(user(format!("@ has no layer {layer}")));
     }
+    one_layer(&layer)?;
     check_metadata(&repo, &rt, &layer).map_err(user)?;
     let map = path_map(&repo, &layer, remap).map_err(user)?;
     let targets = repo_path_args(&ws, &map, paths)?.unwrap_or_default();

@@ -14,6 +14,11 @@
 //! Remap (spec §4.6, opt-in per workspace): the view tree, the disk and
 //! the sparse patterns use remapped view paths. `layer::remap` maps them
 //! to repo view paths before `write_back`, and back for refusals.
+//!
+//! Entered layers (spec §3.5, `jj layer-enter`): the workspace can show a
+//! set of layers. Its view is the view of a layer that includes each
+//! entered layer and owns no file (`Repo::add_entered`); the set has an ID
+//! of its own (`entered_id`) where one layer has its layer ID.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -50,14 +55,15 @@ use jj_lib::working_copy::{
 };
 use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, WorkspaceLoaderFactory as _};
 use layer::model::{
-    Blobs, ContribToml, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, is_reserved, layer_file_id,
-    prefix,
+    Blobs, ContribToml, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, entered_id, entered_layers,
+    entered_of, is_reserved, layer_file_id, prefix, view_name,
 };
 use layer::remap::Remap;
 use layer::writeback::{Change, RepoChange, contrib_file, tree_path, write_back};
 
 use crate::op_desc::{self, OpDesc};
 use crate::par_checkout;
+use crate::prefetch;
 use crate::view_store;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -102,6 +108,8 @@ fn merged_tree(store: &Arc<Store>, (ids, labels): &TreeRef) -> MergedTree {
 /// per label (the same for `view`).
 #[derive(Clone)]
 struct LayerState {
+    /// A layer ID, or an entered set (`entered_id`, saved as `entered`
+    /// lines).
     layer: String,
     /// Remapped view (spec §4.6). `false` in a state file from before
     /// this field.
@@ -166,9 +174,15 @@ impl LayerState {
     const FILE: &str = "layer_state";
 
     fn save(&self, dir: &std::path::Path) -> Result<(), WorkingCopyStateError> {
+        // An entered set: one `entered` line per layer, no `layer` line.
+        let layer = match entered_of(&self.layer) {
+            None => format!("layer {}\n", self.layer),
+            Some(set) => set.iter().fold("entered_set true\n".into(), |out, id| {
+                format!("{out}entered {id}\n")
+            }),
+        };
         let mut text = format!(
-            "layer {}\nremap {}\nop {}\nworkspace {}\n",
-            self.layer,
+            "{layer}remap {}\nop {}\nworkspace {}\n",
             self.remap,
             self.op.hex(),
             self.workspace.as_str(),
@@ -247,8 +261,19 @@ impl LayerState {
                 .ok_or_else(|| bad("bad code", "refused"))?;
             refused.insert(unescape(path), (key.to_string(), code));
         }
+        let layer = if kv.contains_key("entered_set") {
+            let set: Vec<String> = kv
+                .get("entered")
+                .into_iter()
+                .flatten()
+                .map(|s| s.to_string())
+                .collect();
+            entered_id(&set)
+        } else {
+            get("layer")?.to_string()
+        };
         Ok(Self {
-            layer: get("layer")?.to_string(),
+            layer,
             remap,
             op: OperationId::try_from_hex(get("op")?).ok_or_else(|| bad("bad hex", "op"))?,
             workspace: get("workspace")?.into(),
@@ -310,7 +335,7 @@ fn id_hex(v: &TreeValue) -> Option<String> {
 }
 
 /// Paths whose content `Repo::load` and `load_contribs` read.
-fn model_reads(path: &str) -> bool {
+pub(crate) fn model_reads(path: &str) -> bool {
     path == "LAYER.toml"
         || path.ends_with("/LAYER.toml")
         || path.ends_with(".layer/contrib.toml")
@@ -318,7 +343,11 @@ fn model_reads(path: &str) -> bool {
         || path.contains("/.layer/tree/")
 }
 
-async fn read_blob(store: &Store, path: &RepoPath, id: &FileId) -> Result<Vec<u8>, BoxError> {
+pub(crate) async fn read_blob(
+    store: &Store,
+    path: &RepoPath,
+    id: &FileId,
+) -> Result<Vec<u8>, BoxError> {
     let mut buf = Vec::new();
     store
         .read_file(path, id)
@@ -329,10 +358,21 @@ async fn read_blob(store: &Store, path: &RepoPath, id: &FileId) -> Result<Vec<u8
 }
 
 /// The include closure of `layer` in `tree`, as `Repo::closure` computes
-/// it, from the `LAYER.toml` files of the closure only.
-async fn closure_ids(tree: &MergedTree, layer: &str) -> Result<BTreeSet<String>, BoxError> {
+/// it, from the `LAYER.toml` files of the closure only. For an entered set
+/// (`entered_id`): the closures of the entered layers that `tree` has,
+/// plus the set's own ID (the view exists, also when empty).
+pub(crate) async fn closure_ids(
+    tree: &MergedTree,
+    layer: &str,
+) -> Result<BTreeSet<String>, BoxError> {
     let mut seen = BTreeSet::new();
-    let mut todo = vec![layer.to_string()];
+    let mut todo = match entered_of(layer) {
+        Some(entered) => {
+            seen.insert(layer.to_string());
+            entered
+        }
+        None => vec![layer.to_string()],
+    };
     while let Some(id) = todo.pop() {
         if seen.contains(&id) {
             continue;
@@ -360,9 +400,10 @@ async fn closure_ids(tree: &MergedTree, layer: &str) -> Result<BTreeSet<String>,
 }
 
 /// A matcher for the directories of the layers `ids`.
-fn closure_matcher(ids: &BTreeSet<String>) -> Result<PrefixMatcher, BoxError> {
+pub(crate) fn closure_matcher(ids: &BTreeSet<String>) -> Result<PrefixMatcher, BoxError> {
     let dirs = ids
         .iter()
+        .filter(|id| entered_of(id).is_none())
         .map(|id| match id.as_str() {
             ROOT => Ok(RepoPathBuf::root()),
             _ => repo_path(id),
@@ -405,7 +446,9 @@ pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree
     })
 }
 
-pub(crate) fn load_repo(rt: &mut RepoTree) -> Result<Repo, BoxError> {
+/// The model of a repo tree for the view of `layer` (a layer ID or an
+/// entered set, `Repo::add_entered`).
+pub(crate) fn load_repo(rt: &mut RepoTree, layer: &str) -> Result<Repo, BoxError> {
     let resolved = rt
         .values
         .iter()
@@ -417,6 +460,7 @@ pub(crate) fn load_repo(rt: &mut RepoTree) -> Result<Repo, BoxError> {
     let files = resolved.chain(conflicted).collect();
     let mut repo = Repo::load(files, rt).map_err(|e| other(e.to_string()))?;
     repo.load_contribs(rt).map_err(|e| other(e.to_string()))?;
+    repo.add_entered(layer);
     Ok(repo)
 }
 
@@ -483,6 +527,11 @@ fn set_value(
 /// `repo` (spec §4.6). A commit without the layer has an empty view, so
 /// it needs no map.
 pub(crate) fn path_map(repo: &Repo, layer: &str, remap: bool) -> Result<Remap, BoxError> {
+    if remap && entered_of(layer).is_some() {
+        return Err(other(
+            "a remapped view shows one layer: leave the other layers first",
+        ));
+    }
     if !remap || !repo.layers.contains_key(layer) {
         return Ok(Remap::identity());
     }
@@ -528,7 +577,7 @@ pub(crate) async fn view_sources(
     remap: bool,
 ) -> Result<(RepoTree, BTreeMap<String, String>), BoxError> {
     let mut rt = read_tree(tree, layer).await?;
-    let repo = load_repo(&mut rt)?;
+    let repo = load_repo(&mut rt, layer)?;
     check_metadata(&repo, &rt, layer)?;
     let map = path_map(&repo, layer, remap)?;
     let mut sources = BTreeMap::new();
@@ -577,7 +626,7 @@ fn log_view(what: &str, how: Result<(), &str>) {
 }
 
 /// Append a line to `JJ_LAYER_VIEW_LOG`, if set.
-fn log_line(line: &str) {
+pub(crate) fn log_line(line: &str) {
     let Some(file) = std::env::var_os("JJ_LAYER_VIEW_LOG") else {
         return;
     };
@@ -813,7 +862,7 @@ async fn patch_view(
         return Ok(Err("too many paths"));
     }
     let mut rt = read_paths(new, &ids, &targets).await?;
-    let repo = load_repo(&mut rt)?;
+    let repo = load_repo(&mut rt, layer)?;
     let map = path_map(&repo, layer, remap)?;
     let view = repo.view(layer, &mut Vec::new());
     let mut builder = MergedTreeBuilder::new(old_view.clone());
@@ -887,7 +936,8 @@ fn same(a: &MergedTree, b: &MergedTree) -> bool {
     a.tree_ids_and_labels() == b.tree_ids_and_labels()
 }
 
-/// What a workspace shows: a layer, remapped or not.
+/// What a workspace shows: a layer, remapped or not, or a set of entered
+/// layers (`layer` is then an `entered_id`, and `remap` is false).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub layer: String,
@@ -907,26 +957,80 @@ pub fn record_selection(tx: &mut Transaction, workspace: &WorkspaceName, s: &Sel
 }
 
 impl Selection {
-    /// The attribute value: `remap=<bool> layer=<id>`.
+    /// The selection of an entered set (spec §3.5): no remap with more
+    /// than one layer, or none.
+    pub fn entered(set: &BTreeSet<String>, remap: bool) -> Self {
+        Self {
+            layer: entered_id(set),
+            remap: remap && set.len() == 1,
+        }
+    }
+
+    /// The entered layers: the set, or the one layer.
+    pub fn layers(&self) -> BTreeSet<String> {
+        entered_layers(&self.layer).into_iter().collect()
+    }
+
+    /// The attribute value: `remap=<bool> layer=<id>` for one layer (the
+    /// form from before entered sets, which older binaries read), else
+    /// `remap=false entered=<id>` with a newline between the IDs.
     fn to_attribute(&self) -> String {
-        format!("remap={} layer={}", self.remap, self.layer)
+        match entered_of(&self.layer) {
+            None => format!("remap={} layer={}", self.remap, self.layer),
+            Some(set) => format!("remap={} entered={}", self.remap, set.join("\n")),
+        }
     }
 
     fn from_attribute(value: &str) -> Result<Self, BoxError> {
         let bad = || other(format!("bad jj-layer operation attribute: {value:?}"));
-        let (remap, layer) = value
+        let (remap, rest) = value
             .strip_prefix("remap=")
-            .and_then(|v| v.split_once(" layer="))
+            .and_then(|v| v.split_once(' '))
             .ok_or_else(bad)?;
         let remap = match remap {
             "true" => true,
             "false" => false,
             _ => return Err(bad()),
         };
-        Ok(Self {
-            layer: layer.to_string(),
-            remap,
-        })
+        if let Some(layer) = rest.strip_prefix("layer=") {
+            return Ok(Self {
+                layer: layer.to_string(),
+                remap,
+            });
+        }
+        let set: BTreeSet<String> = rest
+            .strip_prefix("entered=")
+            .ok_or_else(bad)?
+            .split('\n')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        Ok(Self::entered(&set, remap))
+    }
+
+    /// The 3-way merge of concurrent selections: the entered layers of
+    /// `base`, plus the layers that a side added, minus the layers that a
+    /// side removed. Remap: the value of a side that changed it.
+    fn merge(base: &Self, sides: &[&Self]) -> Self {
+        let old = base.layers();
+        let mut added = BTreeSet::new();
+        let mut removed = BTreeSet::new();
+        for s in sides {
+            let set = s.layers();
+            added.extend(set.difference(&old).cloned());
+            removed.extend(old.difference(&set).cloned());
+        }
+        let set: BTreeSet<String> = old
+            .union(&added)
+            .filter(|l| !removed.contains(*l))
+            .cloned()
+            .collect();
+        let remap = sides
+            .iter()
+            .map(|s| s.remap)
+            .find(|r| *r != base.remap)
+            .unwrap_or(base.remap);
+        Self::entered(&set, remap)
     }
 }
 
@@ -948,8 +1052,8 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 ///   Else (`--what remote-tracking`, or `@` changed after `S`): the
 ///   parent.
 /// - `workspace rename`: the parent, under the old name.
-/// - A merge of concurrent operations: the selection that differs from the
-///   one at the common ancestor.
+/// - A merge of concurrent operations: a 3-way merge of the entered
+///   layers against the common ancestor (`Selection::merge`).
 /// - Any other operation: the selection at its parent.
 ///
 /// The attribute key holds the workspace name, so the walk carries the
@@ -1206,6 +1310,15 @@ impl OpLayers {
             }
             None => None,
         };
+        // A set: base plus what each side added, minus what each removed.
+        // A side with no answer (an abandoned history): the side that
+        // differs from the base.
+        if let Some(b) = &base {
+            let known: Vec<&Selection> = sides.iter().flatten().collect();
+            if known.len() == sides.len() {
+                return Ok(Some(Selection::merge(b, &known)));
+            }
+        }
         Ok(sides.iter().find(|s| **s != base).cloned().unwrap_or(base))
     }
 }
@@ -1243,6 +1356,11 @@ impl LayerWorkingCopy {
     /// View of the repo tree. The disk differs from it at refused edits.
     pub(crate) fn view(&self) -> &MergedTree {
         &self.view
+    }
+
+    /// The repo tree of the last check-out or snapshot.
+    pub(crate) fn repo_tree(&self) -> &MergedTree {
+        &self.repo_tree
     }
 
     /// Store of the view trees (`crate::view_store`).
@@ -1390,7 +1508,10 @@ impl LayerWorkingCopy {
 
     /// The layer and remap of this workspace at operation `op`, from the
     /// operation log (`OpLayers`). `None`: no operation sets them.
-    async fn selection_at(&self, op: &OperationId) -> Result<Option<Selection>, BoxError> {
+    pub(crate) async fn selection_at(
+        &self,
+        op: &OperationId,
+    ) -> Result<Option<Selection>, BoxError> {
         if *op == self.state.op {
             return Ok(Some(self.selection()));
         }
@@ -1421,7 +1542,7 @@ impl LayerWorkingCopy {
         walk.at(op.clone(), self.state.workspace.clone()).await
     }
 
-    fn selection(&self) -> Selection {
+    pub(crate) fn selection(&self) -> Selection {
         Selection {
             layer: self.state.layer.clone(),
             remap: self.state.remap,
@@ -1502,6 +1623,7 @@ impl WorkingCopy for LayerWorkingCopy {
             dirty: false,
             pending_view: None,
             adopted: None,
+            left: Vec::new(),
             _lock: lock,
         }))
     }
@@ -1611,6 +1733,9 @@ struct LockedLayerWorkingCopy {
     /// State directory of a parallel first check-out (`par_checkout`).
     /// `finish` moves its tree state into place.
     adopted: Option<PathBuf>,
+    /// Layers that a selection change took out of the view: `finish`
+    /// removes their directories if only ignored files are left.
+    left: Vec<String>,
     _lock: FileLock,
 }
 
@@ -1640,7 +1765,7 @@ impl LockedLayerWorkingCopy {
             return Ok(None);
         };
         let mut meta = read_paths(tree, &ids, &BTreeSet::new()).await?;
-        let map = path_map(&load_repo(&mut meta)?, layer, self.wc.state.remap)?;
+        let map = path_map(&load_repo(&mut meta, layer)?, layer, self.wc.state.remap)?;
         let limit = patch_limit();
         let mut targets = BTreeSet::new();
         let mut diff = view.diff(disk, &EverythingMatcher);
@@ -1699,7 +1824,7 @@ impl LockedLayerWorkingCopy {
         view: &MergedTree,
         disk: &MergedTree,
     ) -> Result<Mapped, BoxError> {
-        let repo = load_repo(rt)?;
+        let repo = load_repo(rt, &self.wc.state.layer)?;
         let layer = self.wc.state.layer.clone();
         let remap = path_map(&repo, &layer, self.wc.state.remap)?;
 
@@ -1809,7 +1934,18 @@ impl LockedLayerWorkingCopy {
     /// Show `s` for the repo tree: `finish` writes the new view to disk.
     /// Refused edits are saved first, as a check-out does.
     async fn switch(&mut self, s: Selection) -> Result<(), BoxError> {
+        prefetch::prefetch_view(&self.wc.repo_tree, &s.layer, None).await?;
         let view = view_tree(&self.wc.repo_tree, &s.layer, s.remap, &self.wc.view_store).await?;
+        // The directories of the layers that leave the view, at real paths.
+        if !s.remap && !self.wc.state.remap {
+            let old = closure_ids(&self.wc.repo_tree, &self.wc.state.layer).await?;
+            let new = closure_ids(&self.wc.repo_tree, &s.layer).await?;
+            self.left = old
+                .difference(&new)
+                .filter(|l| entered_of(l).is_none() && *l != ROOT)
+                .cloned()
+                .collect();
+        }
         self.wc.save_refused(&EverythingMatcher).await?;
         self.wc.state.layer = s.layer;
         self.wc.state.remap = s.remap;
@@ -1836,8 +1972,10 @@ const NOW_ALLOWED: &str = "refused before, and the file did not change since. Th
 /// Print refused edits as a jj warning. jj-cli shows no message from a
 /// working copy, so write to stderr in its format.
 fn warn_refused(layer: &str, refused: &[Diag]) {
-    let mut text =
-        format!("Warning: Layer {layer} refused these edits. They are not in the commit:\n");
+    // "Layer product", "Layers a, b".
+    let name = view_name(layer);
+    let name = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+    let mut text = format!("Warning: {name} refused these edits. They are not in the commit:\n");
     for d in refused {
         text.push_str(&format!("  {} {}: {}\n", d.code, d.path, d.msg));
     }
@@ -1847,6 +1985,107 @@ fn warn_refused(layer: &str, refused: &[Diag]) {
          .jj/working_copy/refused/.\n",
     );
     let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
+/// After `layer` left the view (spec §3.5): a layer that is not checked
+/// out has no directory. Before the check-out of the new view, list the
+/// files under its directory that the check-out leaves (not tracked in
+/// `disk`) and that no ignore rule names. `None`: no directory, or the new
+/// view has paths in it. The ignore rules are the `.gitignore` files on
+/// disk; a file that only a global ignore names counts as not ignored.
+async fn left_files(
+    root: &Path,
+    disk: &MergedTree,
+    view: &MergedTree,
+    layer: &str,
+) -> Result<Option<Vec<String>>, BoxError> {
+    let rp = repo_path(layer)?;
+    let dir = rp.to_fs_path(root)?;
+    if !dir.is_dir() || view.path_value(&rp).await?.is_present() {
+        return Ok(None);
+    }
+    let mut ignores = ignores(&GitIgnoreFile::empty())?;
+    let mut above = RepoPathBuf::root();
+    for name in layer.split('/') {
+        ignores = ignores.chain_with_file(&above, above.to_fs_path(root)?.join(".gitignore"))?;
+        above = repo_path(&match above.is_root() {
+            true => name.to_string(),
+            false => format!("{}/{name}", above.as_internal_file_string()),
+        })?;
+    }
+    let mut found = Vec::new();
+    kept_files(&dir, layer, &ignores, &mut found)?;
+    let mut kept = Vec::new();
+    for p in found {
+        let tracked = match repo_path(&p) {
+            Ok(rp) => disk.path_value(&rp).await?.is_present(),
+            Err(_) => false,
+        };
+        if !tracked {
+            kept.push(p);
+        }
+    }
+    Ok(Some(kept))
+}
+
+/// After the check-out: remove the directory of a layer that left if only
+/// ignored files are left in it (for example build output), as Git's cone
+/// mode does, then each empty directory above it. A directory with
+/// another file (`kept`) stays, with a warning.
+fn remove_left_dir(root: &Path, layer: &str, kept: &[String]) -> Result<(), BoxError> {
+    let dir = repo_path(layer)?.to_fs_path(root)?;
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    if !kept.is_empty() {
+        let mut text = format!(
+            "Warning: Kept {}: layer {layer} left the view, and these files in it are not \
+             ignored:\n",
+            dir.display()
+        );
+        for p in kept.iter().take(20) {
+            text.push_str(&format!("  {p}\n"));
+        }
+        let _ = std::io::stderr().write_all(text.as_bytes());
+        return Ok(());
+    }
+    fs::remove_dir_all(&dir)?;
+    let mut up = dir.parent();
+    while let Some(d) = up.filter(|d| *d != root) {
+        if fs::remove_dir(d).is_err() {
+            break;
+        }
+        up = d.parent();
+    }
+    Ok(())
+}
+
+/// The files under `dir` (repo path `path`) that `ignores` and the
+/// `.gitignore` files below do not ignore.
+fn kept_files(
+    dir: &Path,
+    path: &str,
+    ignores: &Arc<GitIgnoreFile>,
+    out: &mut Vec<String>,
+) -> Result<(), BoxError> {
+    let ignores = ignores.chain_with_file(&repo_path(path)?, dir.join(".gitignore"))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let child = format!("{path}/{}", name.to_string_lossy());
+        let Ok(rp) = repo_path(&child) else {
+            out.push(child);
+            continue;
+        };
+        if entry.file_type()?.is_dir() {
+            if !ignores.matches_dir(&rp) {
+                kept_files(&entry.path(), &child, &ignores, out)?;
+            }
+        } else if !ignores.matches_file(&rp) {
+            out.push(child);
+        }
+    }
+    Ok(())
 }
 
 fn snap_err(e: BoxError) -> SnapshotError {
@@ -1960,6 +2199,9 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
             return Ok(CheckoutStats::default());
         }
         let (layer, remap) = (&self.wc.state.layer, self.wc.state.remap);
+        prefetch::prefetch_view(&tree, layer, Some(&self.wc.repo_tree))
+            .await
+            .map_err(co_err)?;
         let view = next_view(
             &self.wc.repo_tree,
             self.wc.exact_view(),
@@ -2019,6 +2261,9 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
 
     async fn reset(&mut self, commit: &Commit) -> Result<(), ResetError> {
         let tree = commit.tree();
+        prefetch::prefetch_view(&tree, &self.wc.state.layer, None)
+            .await
+            .map_err(reset_err)?;
         let view = view_tree(
             &tree,
             &self.wc.state.layer,
@@ -2035,6 +2280,9 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
 
     async fn recover(&mut self, commit: &Commit) -> Result<(), ResetError> {
         let tree = commit.tree();
+        prefetch::prefetch_view(&tree, &self.wc.state.layer, None)
+            .await
+            .map_err(reset_err)?;
         let view = view_tree(
             &tree,
             &self.wc.state.layer,
@@ -2084,6 +2332,14 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
                 .await
                 .map_err(|e| err("switch the layer", e))?;
         }
+        // Before the check-out: the `.gitignore` files are still on disk.
+        let mut left = Vec::new();
+        for layer in std::mem::take(&mut self.left) {
+            let kept = left_files(&self.wc.wc_path, self.wc.disk(), &self.wc.view, &layer)
+                .await
+                .map_err(|e| err("read the directory of a layer that left", e))?;
+            left.extend(kept.map(|k| (layer, k)));
+        }
         if let Some(view) = self.pending_view.take() {
             self.wc
                 .tree_state
@@ -2091,6 +2347,10 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
                 .await
                 .map_err(|e| err("show uncovered files", e))?;
             self.dirty = true;
+        }
+        for (layer, kept) in left {
+            remove_left_dir(&self.wc.wc_path, &layer, &kept)
+                .map_err(|e| err("remove the directory of a layer that left", e))?;
         }
         if self.dirty {
             self.wc
@@ -2116,5 +2376,72 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         self.wc.state.save(&self.wc.state_path)?;
         self.wc.auto_gc(&self.old_roots).await;
         Ok(Box::new(self.wc))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(ids: &[&str], remap: bool) -> Selection {
+        let set: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
+        Selection::entered(&set, remap)
+    }
+
+    #[test]
+    fn old_attribute_reads_as_one_layer() {
+        let s = Selection::from_attribute("remap=true layer=a b").unwrap();
+        assert_eq!(s, sel(&["a b"], true));
+        assert_eq!(s.to_attribute(), "remap=true layer=a b");
+        assert!(Selection::from_attribute("remap=yes layer=a").is_err());
+        assert!(Selection::from_attribute("remap=false other=a").is_err());
+    }
+
+    #[test]
+    fn entered_attribute_round_trip() {
+        for s in [
+            sel(&[], false),
+            sel(&["a"], false),
+            sel(&["a", "b c"], false),
+        ] {
+            let back = Selection::from_attribute(&s.to_attribute()).unwrap();
+            assert_eq!(back, s, "{:?}", s.to_attribute());
+        }
+        assert_eq!(
+            sel(&["a", "b"], false).to_attribute(),
+            "remap=false entered=a\nb"
+        );
+        // No remap with more than one layer.
+        assert_eq!(sel(&["a", "b"], true), sel(&["a", "b"], false));
+    }
+
+    #[test]
+    fn merge_adds_and_removes_per_side() {
+        let base = sel(&["a", "b"], false);
+        let enter = sel(&["a", "b", "c"], false);
+        let leave = sel(&["a"], false);
+        assert_eq!(
+            Selection::merge(&base, &[&enter, &leave]),
+            sel(&["a", "c"], false)
+        );
+        let other = sel(&["a", "b", "d"], false);
+        assert_eq!(
+            Selection::merge(&base, &[&enter, &other]),
+            sel(&["a", "b", "c", "d"], false)
+        );
+    }
+
+    #[test]
+    fn merge_of_switches() {
+        let base = sel(&["a"], false);
+        // One side switched, the other did not: the switch (as before sets).
+        let x = sel(&["x"], false);
+        assert_eq!(Selection::merge(&base, &[&x, &base]), x);
+        // Both switched: both layers.
+        let y = sel(&["y"], false);
+        assert_eq!(Selection::merge(&base, &[&x, &y]), sel(&["x", "y"], false));
+        // A remap toggle of one layer stays.
+        let remapped = sel(&["a"], true);
+        assert_eq!(Selection::merge(&base, &[&base, &remapped]), remapped);
     }
 }
