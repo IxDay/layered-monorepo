@@ -27,7 +27,7 @@ use layer::model::{
     LAYER_FILE, LayerToml, entered_layers, entered_of, layer_candidates, layer_file_id, prefix,
 };
 
-use crate::wc::{BoxError, closure_ids, closure_matcher, log_line, model_reads, read_blob};
+use crate::wc::{BoxError, closure_ids, closure_matcher, log_line, read_blob, view_reads};
 
 /// The Git directory behind the store, if the backend is Git.
 pub(crate) fn git_dir(store: &Store) -> Option<PathBuf> {
@@ -67,12 +67,14 @@ fn blob_ids(value: &Merge<Option<TreeValue>>, out: &mut BTreeSet<String>) {
 }
 
 /// Fetch the blobs that the view of `layer` (a layer ID or an entered
-/// set) in `tree` needs, if the repo is a partial clone: the `LAYER.toml`
-/// of each closure layer and of each directory above it, the files that
-/// the model reads in the closure directories (`model_reads`), and the own
-/// files of the closure layers. With `since`, a tree whose view blobs are
-/// all present, only the paths that differ from it (unless the closure
-/// differs). Returns the number of blobs it fetched.
+/// set) in `tree` needs, if the repo is a partial clone: the metadata of
+/// the closure layers that the model reads (`view_reads`: `LAYER.toml`,
+/// `contrib.toml`, `.layer/tree/`), and the own files of the closure
+/// layers. No metadata of a nested layer outside the closure: the tree
+/// path tells that it is a layer, and the view needs no more. With
+/// `since`, a tree whose view blobs are all present, only the paths that
+/// differ from it (unless the closure differs). Returns the number of
+/// blobs it fetched.
 pub(crate) async fn prefetch_view(
     tree: &MergedTree,
     layer: &str,
@@ -146,16 +148,6 @@ pub(crate) async fn prefetch_view(
         is_layer.insert(d.to_string(), found);
         Ok(found)
     };
-    // `read_paths` reads the `LAYER.toml` of each directory above a path.
-    for id in &closure {
-        for d in layer_candidates(id).into_iter().skip(1) {
-            let file = format!("{}{LAYER_FILE}", prefix(&d));
-            if let Ok(p) = RepoPathBuf::from_internal_string(&file) {
-                blob_ids(&tree.path_value(&p).await?, &mut oids);
-            }
-        }
-    }
-
     let matcher = closure_matcher(&closure)?;
     let mut entries = Vec::new();
     let same_closure = match since {
@@ -183,7 +175,8 @@ pub(crate) async fn prefetch_view(
     }
     for (path, value) in entries {
         let p = path.as_internal_file_string();
-        let needed = if model_reads(p) {
+        // The metadata of the closure, and the own files of its layers.
+        let needed = if view_reads(p, &closure) {
             true
         } else {
             // The owner: the deepest layer directory above the path.

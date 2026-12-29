@@ -4,6 +4,7 @@
 
 mod clone;
 mod cmd;
+mod layer_index;
 mod op_desc;
 mod par_checkout;
 mod prefetch;

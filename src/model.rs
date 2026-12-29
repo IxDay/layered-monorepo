@@ -181,6 +181,9 @@ pub struct Repo {
     pub layers: BTreeMap<String, Layer>,
     pub diags: Vec<Diag>,
     closures: BTreeMap<String, BTreeSet<String>>,
+    /// The layers whose `LAYER.toml` and contributions `load_with` did not
+    /// read.
+    unread: BTreeSet<String>,
 }
 
 static EMPTY: BTreeSet<String> = BTreeSet::new();
@@ -248,20 +251,41 @@ pub fn check_paths(
 
 impl Repo {
     pub fn load(files: BTreeMap<String, Oid>, blobs: &mut dyn Blobs) -> Result<Self> {
+        Self::load_with(files, blobs, |_| true)
+    }
+
+    /// `load`, but read the `LAYER.toml` of a layer only if `reads` gives
+    /// true for its ID. Another layer has the default config, and
+    /// `load_contribs` reads no contribution of it; it still owns its
+    /// files. The view, `winners`, `writable` and the write-back of a layer
+    /// read only the configs and contributions of its closure: a caller can
+    /// skip the others, for example the nested layers outside the closure
+    /// (docs/jj.md §8.6). Diagnostics of a skipped layer are not complete.
+    pub fn load_with(
+        files: BTreeMap<String, Oid>,
+        blobs: &mut dyn Blobs,
+        reads: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let mut repo = Repo {
             files,
             layers: BTreeMap::new(),
             diags: Vec::new(),
             closures: BTreeMap::new(),
+            unread: BTreeSet::new(),
         };
 
         let ids: Vec<String> = repo.files.keys().filter_map(|p| layer_file_id(p)).collect();
         for id in ids {
             let file = format!("{}{LAYER_FILE}", prefix(&id));
-            let cfg = LayerToml::parse(&blobs.read(&repo.files[&file])?).unwrap_or_else(|msg| {
-                repo.diags.push(Diag::new("E8", &id, &file, msg));
+            let cfg = if !reads(&id) {
+                repo.unread.insert(id.clone());
                 LayerToml::default()
-            });
+            } else {
+                LayerToml::parse(&blobs.read(&repo.files[&file])?).unwrap_or_else(|msg| {
+                    repo.diags.push(Diag::new("E8", &id, &file, msg));
+                    LayerToml::default()
+                })
+            };
             repo.layers.insert(
                 id.clone(),
                 Layer {
@@ -286,7 +310,12 @@ impl Repo {
     /// Load the contributions of all layers (spec §4). Only `check`, `view`,
     /// `override` and `rebase` need them.
     pub fn load_contribs(&mut self, blobs: &mut dyn Blobs) -> Result<()> {
-        let ids: Vec<String> = self.layers.keys().cloned().collect();
+        let ids: Vec<String> = self
+            .layers
+            .keys()
+            .filter(|id| !self.unread.contains(*id))
+            .cloned()
+            .collect();
         for id in ids {
             let contribs = self.layer_contribs(&id, blobs)?;
             self.layers.get_mut(&id).unwrap().contribs = contribs;

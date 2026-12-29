@@ -7,8 +7,8 @@
 //!
 //! State, per worktree, in the Git directory: `layer-entered` (the entered
 //! layers and their closure), `layer-index` (the layer directories of the
-//! HEAD tree), and `info/sparse-checkout` (cone mode, derived from
-//! `layer-entered`). `layer-tree.lock` guards all three.
+//! HEAD tree, `layer_index`), and `info/sparse-checkout` (cone mode,
+//! derived from `layer-entered`). `layer-tree.lock` guards all three.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::git::Git;
+use crate::layer_index::{LayerIndex, write_atomic};
 use crate::model::{
     Blobs, Cone, LAYER_FILE, LayerToml, Oid, ROOT, cone_for, containing_layer, layer_candidates,
     layer_file_id, prefix, writable_from,
@@ -94,15 +95,6 @@ impl State {
     fn write(&self, git: &Git) -> Result<()> {
         write_atomic(&git.git_path(STATE)?, self.text().as_bytes())
     }
-}
-
-/// Replace a file in one step: write a temporary file, then rename it.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut f = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))
 }
 
 /// The lock of the tree clone state of one worktree, held until drop.
@@ -205,20 +197,6 @@ pub struct Tree {
     pub moved: bool,
 }
 
-/// Read the layer index of the worktree: `tree <id>`, then one
-/// `<blob> <LAYER.toml path>` line per layer.
-fn read_index(path: &Path) -> Option<(String, BTreeMap<String, Oid>)> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    let tree = lines.next()?.strip_prefix("tree ")?.to_string();
-    let mut files = BTreeMap::new();
-    for l in lines {
-        let (oid, p) = l.split_once(' ')?;
-        files.insert(p.to_string(), oid.to_string());
-    }
-    Some((tree, files))
-}
-
 impl Tree {
     /// The layers at HEAD. Reads the layer index of the worktree; when HEAD
     /// has another tree, updates it from the diff of the two trees (a full
@@ -238,39 +216,29 @@ impl Tree {
         let top = git.toplevel()?;
         let git = Git::new(&top);
         let tree = git.tree_at("HEAD", ".").context("HEAD has no tree")?;
-        let index = git.git_path(INDEX)?;
-        let (files, moved) = match read_index(&index) {
-            Some((t, files)) if t == tree => (files, false),
+        let path = git.git_path(INDEX)?;
+        let (index, moved) = match LayerIndex::read(&path) {
+            Some(i) if i.tree == tree => (i, false),
             old => {
                 let files = match old {
-                    Some((t, mut files)) => {
+                    Some(LayerIndex { tree: t, mut files }) => {
                         git.layer_files_since(&mut files, &t, &tree)?;
                         files
                     }
                     None => git.layer_files(&tree)?,
                 };
-                let files: BTreeMap<String, Oid> = files
-                    .into_iter()
-                    .filter(|(p, _)| layer_file_id(p).is_some())
-                    .collect();
-                if let Some(p) = files.keys().find(|p| p.contains(['\n', '\r'])) {
-                    bail!("E8 {p:?}: newline in a layer directory name: not supported");
-                }
+                let index = LayerIndex::new(tree, files)?;
                 if save {
-                    let mut text = format!("tree {tree}\n");
-                    for (p, oid) in &files {
-                        text.push_str(&format!("{oid} {p}\n"));
-                    }
-                    write_atomic(&index, text.as_bytes())?;
+                    index.write(&path)?;
                 }
-                (files, true)
+                (index, true)
             }
         };
-        let ids = files.keys().filter_map(|p| layer_file_id(p)).collect();
+        let ids = index.ids();
         Ok(Self {
             git,
-            tree,
-            files,
+            tree: index.tree,
+            files: index.files,
             ids,
             moved,
         })
