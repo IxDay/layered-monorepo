@@ -41,8 +41,11 @@ Test: `checkout_fills_a_no_checkout_clone`. The hook also prints at most
 ## What is left
 
 - `checkout` is now bound by Git: non-cone sparse patterns on a 1M-file
-  index. Cone mode is faster, but it cannot exclude nested layers that are
-  not in the closure (spec §7.3).
+  index. Cone mode can leave out a nested layer too: list the sibling
+  directories of the nested layer, and its parent directory as a parent
+  (direct files only). The tree clone does this ("Tree clone,
+  2026-12-29" below); `layer checkout` still uses non-cone patterns
+  (spec §7.3).
 - The hook loads the full file list (1 s at 1M files). It could read only
   the `LAYER.toml` files. Done: "Hooks, 2026-12-27".
 - No test with deep history (only 2 commits) or large blobs.
@@ -387,3 +390,63 @@ push takes 3.8-5.0 s instead of 7.4-8.6 s. With 4 branches the new
 script ran at the higher maximum load (2.1-2.6 more): a lower bound.
 Same output: 8 of 8 runs equal a fresh build. Same refusals: old and new
 hook give the same exit code and output on 29 push steps.
+
+## Tree clone, 2026-12-29
+
+`mise run tree-scale` (`scripts/tree-scale.nu`) generates a tree of
+layers: `org`, 3,000 repo layers `org/r<i>`, and 2 crate layers in every
+third repo, so 5,001 layers and 1,000,003 files in one commit. It times
+the steps over file:// once each (wall clock). "Before": the build of
+`main` (PR #81: non-cone patterns, a walk of the HEAD tree and the
+skeleton at each enter and leave). "After": this change. Same machine
+and Git as above, 1-minute load 3.9-4.0. Both runs use no fsmonitor.
+
+| Step | Before | After |
+|---|---|---|
+| `layer clone` | 2.58 s | 4.00 s |
+| enter a leaf repo (`org/r1`) | 1.58 s | 1.22 s |
+| enter a middle repo (`org/r3`, 2 crates stay empty) | 2.54 s | 1.10 s |
+| enter a crate (`org/r3/crates/c1`, includes c0) | 2.64 s | 1.30 s |
+| cd hook no-op (`enter --if-stub`, median of 5) | 0.04 s | 0.04 s |
+| `git status` (second run) | 0.27 s | 0.08 s |
+| leave the crate | 2.73 s | 1.34 s |
+
+Same checkout: the 800 files of the three entered layers in both. After
+adds the 3 direct files of `org` (cone mode shows the direct files of
+each directory above a shown one); no file is missing. The index has
+1,000,003 entries in both: 97 MB before, 72 MB after (`index.version`
+4).
+
+Where the time goes after:
+
+- Enter and leave: `git read-tree -m -u HEAD HEAD` takes 1.0 s on the
+  1M-entry index (tree walk 0.42 s, cache tree 0.17 s, index write
+  0.16 s). The rest is one fetch and the state. No tree walk for the
+  layer list: `.git/layer-index` keeps the layer directories of the HEAD
+  tree and changes only by the diff of two trees. No skeleton: only the
+  markers of the layers that come in or go out.
+- `git status`: 0.44 s for the first run after an enter (it writes the
+  index), then 0.08 s. `sparse.expectFilesOutsideOfPatterns` stops the
+  stat of each file outside the cone (all but 803).
+- Clone: `git clone` 0.78 s, `git read-tree -mu HEAD` 0.72 s, the
+  layer list (`git diff-tree` with a glob, a full tree walk once) 0.28
+  s, the 5,001 directories and markers about 0.9 s, the fetch of the
+  `.gitignore` files of the skeleton 0.1 s.
+
+Not used, with the reason measured on this repo:
+
+- `git sparse-checkout reapply` to apply the patterns: 2.2 s for an
+  enter, because in cone mode it looks into each directory outside the
+  cone that is on disk (each empty layer directory, 0.94 s) and expands
+  the index again (0.59 s), and it deletes these directories.
+- The sparse index (`index.sparse=true`). Git 2.56 does not support a
+  directory on disk inside a sparse directory entry, and each empty
+  layer directory is one. With the markers, `git status` expands the
+  whole index each time, and `git checkout` of another commit fails with
+  `fatal: oops in prep_exclude`. Without the markers, `git checkout`
+  stages false changes (`A` and `M` lines for files outside the cone).
+  With no layer directory on disk, the sparse index works. So the sparse
+  index can come back if the skeleton goes or Git supports it.
+
+`tests/cli.rs` tests `git pull` and `git checkout` of another commit in
+a tree clone (`pull_refreshes_the_closure_and_the_skeleton`).
