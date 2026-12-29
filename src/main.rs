@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
@@ -12,7 +12,7 @@ use layer::explicit::{self, Op};
 use layer::git::{Git, is_layer_toml};
 use layer::model::{
     Blobs, Diag, Kind, LAYER_FILE, Oid, ROOT, Record, Repo, check_paths, is_reserved,
-    layer_file_id, prefix, under,
+    layer_file_id, layers_under, prefix, under,
 };
 use layer::rebase;
 use layer::remap::Remap;
@@ -73,10 +73,10 @@ enum Cmd {
     /// to its closure and record it for the hooks. Refused with local
     /// changes outside the new closure, and in a Josh clone.
     Switch { layer: String },
-    /// Make a tree clone (spec §3.5): a partial clone in cone mode, the
-    /// files at the top checked out, and the directory of each layer with
-    /// a marker file. Installs the pre-commit hook (E9) and the hooks that
-    /// follow HEAD moves.
+    /// Make a tree clone (spec §3.5): a partial clone in cone mode with the
+    /// sparse index, only the files at the top checked out. No directory of
+    /// a layer: `layer ls` lists them. Installs the pre-commit hook (E9)
+    /// and the hooks that follow HEAD moves.
     Clone {
         url: String,
         dir: PathBuf,
@@ -85,15 +85,19 @@ enum Cmd {
         no_fsmonitor: bool,
     },
     /// In a tree clone: check out the own files of the layer that holds
-    /// <path> and of the layers it includes. Nested layers stay empty.
-    /// Prints the layers that came in.
+    /// <path> and of the layers it includes. <path> need not exist on disk.
+    /// Nested layers stay out. Prints the layers that came in.
     Enter {
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// For a cd hook: do nothing, fast and silent, when <path> is not in
-        /// a layer of a tree clone, or its layer is already checked out.
-        #[arg(long)]
-        if_stub: bool,
+    },
+    /// In a tree clone: list the layers at or below <path>, one
+    /// `<state>\t<layer>` line each. State: `entered`, `closure` (checked
+    /// out through an entered layer) or `out` (not checked out, no
+    /// directory on disk). <path> need not exist on disk.
+    Ls {
+        #[arg(default_value = ".")]
+        path: PathBuf,
     },
     /// In a tree clone: undo `layer enter` of the layer that holds <path>.
     /// Refused if a layer that leaves has a local change.
@@ -171,8 +175,9 @@ enum HookCmd {
     /// Refuse commits that change files that are not writable (E9).
     PreCommit,
     /// Tree clone, after HEAD moved (post-checkout, post-merge and
-    /// post-rewrite hooks): update the layer index, the closures, the
-    /// sparse checkout and the empty layer directories.
+    /// post-rewrite hooks): update the layer index, the closures and the
+    /// sparse checkout. The post-checkout hook does nothing while a rebase
+    /// runs.
     PostCheckout {
         /// The arguments of the post-checkout hook. The third one is 0
         /// for a checkout of files: nothing to do.
@@ -469,19 +474,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
-        Cmd::Enter { path, if_stub } => {
-            // A cd hook: silent unless the layer of the path is a stub.
-            if if_stub && tree::stub_layer(&git, &path).is_none() {
-                return Ok(ExitCode::SUCCESS);
-            }
+        Cmd::Enter { path } => {
             let (_lock, t) = tree_at(&git)?;
             let rp = tree_path(&git, &path)?;
             let change = t.enter(&rp)?;
             for l in &change.layers {
                 println!("{l}");
             }
-            if change.layers.is_empty() && !if_stub {
+            if change.layers.is_empty() {
                 eprintln!("layer: {} is already entered", change.layer);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Ls { path } => {
+            if !tree::is_tree(&git) {
+                bail!("not a tree clone: make one with `layer clone <url> <dir>`");
+            }
+            let rp = tree_path(&git, &path)?;
+            let t = Tree::read(&git)?;
+            let state = tree::State::read(&git)?.unwrap_or_default();
+            let mut out = std::io::stdout().lock();
+            for (st, id) in layers_under(&t.ids, &state.entered, &state.closure, &rp) {
+                match writeln!(out, "{st}\t{id}") {
+                    // The reader stopped (`layer ls | head -1`): done.
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                    r => r?,
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -561,7 +579,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             hook: HookCmd::PostCheckout { args },
         } => {
             if args.get(2).is_none_or(|flag| flag != "0") {
-                tree::post_checkout(&git)?;
+                tree::post_checkout(&git, args.len() == 3)?;
             }
             Ok(ExitCode::SUCCESS)
         }

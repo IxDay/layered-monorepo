@@ -448,5 +448,103 @@ Not used, with the reason measured on this repo:
   With no layer directory on disk, the sparse index works. So the sparse
   index can come back if the skeleton goes or Git supports it.
 
-`tests/cli.rs` tests `git pull` and `git checkout` of another commit in
-a tree clone (`pull_refreshes_the_closure_and_the_skeleton`).
+The next section does that: the skeleton goes, the sparse index comes
+back, and `git sparse-checkout reapply` applies the patterns.
+
+## Tree clone with the sparse index, 2026-12-29
+
+Decision 2026-12-29: keep Git's sparse index, drop the on-disk skeleton.
+A layer that is not checked out has no directory and no marker.
+`layer ls` lists the layers from the layer index and the state file.
+`layer enter <path>` takes a path that is not on disk. The cd hook and
+`layer enter --if-stub` are gone: you cannot `cd` into a directory that
+does not exist, and a cd into a directory that exists only because it
+holds an entered layer must not enter its parent layer.
+
+`mise run tree-scale -- --before <main build>`, same repo as above
+(5,001 layers, 1,000,003 files), file://, no fsmonitor, 1-minute load
+5-6. "Before": `main` (PR #82, cone mode, no sparse index, skeleton).
+"After": this change.
+
+| Step | Before | After |
+|---|---|---|
+| `layer clone` | 3.95 s | 1.31 s |
+| enter a leaf repo (`org/r1`) | 1.24 s | 0.31 s |
+| `git status`, first after that enter | 0.43 s | 0.02 s |
+| enter a middle repo (`org/r3`, 2 crates stay out) | 1.14 s | 0.22 s |
+| enter a crate (`org/r3/crates/c1`, includes c0) | 1.32 s | 0.32 s |
+| `git status` (warm) | 0.08 s | 0.02 s |
+| leave the crate | 1.34 s | 0.20 s |
+| cd hook no-op (`enter --if-stub`, median of 5) | 0.04 s | gone |
+| `layer ls` at the top, 5,001 lines (median of 5) | - | 0.06 s |
+
+| Index | Before | After |
+|---|---|---|
+| after clone | 73,891,514 B, 1,000,003 entries | 454 B, 1 entry (`org/`) |
+| after enter `org/r1` | 73,891,108 B, 1,000,003 entries | 307,786 B, 3,202 entries |
+| after the 3 enters | 74,211,546 B, 1,000,003 entries | 354,073 B, 3,801 entries |
+
+Entries: `git ls-files --sparse | wc -l` (one entry per sparse
+directory). Same checkout: the 803 files of the entered layers and the
+direct files of `org` in both, no file more or less. After one enter,
+most entries are the sparse directory entries of the 2,999 sibling
+repos of `org/r1`.
+
+`sparse.expectFilesOutsideOfPatterns`: `git status` (warm) takes 0.02 s
+with `true` and with `false` on the sparse index (0.08 s and 0.10 s on
+the full index of main). It does not help any more, so `layer clone`
+does not set it; Git's default (`false`) stays. With `false`, a file
+that a user puts in a layer that is not entered shows in `git status`
+(Git expands the index and takes it in) instead of the failures below.
+
+Changes that the sparse index needs:
+
+- `layer enter` and `layer leave` apply the patterns with `git
+  sparse-checkout reapply`, not `git read-tree -m -u HEAD HEAD`.
+  `read-tree` fails with `unknown file mode for org/ in index` when a
+  sparse directory entry comes into the cone. `reapply` also deletes a
+  directory outside the cone that holds only ignored files (for example
+  `target/`) and warns about one with untracked files, as Git's cone
+  mode does. `layer leave` refuses untracked files first.
+- The post-checkout hook does nothing while a rebase runs
+  (`rebase-merge` or `rebase-apply` in the Git directory). A hook that
+  checks out a new layer during `git pull --rebase` made the rebase
+  fail with `fatal: oops in prep_exclude`. The post-rewrite hook applies
+  the closures at the end.
+
+The index stays sparse. `tests/cli.rs`
+(`sparse_index_stays_sparse_in_each_flow`) runs each command with
+`GIT_TRACE2_PERF` and fails if a Git process (hooks too) logs the
+region `ensure_full_index`: clone, `layer enter`, `layer ls`, `git
+status`, `git add -A`, a commit with the pre-commit hook, `git stash`
+and `stash pop`, `git pull --rebase` of an upstream commit that removes
+a layer, adds a layer and changes an `include`, `git checkout` of an
+older commit, and `layer leave`. None expands the index. Expected
+expansions: `layer leave` when a leaving directory keeps ignored files
+(`reapply` looks into it once, then deletes it), and Git commands while
+a user's file is on disk in a layer that is not entered.
+
+### Git 2.56: a directory inside a sparse directory entry
+
+Minimal repro (Git 2.56.1, macOS), not reported upstream:
+
+```sh
+git init -q repro && cd repro
+mkdir a b && echo a > a/f && echo b > b/f && echo '*.log' > .gitignore
+git add -A && git commit -qm one
+echo b2 > b/f && git commit -qam two
+git sparse-checkout set --cone --sparse-index a   # b/ is one sparse entry
+mkdir b && echo x > b/x.log                       # only an ignored file
+git status          # "hint: The sparse index is expanding to a full index"
+git ls-files --sparse   # b/f, not b/: the index is full again
+git status          # expands again, at each command
+```
+
+A directory with only ignored files inside a sparse directory entry
+makes each Git command expand the whole index, and the index never
+becomes sparse again while the directory exists. With
+`sparse.expectFilesOutsideOfPatterns=true`, PR #82 saw `git checkout`
+of another commit fail with `fatal: oops in prep_exclude`, and this
+change saw the same in `git pull --rebase` when a hook made a layer
+directory during the rebase. Each empty layer directory with its
+ignored `LAYER_NOT_ENTERED` marker was such a directory.

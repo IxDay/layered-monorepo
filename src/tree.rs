@@ -1,8 +1,9 @@
-//! Tree clone (spec §3.5): a partial clone that shows the empty directory
-//! of each layer and fetches the files of a layer only when you enter it.
-//! The rules (`containing_layer`, `cone_for`, `writable_from`) are in
-//! `model`, so a jj working copy can use them too. This module is the Git
-//! client.
+//! Tree clone (spec §3.5): a partial clone with Git's sparse index that
+//! checks out the files of a layer only when you enter it. A layer that
+//! is not checked out has no directory on disk: `layer ls` lists the
+//! layers from tree objects. The rules (`containing_layer`, `cone_for`,
+//! `writable_from`, `layers_under`) are in `model`, so a jj working copy
+//! can use them too. This module is the Git client.
 //!
 //! State, per worktree, in the Git directory: `layer-entered` (the entered
 //! layers and their closure), `layer-index` (the layer directories of the
@@ -25,10 +26,6 @@ use crate::model::{
 
 /// Git config key: `true` in a tree clone.
 pub const TREE_KEY: &str = "layer.tree";
-/// The file in the directory of each layer that is not checked out. Git
-/// ignores it (`info/exclude`).
-pub const MARKER: &str = "LAYER_NOT_ENTERED";
-const MARKER_TEXT: &str = "Layer not checked out: run `layer enter` in this directory.\n";
 const STATE: &str = "layer-entered";
 const INDEX: &str = "layer-index";
 const LOCK: &str = "layer-tree.lock";
@@ -187,39 +184,6 @@ pub fn repo_path(top: &Path, path: &Path) -> Result<Option<String>> {
     Ok(Some(parts.join("/")))
 }
 
-/// The layer of `path` if the cd hook must enter it: in a tree clone, in a
-/// layer, and not checked out. Else `None`. O(depth of the path): a few
-/// Git calls that read tree objects, and the state file. Any error (no
-/// repo, unborn HEAD, non-UTF-8 path) is `None`.
-pub fn stub_layer(git: &Git, path: &Path) -> Option<String> {
-    let out = git
-        .run(&["rev-parse", "--show-toplevel", "--git-path", STATE])
-        .ok()?;
-    let out = String::from_utf8(out).ok()?;
-    let mut lines = out.lines();
-    let top = PathBuf::from(lines.next()?);
-    let state_path = git.dir().join(lines.next()?);
-    // A tree clone has a state file in each worktree.
-    let state = State::read_at(&state_path).ok()??;
-    let rp = repo_path(&top, path).ok()??;
-    // Paths are relative to the directory of git.
-    let git = Git::new(&top);
-    let dirs = layer_candidates(&rp);
-    let files: Vec<String> = dirs
-        .iter()
-        .map(|d| format!("{}{LAYER_FILE}", prefix(d)))
-        .collect();
-    let found = git.tree_blobs("HEAD", files.clone()).ok()?;
-    let layers: BTreeSet<&str> = dirs
-        .iter()
-        .zip(&files)
-        .filter(|(_, f)| found.contains_key(*f))
-        .map(|(d, _)| d.as_str())
-        .collect();
-    let layer = containing_layer(&rp, |d| layers.contains(d))?;
-    (!state.closure.contains(&layer)).then_some(layer)
-}
-
 /// What `enter` or `leave` did.
 pub struct Change {
     /// The layer of the path.
@@ -232,7 +196,6 @@ pub struct Change {
 pub struct Tree {
     /// Git at the top of the work tree: pathspecs are relative to it.
     git: Git,
-    top: PathBuf,
     /// The HEAD tree.
     tree: String,
     /// `LAYER.toml` path to blob ID, for each layer.
@@ -261,6 +224,17 @@ impl Tree {
     /// has another tree, updates it from the diff of the two trees (a full
     /// walk only the first time). Call it with the lock held.
     pub fn load(git: &Git) -> Result<Self> {
+        Self::load_with(git, true)
+    }
+
+    /// The layers at HEAD, for a command that only reads (`layer ls`):
+    /// no lock, and the layer index stays as it is, so the next `refresh`
+    /// still sees that HEAD moved.
+    pub fn read(git: &Git) -> Result<Self> {
+        Self::load_with(git, false)
+    }
+
+    fn load_with(git: &Git, save: bool) -> Result<Self> {
         let top = git.toplevel()?;
         let git = Git::new(&top);
         let tree = git.tree_at("HEAD", ".").context("HEAD has no tree")?;
@@ -282,18 +256,19 @@ impl Tree {
                 if let Some(p) = files.keys().find(|p| p.contains(['\n', '\r'])) {
                     bail!("E8 {p:?}: newline in a layer directory name: not supported");
                 }
-                let mut text = format!("tree {tree}\n");
-                for (p, oid) in &files {
-                    text.push_str(&format!("{oid} {p}\n"));
+                if save {
+                    let mut text = format!("tree {tree}\n");
+                    for (p, oid) in &files {
+                        text.push_str(&format!("{oid} {p}\n"));
+                    }
+                    write_atomic(&index, text.as_bytes())?;
                 }
-                write_atomic(&index, text.as_bytes())?;
                 (files, true)
             }
         };
         let ids = files.keys().filter_map(|p| layer_file_id(p)).collect();
         Ok(Self {
             git,
-            top,
             tree,
             files,
             ids,
@@ -354,17 +329,17 @@ impl Tree {
     }
 
     /// Set the sparse-checkout file to `cone` and update the work tree
-    /// with `git read-tree -m -u HEAD HEAD`: the 2-tree merge of `git
-    /// checkout`, which keeps staged and local changes and fetches the new
-    /// blobs in one request. It refuses (and changes nothing) when a file
-    /// with a local change would leave; the old file then comes back. It
-    /// keeps an untracked file that is in the way of a new one, and says
-    /// so.
+    /// with `git sparse-checkout reapply`. It fetches the new blobs in one
+    /// request. With the sparse index, it reads and writes only the
+    /// entries of the cone and one entry per directory outside it. As in
+    /// Git's cone mode, it removes a directory outside the cone that holds
+    /// only ignored files (build output); it keeps one with an untracked
+    /// file and warns. It keeps a file with a local change that leaves
+    /// (`leave` refuses that first). On failure the old file comes back.
     ///
-    /// Not `git sparse-checkout reapply`: in cone mode it also looks into
-    /// each directory outside the cone that is on disk, so into each empty
-    /// layer directory, and deletes it (1.7 s of 2.2 s at 3000 layers).
-    /// Not `git checkout`: it runs the post-checkout hook.
+    /// Not `git read-tree -m -u HEAD HEAD`: with the sparse index, it
+    /// fails when a sparse directory entry comes into the cone ("unknown
+    /// file mode"). Not `git checkout`: it runs the post-checkout hook.
     fn apply(&self, cone: &Cone) -> Result<()> {
         let path = self.git.git_path("info/sparse-checkout")?;
         let text = cone.file();
@@ -376,90 +351,28 @@ impl Tree {
         write_atomic(&path, text.as_bytes())?;
         // Its messages go to the terminal: for example a file in the way
         // that Git keeps.
-        let args = ["read-tree", "-m", "-u", "HEAD", "HEAD"].map(String::from);
+        let args = ["sparse-checkout", "reapply"].map(String::from);
         let code = self.git.run_inherit(&args)?;
         if code != 0 {
             match old {
                 Some(old) => write_atomic(&path, old.as_bytes())?,
                 None => fs::remove_file(&path)?,
             }
-            bail!("git read-tree -m -u HEAD HEAD failed (exit {code})");
+            bail!("git sparse-checkout reapply failed (exit {code})");
         }
         Ok(())
-    }
-
-    /// The directory and marker of each layer in `ids` that is not in
-    /// `shown`, if missing.
-    fn stubs<'a>(
-        &self,
-        ids: impl IntoIterator<Item = &'a String>,
-        shown: &BTreeSet<String>,
-    ) -> Result<()> {
-        for id in ids
-            .into_iter()
-            .filter(|id| *id != ROOT && !shown.contains(*id))
-        {
-            let dir = self.top.join(id);
-            let marker = dir.join(MARKER);
-            if marker.exists() {
-                continue;
-            }
-            fs::create_dir_all(&dir)
-                .with_context(|| format!("create the directory of layer {id}"))?;
-            fs::write(&marker, MARKER_TEXT)
-                .with_context(|| format!("write {}", marker.display()))?;
-        }
-        Ok(())
-    }
-
-    /// Remove the marker of each layer in `ids`.
-    fn unstub<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
-        for id in ids.into_iter().filter(|id| *id != ROOT) {
-            match fs::remove_file(self.top.join(id).join(MARKER)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Create the directory and marker of each layer that is not checked
-    /// out. Git shows no empty directory and ignores the marker, so `git
-    /// status` stays clean and a commit cannot hold them.
-    ///
-    /// To list untracked files, `git status` reads the `.gitignore` of each
-    /// directory it goes into:
-    /// each layer directory (it holds the marker) and each directory above
-    /// one, from the index if the file is not on disk. Fetch these blobs in
-    /// one request here, not one by one there.
-    fn skeleton(&self, shown: &BTreeSet<String>) -> Result<()> {
-        self.stubs(&self.ids, shown)?;
-        let mut above = BTreeSet::new();
-        for id in self.ids.iter().filter(|id| *id != ROOT) {
-            above.extend(layer_candidates(id));
-        }
-        let ignores = above.iter().map(|d| format!("{}.gitignore", prefix(d)));
-        let found = self.git.tree_blobs(&self.tree, ignores)?;
-        self.git.prefetch(&found.into_values().collect::<Vec<_>>())
     }
 
     /// Check out `next` (the closure of `next.entered`) after `old`. The
     /// state goes first: after a crash, the next command or hook applies it.
-    /// If Git refuses, the old state comes back. Then the markers of the
-    /// layers that left; after a HEAD move, the whole skeleton.
+    /// If Git refuses, the old state comes back.
     fn switch(&self, old: &State, next: &State) -> Result<()> {
         next.write(&self.git)?;
-        self.unstub(next.closure.difference(&old.closure))?;
         if let Err(e) = self.cone(&next.closure).and_then(|c| self.apply(&c)) {
             old.write(&self.git)?;
-            self.stubs(next.closure.difference(&old.closure), &old.closure)?;
             return Err(e);
         }
-        if self.moved {
-            self.skeleton(&next.closure)
-        } else {
-            self.stubs(old.closure.difference(&next.closure), &next.closure)
-        }
+        Ok(())
     }
 
     /// Enter the layer of `path`: add it to the entered layers and check
@@ -521,8 +434,8 @@ impl Tree {
     }
 
     /// After HEAD moved: recompute the closures (an `include` may have
-    /// changed), apply them, and create the directories of new layers.
-    /// Nothing to do if the HEAD tree did not change.
+    /// changed) and apply them. Nothing to do if the HEAD tree did not
+    /// change.
     pub fn refresh(&self) -> Result<()> {
         if !self.moved {
             return Ok(());
@@ -598,9 +511,6 @@ fn settings(git: &Git, fsmonitor: bool) -> Result<()> {
         // smaller index (prefix-compressed paths).
         ("core.untrackedCache", "true"),
         ("index.version", "4"),
-        // Without this, each Git command looks for files outside the
-        // cone: a stat per skipped file (1M on a 1M-file repo).
-        ("sparse.expectFilesOutsideOfPatterns", "true"),
         // `git fetch` (also the lazy fetch of `layer enter`) then runs
         // `git maintenance run --auto`: it packs the small packs of each
         // fetch into one with a multi-pack-index, without a rewrite of the
@@ -621,29 +531,6 @@ fn settings(git: &Git, fsmonitor: bool) -> Result<()> {
 pub fn fsmonitor_supported(git: &Git) -> bool {
     git.run(&["version", "--build-options"])
         .is_ok_and(|o| String::from_utf8_lossy(&o).contains("fsmonitor--daemon"))
-}
-
-/// Add the marker name to `info/exclude` (shared by all worktrees).
-fn exclude_marker(git: &Git) -> Result<()> {
-    let path = git.git_path("info/exclude")?;
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    let line = format!("/**/{MARKER}");
-    if text.lines().any(|l| l == line) {
-        return Ok(());
-    }
-    fs::create_dir_all(path.parent().unwrap())?;
-    let mut f = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)?;
-    if !text.is_empty() && !text.ends_with('\n') {
-        writeln!(f)?;
-    }
-    writeln!(
-        f,
-        "# Tree clone: layer directories that are not checked out\n{line}"
-    )?;
-    Ok(())
 }
 
 /// Install the hooks of a tree clone. An existing other hook stays; a
@@ -678,39 +565,48 @@ fn install_hooks(git: &Git) -> Result<()> {
 }
 
 /// Make a fresh `git clone --filter=blob:none --no-checkout` a tree clone:
-/// cone mode, only the files at the top checked out, the empty directory of
-/// each layer. Returns the number of layers.
+/// cone mode with the sparse index, only the files at the top checked
+/// out. No directory of a layer: `layer ls` lists them. Returns the number
+/// of layers.
 ///
-/// No sparse index: Git 2.56 does not support a directory on disk inside a
-/// sparse directory entry, and each empty layer directory is one. With
-/// it, `git status` expands the whole index each time, `git checkout` of
-/// another commit fails with "oops in prep_exclude" (the marker), and
-/// without the marker it stages false changes (docs/scale.md).
+/// Git 2.56 does not support a directory on disk inside a sparse
+/// directory entry (docs/scale.md, "Tree clone"), so the clone makes
+/// none.
 pub fn init(git: &Git, fsmonitor: bool) -> Result<usize> {
     let top = git.toplevel()?;
     let git = &Git::new(&top);
     let _lock = Lock::take(git)?;
     // Writes `/*` and `!/*/` and sets the per-worktree keys
-    // (`extensions.worktreeConfig`).
-    git.run(&["sparse-checkout", "init", "--cone", "--no-sparse-index"])?;
+    // (`extensions.worktreeConfig`, `index.sparse`).
+    git.run(&["sparse-checkout", "init", "--cone", "--sparse-index"])?;
     settings(git, fsmonitor)?;
-    exclude_marker(git)?;
     // A `clone --no-checkout` has no index: this writes it.
     git.run(&["read-tree", "-mu", "HEAD"])?;
     State::default().write(git)?;
     let t = Tree::load(git)?;
     t.apply(&t.cone(&BTreeSet::new())?)?;
-    t.skeleton(&BTreeSet::new())?;
     // Last: the hooks must not run during the steps above.
     install_hooks(git)?;
     Ok(t.ids.len())
 }
 
 /// `layer hook post-checkout`: refresh the tree clone after HEAD moved.
-/// Nothing in another checkout.
-pub fn post_checkout(git: &Git) -> Result<()> {
+/// Nothing in another checkout. `checkout`: called by the post-checkout
+/// hook, not by post-merge or post-rewrite. Nothing then while a rebase
+/// runs: Git keeps the index of the rebase in memory, and a new directory
+/// on disk inside one of its sparse directory entries stops it ("oops in
+/// prep_exclude"). The post-rewrite hook refreshes at the end, or the
+/// post-checkout hook of `git rebase --abort`.
+pub fn post_checkout(git: &Git, checkout: bool) -> Result<()> {
     if !is_tree(git) {
         return Ok(());
+    }
+    if checkout {
+        for dir in ["rebase-merge", "rebase-apply"] {
+            if git.git_path(dir)?.exists() {
+                return Ok(());
+            }
+        }
     }
     let _lock = Lock::take(git)?;
     Tree::load(git)?.refresh()

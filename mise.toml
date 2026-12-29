@@ -56,7 +56,7 @@ description = "Build the DHHwasRight tree monorepo from the pins in fixtures/dhh
 run = "nu scripts/dhh-fixture.nu"
 
 [tasks.e2e-dhh]
-description = "Tree clone e2e on the DHHwasRight monorepo: skeleton, enter of a repo, of brocanth and of a crate (docs/usage.md §3.5). Not in ci"
+description = "Tree clone e2e on the DHHwasRight monorepo: sparse index, layer ls, enter of a repo, of brocanth and of a crate (docs/usage.md §3.5). Not in ci"
 run = "cargo build --release --locked --bin layer && nu scripts/dhh-e2e.nu"
 
 [tasks.release]
