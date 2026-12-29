@@ -113,24 +113,26 @@ Status (2026-12-28):
 - Open: `checkout` uses non-cone patterns (spec §7.3). No test has deep
   history or large blobs.
 - Tree clone (2026-12-29, spec §3.5, `docs/usage.md` §3.5): `layer
-  clone` makes a partial clone that shows the empty directory of each
-  layer. `layer enter` checks out one layer and fetches only its blobs.
-  `layer leave` undoes it. A cd hook (nushell, zsh) calls `layer enter
-  --if-stub`. `mise run e2e-dhh` runs it on the 11 public repos of the
-  GitHub org DHHwasRight as one local monorepo: 2,646 files, 79 layers
-  on 3 levels (org, 11 repos, 67 brocanth crates). Over file://: clone
-  0.62 s with 9 blobs (the `.gitignore` files of the skeleton); enter
-  jt 0.28 s (56 files: 54 of jt, 2 of the org directory); hook no-op
-  0.04 s; enter brocanth 0.33 s (213 more files, crates stay empty);
-  enter one crate 0.30 s (12 more files); leave it 0.20 s. Git client
-  only. The jj layer working copy is next.
+  clone` makes a partial clone with Git's sparse index and no
+  directory for a layer that is not checked out. `layer ls` lists the
+  layers and their state. `layer enter <path>` checks out one layer and
+  fetches only its blobs; the path need not exist on disk. `layer
+  leave` undoes it. `mise run e2e-dhh` runs it on the 11 public repos
+  of the GitHub org DHHwasRight as one local monorepo: 2,646 files, 79
+  layers on 3 levels (org, 11 repos, 67 brocanth crates). Over
+  file://: clone 0.52 s with no blob; enter jt 0.28 s (56 files: 54 of
+  jt, 2 of the org directory); `layer ls` 0.06 s; enter brocanth 0.30
+  s (213 more files, crates stay out); enter one crate 0.29 s (12 more
+  files); leave it 0.19 s. Index: 33 KB, 345 entries. Git client only.
+  The jj layer working copy is next.
 - Tree clone at scale (2026-12-29, `docs/scale.md`, "Tree clone"):
   cone mode (sibling directories leave out a nested layer), a layer
-  index per HEAD tree, a state file and a lock per worktree, a marker
-  file in each empty layer directory, E9 in the pre-commit hook, and
+  index per HEAD tree, a state file and a lock per worktree, the
+  sparse index (no skeleton on disk), E9 in the pre-commit hook, and
   hooks that follow HEAD moves. At 5,001 layers and 1M files: enter
-  1.1-1.3 s (was 1.6-2.6 s), leave 1.3 s (was 2.7 s), `git status`
-  0.08 s (was 0.27 s); clone 4.0 s (was 2.6 s).
+  0.2-0.3 s (was 1.1-1.3 s), leave 0.2 s (was 1.3 s), `git status`
+  0.02 s (was 0.08 s), clone 1.3 s (was 4.0 s); index 454 B after the
+  clone and 308 KB after an enter (was 72 MB).
 
 ### Phase 2: Per-layer repos with Josh — DONE for model A
 
@@ -319,11 +321,19 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     of commits), jj-server is the planned store, and plain Git users
     work in per-layer Josh clones. Reason: a tree clone (`git clone
     --filter=blob:none`) leaves out blobs but downloads every commit
-    and tree of all history, and its index holds one entry per file
-    (no sparse index, spec §7.3). At about 1M files and a short history
-    this is fine (`docs/scale.md`, "Tree clone": 30 MB of trees, enter
-    1.1-1.3 s, `git status` 0.08 s); tree data grows with history
-    (spec §7.5).
+    and tree of all history. At about 1M files and a short history
+    this is fine (`docs/scale.md`, "Tree clone": 30 MB of trees); tree
+    data grows with history (spec §7.5).
+    Update 2026-12-29: the tree clone drops the on-disk skeleton (the
+    empty directory and `LAYER_NOT_ENTERED` marker of each layer) to
+    keep Git's sparse index. Git 2.56 does not support a directory on
+    disk inside a sparse directory entry, and each empty layer
+    directory was one (`docs/scale.md`, "Tree clone", has a minimal
+    repro to report upstream). Now a layer that is not checked out has
+    no directory, `layer ls` lists the layers, and the cd hook is gone.
+    The index is no longer O(all files): at 1M files, 454 bytes after
+    the clone (was 72 MB), 308 KB after an enter; enter 0.2-0.3 s,
+    `git status` 0.01 s (spec §7.3).
 
 ## 6. Where to read more
 

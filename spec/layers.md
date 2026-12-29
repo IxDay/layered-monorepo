@@ -70,18 +70,29 @@ Rules:
 4. Layer order: X is **above** Y if Y is in the closure of X. Two layers
    are **unordered** if neither is above the other.
 5. **Tree clone** (decision 2026-12-29). A tree clone is a partial clone
-   (no blob in the clone) that shows the empty directory of each layer.
-   Layers nest to any depth, for example org, repo, crate.
+   (no blob in the clone) with Git's sparse index. Layers nest to any
+   depth, for example org, repo, crate. A layer that is not checked out
+   has no directory on disk (decision 2026-12-29: no skeleton, so the
+   index stays sparse). `layer ls` lists the layers.
    - The layer of a path is the deepest layer directory at or above the
      path. A path in no layer directory has no layer.
    - `layer enter <path>` adds the layer of the path to the **entered**
      layers. The checkout then contains, as in rule 1, the own files and
      the `.layer/` directory of each layer in the closure of an entered
-     layer. A nested layer outside these closures stays an empty
-     directory. Its blobs are not fetched.
+     layer. A nested layer outside these closures is not on disk. Its
+     blobs are not fetched. The path need not exist on disk: the layer
+     comes from tree objects.
    - `layer leave <path>` removes the layer of the path from the entered
      layers. Only a layer that `enter` named can leave. It is refused if
      a file that leaves the checkout has a local change or is untracked.
+     A directory that leaves and holds only ignored files (for example
+     build output) is deleted, as Git's cone mode does: a directory on
+     disk inside a sparse directory entry breaks Git 2.56 (§7 limit 3).
+   - `layer ls [<path>]` prints one `<state>\t<layer>` line for each
+     layer at or below the path (default: the current directory), sorted
+     by layer ID. State: `entered`, `closure` (checked out through an
+     entered layer) or `out`. It reads the layer index and the state
+     file, no blob and no full tree walk.
    - The checkout uses Git's cone mode (decision 2026-12-29). A nested
      layer outside the closures is left out: its parent directory shows
      only its direct files, and each sibling directory of the nested
@@ -95,12 +106,6 @@ Rules:
      the sparse-checkout file is derived from it. An entered layer that
      the current commit does not have stays in the state, and comes back
      when a commit has it again.
-   - The directory of each layer that is not checked out holds one marker
-     file, `LAYER_NOT_ENTERED`, with the text "Layer not checked out: run
-     `layer enter` in this directory." `layer clone` adds the marker name
-     to `.git/info/exclude`, so `git status` does not show it and no
-     commit holds it. `layer enter` removes the marker, `layer leave` puts
-     it back.
    - Writable layers in a tree clone: each entered layer, and each layer
      of their closures that no include path from an entered layer marks
      read-only (rule 2, together for all entered layers). The pre-commit
@@ -108,12 +113,12 @@ Rules:
      of the closures and tree objects, so it fetches no other blob.
    - After a commit moves HEAD (checkout, merge, pull, rebase), hooks
      that `layer clone` installs recompute the closures (an `include` can
-     change), apply them, and make the directories of new layers.
+     change) and apply them. While a rebase runs, the post-checkout hook
+     does nothing; the post-rewrite hook applies the closures at the end.
    - A layer ID with a newline is refused (E8). Glob characters (`*`,
      `?`, `[`, `\`) are escaped in the sparse patterns.
-   - The clone fetches the `LAYER.toml` of each entered closure and the
-     `.gitignore` files of each layer directory and each directory above
-     one. Git reads these `.gitignore` files to list untracked files.
+   - The clone fetches the `LAYER.toml` of each entered closure, and the
+     files that the cone shows.
 
 ## 4. Model B: contributions
 
@@ -352,10 +357,11 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer whiteout <path>` | Add a whiteout record for the lower content to the current layer (§4.5). |
 | `layer rebase [<path>...] [--accept]` | 3-way merge each stale override (§4.4). With `--accept`, also refresh the record of each stale whiteout. The paths are targets or directories above them (default: all). Exit 1 if a stale contribution is left. If `contrib.toml` or an override file that the rebase changes differs from `--rev` (an uncommitted change), it stops before any write (exit 2). In a remapped clone (§4.6), the paths are clone paths. `jj layer-rebase` does the same in a live view. |
 | `layer hook pre-commit` | Refuse a commit with E9. In a tree clone, with the writable layers of §3.5. |
-| `layer hook post-checkout [<args>]` | Tree clone, from the post-checkout, post-merge and post-rewrite hooks: after HEAD moved, update the closures, the sparse checkout and the layer directories (§3.5). Nothing for a checkout of files (third argument 0) or when the HEAD tree did not change. |
-| `layer clone <url> <dir> [--no-fsmonitor]` | Make a tree clone (§3.5): `git clone --filter=blob:none --no-checkout -- <url>`, cone mode, the files at the top checked out, the directory and marker of each layer. Installs the pre-commit, post-checkout, post-merge and post-rewrite hooks. Removes the directory on failure if it made it. |
-| `layer enter [<path>] [--if-stub]` | In a tree clone: enter the layer of the path (default: the current directory) and check out its closure (§3.5). Prints the layers that came in. With `--if-stub`, do nothing and print nothing (exit 0) when the path is in no layer, the checkout is not a tree clone, the layer is already checked out, or on any error of that check (for a cd hook). `layer checkout` and `layer switch` are refused in a tree clone. |
+| `layer hook post-checkout [<args>]` | Tree clone, from the post-checkout, post-merge and post-rewrite hooks: after HEAD moved, update the closures and the sparse checkout (§3.5). Nothing for a checkout of files (third argument 0), for the post-checkout hook while a rebase runs, or when the HEAD tree did not change. |
+| `layer clone <url> <dir> [--no-fsmonitor]` | Make a tree clone (§3.5): `git clone --filter=blob:none --no-checkout -- <url>`, cone mode with the sparse index, the files at the top checked out, no layer directory. Installs the pre-commit, post-checkout, post-merge and post-rewrite hooks. Removes the directory on failure if it made it. |
+| `layer enter [<path>]` | In a tree clone: enter the layer of the path (default: the current directory) and check out its closure (§3.5). The path need not exist on disk. Prints the layers that came in. `layer checkout` and `layer switch` are refused in a tree clone. |
 | `layer leave [<path>]` | In a tree clone: undo `layer enter` of the layer of the path (§3.5). Prints the layers that went out. |
+| `layer ls [<path>]` | In a tree clone: one `<state>\t<layer>` line for each layer at or below the path (default: the current directory). State: `entered`, `closure` or `out` (§3.5). |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
 | `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. |
 | `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3: CI gets no reader names). Exit 1 on any error. |
@@ -370,17 +376,21 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
    need server-side read control.
 3. A Phase 1 checkout (`layer checkout`) uses non-cone sparse patterns to
    leave out nested layers. A tree clone uses cone mode (§3.5): it lists
-   the sibling directories of a nested layer that is left out instead.
-   Neither uses Git's sparse index: Git 2.56 does not support a directory
-   on disk inside a sparse directory entry, and each empty layer
-   directory of a tree clone is one (`docs/scale.md`, "Tree clone").
+   the sibling directories of a nested layer that is left out instead,
+   with Git's sparse index. Git 2.56 does not support a directory on
+   disk inside a sparse directory entry (`docs/scale.md`, "Tree clone",
+   has a repro). So a tree clone makes no directory for a layer that is
+   not checked out, and `layer leave` deletes a directory that keeps
+   only ignored files. Do not make a file in a layer that is not
+   entered: run `layer enter` first.
 4. Two layers that change parts of one file: not supported. Use a drop-in
    directory instead.
 5. Size of a tree clone. `git clone --filter=blob:none` leaves out blobs,
    but it still downloads every commit and every tree of all history.
    At about 1M files and a short history this is fine (30 MB of trees for
-   1M files in one commit, `docs/scale.md`). The index also holds one
-   entry per file (no sparse index, limit 3). Tree data grows with
+   1M files in one commit, `docs/scale.md`). The sparse index holds one
+   entry per checked-out file and per directory outside the cone, not
+   one per file of the repo. Tree data grows with
    history, so a repo of Google size (billions of files, millions of
    commits) does not fit. For that size, jj-server is the planned store,
    and plain Git users use per-layer Josh clones (PLAN.md §5, question

@@ -135,9 +135,9 @@ plus `core.untrackedCache=true`. The sparse index
 ([sparse index](https://github.blog/open-source/git/make-your-monorepo-feel-small-with-gits-sparse-index/))
 is not part of the Phase 1 setup: it needs cone mode, and `layer
 checkout` uses non-cone patterns (spec §7.3). The tree clone uses cone
-mode, but Git 2.56 does not support its empty layer directories in a
-sparse index (`docs/scale.md`, "Tree clone"), so it has no sparse index
-either. `layer clone` sets `core.fsmonitor` and `core.untrackedCache`
+mode with the sparse index; for that, it makes no directory for a layer
+that is not checked out (`docs/scale.md`, "Tree clone"). `layer clone`
+sets `core.fsmonitor` and `core.untrackedCache`
 (`docs/usage.md` §3.5); `layer setup` and `layer checkout` can set them
 too, as `scalar` does ([scalar](https://git-scm.com/docs/scalar)).
 

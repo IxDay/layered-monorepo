@@ -1149,6 +1149,39 @@ pub fn layer_candidates(path: &str) -> Vec<String> {
     out
 }
 
+/// The layers at or below `path` (a repo path; `""` or `.` is the whole
+/// tree) in a tree clone, each with its state (spec §3.5, `layer ls`):
+/// `entered`, `closure` (checked out through an entered layer) or `out`
+/// (not checked out). `ids` are all layer IDs of the tree; `closure`
+/// holds the entered layers too.
+pub fn layers_under<'a>(
+    ids: &'a BTreeSet<String>,
+    entered: &[String],
+    closure: &BTreeSet<String>,
+    path: &str,
+) -> Vec<(&'static str, &'a str)> {
+    let path = path.trim_matches('/');
+    let under = |id: &str| {
+        path.is_empty()
+            || path == ROOT
+            || id == path
+            || id.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
+    };
+    ids.iter()
+        .filter(|id| under(id))
+        .map(|id| {
+            let state = if entered.contains(id) {
+                "entered"
+            } else if closure.contains(id) {
+                "closure"
+            } else {
+                "out"
+            };
+            (state, id.as_str())
+        })
+        .collect()
+}
+
 /// Josh filter syntax reserves these characters; generated filters do not quote.
 fn josh_path(path: &str) -> Result<&str> {
     if path.contains([

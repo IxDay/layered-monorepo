@@ -1,9 +1,11 @@
 #!/usr/bin/env nu
 # End-to-end test of the tree clone (spec §3.5) on the DHHwasRight fixture
-# (scripts/dhh-fixture.nu): a partial clone over file:// that shows the
-# directory of each layer with only a marker file, then `layer enter` of a repo (leaf), of
-# brocanth (middle) and of one brocanth crate (third level). Each step
-# checks the files on disk and the local blobs, and prints the time.
+# (scripts/dhh-fixture.nu): a partial clone over file:// with the sparse
+# index and no layer directory on disk, `layer ls`, then `layer enter` of
+# a repo (leaf), of brocanth (middle) and of one brocanth crate (third
+# level) by a path that is not on disk yet. Each step checks the files on
+# disk, the local blobs and that the index stays sparse, and prints the
+# time.
 # Offline when the fetch cache has all pins.
 
 use noindex.nu
@@ -23,7 +25,7 @@ def local-blobs [repo: path] {
 
 # Tracked files that are in the work tree (not skip-worktree).
 def present [repo: path] {
-  git-in $repo ls-files -t | lines | where {|l| $l | str starts-with "H " } | length
+  git-in $repo ls-files --sparse -t | lines | where {|l| $l | str starts-with "H " } | length
 }
 
 # The deepest layer directory at or above `path`.
@@ -54,9 +56,14 @@ def ancestors [path: string] {
   [""] | append (0..<($parts | length) | each {|i| $parts | first ($i + 1) | path join })
 }
 
-# The directory of a layer that is not checked out: only the marker.
-def is-stub [dir: path] {
-  (ls -a $dir | get name | each {|n| $n | path basename }) == ["LAYER_NOT_ENTERED"]
+# `layer ls` of a path: one record per line.
+def layer-ls [bin: path, clone: path, path: string] {
+  ^$bin --repo $clone ls ($clone | path join $path) | lines | parse "{state}\t{layer}"
+}
+
+# The sparse directory entries of the index: none if Git expanded it.
+def sparse-dirs [repo: path] {
+  git-in $repo ls-files --sparse | lines | where {|l| $l | str ends-with "/" } | length
 }
 
 def main [
@@ -82,12 +89,7 @@ def main [
   let pins_count = $pins.repos | columns | length
   let crates = $files | where {|f| $f.path =~ $'^($org)/brocanth/crates/[^/]+/LAYER.toml$' } | get layer
   let crate = $crates | first
-  # `git status` reads the .gitignore of each layer directory (it holds the
-  # marker) and of each directory above one, so the clone fetches these
-  # blobs too (spec §3.5).
-  let layer_dirs = $files | where {|f| $f.path | str ends-with "/LAYER.toml" } | get layer
-  let above = $layer_dirs | each {|d| ancestors $"($d)/x" } | flatten | uniq
-  let ignores = $files | where {|f| ($f.path | path basename) == ".gitignore" and ($f.path | path dirname) in $above } | get oid
+  let layers = 1 + $pins_count + ($crates | length)
 
   mut steps = []
   mut entered = []
@@ -95,7 +97,7 @@ def main [
     [name layer];
     ["clone" ""]
     ["enter jt (leaf)" $"($org)/jt"]
-    ["hook no-op in jt" $"($org)/jt"]
+    ["layer ls at the top" ""]
     ["enter brocanth (middle)" $"($org)/brocanth"]
     ["enter one crate" $crate]
   ]
@@ -103,11 +105,13 @@ def main [
     let t0 = date now
     if $a.name == "clone" {
       ^$bin clone --no-fsmonitor $"file://($mono)" $clone
-    } else if ($a.name | str starts-with "hook") {
-      let out = do { cd ($clone | path join $a.layer); ^$bin enter --if-stub | complete }
-      check ($out.exit_code == 0 and $out.stdout == "" and $out.stderr == "") $"hook no-op: ($out)"
+    } else if ($a.name | str starts-with "layer ls") {
+      let ls = layer-ls $bin $clone ""
+      check (($ls | length) == $layers) $"layer ls: ($ls | length) layers, want ($layers)"
+      check (($ls | where state == entered | get layer) == $entered) $"layer ls: entered ($ls | where state == entered | get layer)"
     } else {
-      let out = do { cd ($clone | path join $a.layer); ^$bin enter --if-stub | complete }
+      # The layer directory is not on disk yet: enter it by path.
+      let out = ^$bin --repo $clone enter ($clone | path join $a.layer) | complete
       check ($out.exit_code == 0) $"enter ($a.layer): ($out.stderr)"
       check ($out.stdout | lines | any {|l| $l == $a.layer }) $"enter ($a.layer) prints it: ($out.stdout)"
       $entered = ($entered | append $a.layer | uniq)
@@ -115,48 +119,48 @@ def main [
     let secs = ((date now) - $t0) / 1sec
     if $a.name == "clone" {
       touch ($clone | path join .git dhh-e2e)
-      # The skeleton: the directory of each repo and each crate, with only
-      # the marker.
-      let repo_dirs = ls -a ($clone | path join $org) | where type == dir | length
-      let crate_dirs = ls ($clone | path join $org brocanth crates) | where type == dir
-      let empty = $crate_dirs | where {|d| is-stub $d.name } | length
-      check ($repo_dirs == ($pins_count)) $"($repo_dirs) repo directories, want ($pins_count)"
-      check (($crate_dirs | length) == ($crates | length)) $"($crate_dirs | length) crate directories"
-      check ($empty == ($crates | length)) $"($empty) empty crate directories"
-      print $"skeleton: ($repo_dirs) repo directories, ($crate_dirs | length) crate directories, each with only the marker"
+      # No layer directory on disk; `layer ls` lists all layers as out.
+      check (not ($clone | path join $org | path exists)) "no org directory after clone"
+      let ls = layer-ls $bin $clone ""
+      check (($ls | length) == $layers and ($ls | all {|l| $l.state == out })) $"layer ls after clone: ($ls | length) layers"
+      print $"clone: no layer directory on disk; layer ls lists ($ls | length) layers, all out"
     }
 
     # The files of the entered layers and the direct files of the
     # directories above them (cone mode), and nothing else: on disk and in
-    # the object store (plus the .gitignore blobs of the skeleton).
+    # the object store. The index stays sparse.
     let parents = [""] | append ($entered | each {|l| ancestors $l } | flatten) | uniq
     let want = $files | where {|f| $f.layer in $entered or ($f.path | path dirname) in $parents }
-    let want_blobs = $want | get oid | append $ignores | uniq | sort
+    let want_blobs = $want | get oid | uniq | sort
     let blobs = local-blobs $clone
     let n = present $clone
+    let sparse = sparse-dirs $clone
     check ($n == ($want | length)) $"($a.name): ($n) files on disk, want ($want | length)"
     check (($blobs | sort) == $want_blobs) $"($a.name): ($blobs | length) local blobs, want ($want_blobs | length)"
     check ((git-in $clone status --porcelain | str trim) == "") $"($a.name): git status is not clean"
-    $steps = ($steps | append {step: $a.name, seconds: ($secs | math round --precision 3), files: $n, blobs: ($blobs | length)})
+    check ($sparse > 0) $"($a.name): the index is not sparse"
+    $steps = ($steps | append {step: $a.name, seconds: ($secs | math round --precision 3), files: $n, blobs: ($blobs | length), "sparse dirs": $sparse})
   }
 
   # Middle layer: its own files yes, the other crates no.
-  let crate_dirs = ls ($clone | path join $org brocanth crates) | where type == dir
-  let empty = $crate_dirs | where {|d| is-stub $d.name } | length
-  check ($empty == ($crates | length) - 1) $"($empty) empty crate directories"
+  let crate_dirs = ls ($clone | path join $org brocanth crates) | where type == dir | get name | each {|d| $d | path basename }
+  check ($crate_dirs == [($crate | path basename)]) $"crate directories on disk: ($crate_dirs)"
   check (($clone | path join $org brocanth Cargo.toml | path exists)) "brocanth/Cargo.toml is checked out"
-  check (($clone | path join $org LAYER_NOT_ENTERED | path exists)) "the org layer is not entered"
+  let ls = layer-ls $bin $clone $"($org)/brocanth"
+  check (($ls | first) == {state: entered, layer: $"($org)/brocanth"}) $"layer ls brocanth: ($ls | first)"
+  check (($ls | where state == out | length) == ($crates | length) - 1) "layer ls: the other crates are out"
+  check ((layer-ls $bin $clone $org | first) == {state: out, layer: $org}) "the org layer is not entered"
 
-  # Leave the crate: its files go, its directory stays.
+  # Leave the crate: its files and its directory go.
   let t0 = date now
   let out = ^$bin --repo $clone leave ($clone | path join $crate) | complete
   let secs = ((date now) - $t0) / 1sec
   check ($out.exit_code == 0 and ($out.stdout | str trim) == $crate) $"leave: ($out)"
-  check (is-stub ($clone | path join $crate)) "the crate directory has only the marker after leave"
+  check (not ($clone | path join $crate | path exists)) "the crate directory is gone after leave"
   check ((git-in $clone status --porcelain | str trim) == "") "git status is clean after leave"
-  $steps = ($steps | append {step: "leave the crate", seconds: ($secs | math round --precision 3), files: (present $clone), blobs: (local-blobs $clone | length)})
+  $steps = ($steps | append {step: "leave the crate", seconds: ($secs | math round --precision 3), files: (present $clone), blobs: (local-blobs $clone | length), "sparse dirs": (sparse-dirs $clone)})
 
-  print $"tree: ($files | length) files, (($crates | length) + $pins_count + 1) layers \(1 org, ($pins_count) repos, ($crates | length) crates); crate: ($crate)"
-  print $".gitignore blobs of the skeleton: ($ignores | uniq | length)"
+  print $"tree: ($files | length) files, ($layers) layers \(1 org, ($pins_count) repos, ($crates | length) crates); crate: ($crate)"
+  print $"index: (ls ($clone | path join .git index) | get size.0 | into int) bytes, (git-in $clone ls-files --sparse | lines | length) entries"
   print ($steps | table --index false)
 }

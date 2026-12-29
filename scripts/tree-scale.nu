@@ -1,10 +1,12 @@
 #!/usr/bin/env nu
 # Scale test of the tree clone (spec §3.5): a generated monorepo with one
 # org layer, many repo layers and crate layers in some repos, then `layer
-# clone`, `layer enter` of a leaf repo, a middle repo and a crate, the cd
-# hook, `git status` and `layer leave`, each timed (wall clock, one run).
-# With --before, the same steps with a second binary (for example the build
-# of origin/main) on the same repo, and the two checkouts are compared.
+# clone`, `layer enter` of a leaf repo, a middle repo and a crate, `layer
+# ls` (or the cd hook of an older binary), `git status` and `layer leave`,
+# each timed (wall clock, one run), and the index size after the clone
+# and after the enters. With --before, the same steps with a second binary
+# (for example the build of origin/main) on the same repo, and the two
+# checkouts are compared.
 # Results: docs/scale.md, "Tree clone".
 #
 # Layout (seeded by the arguments, no randomness):
@@ -89,18 +91,32 @@ def timed [cwd: path, what: string, run: closure] {
 
 # The checked-out files of a clone (not skip-worktree).
 def present [clone: path] {
-  git-in $clone ls-files -t | lines | where {|l| $l | str starts-with "H " } | each {|l| $l | str substring 2.. }
+  git-in $clone ls-files --sparse -t | lines | where {|l| $l | str starts-with "H " } | each {|l| $l | str substring 2.. }
 }
 
-# Run the steps with one binary. Returns the timings and the checkout.
+# The index of a clone: its size in bytes and its entries (`ls-files
+# --sparse`: one entry per sparse directory, not one per file in it).
+def index-size [clone: path, point: string] {
+  let bytes = ls ($clone | path join .git index) | get size.0 | into int
+  let entries = git-in $clone ls-files --sparse | lines | length
+  {point: $point, bytes: $bytes, entries: $entries}
+}
+
+# Run the steps with one binary. Returns the timings, the index sizes and
+# the checkout. A step that the binary does not have (`layer ls`, `enter
+# --if-stub`) is left out.
 def run-steps [bin: path, mono: path, clone: path] {
+  let has_ls = (^$bin --help | lines | any {|l| $l | str trim | str starts-with "ls " })
+  let has_hook = (^$bin enter --help | str contains "if-stub")
   let new = (^$bin clone --help | str contains "no-fsmonitor")
   let flags = if $new { ["--no-fsmonitor"] } else { [] }
   let work = $clone | path dirname
   mut rows = []
+  mut index = []
   let r = timed $work "clone" { ^$bin clone ...$flags $"file://($mono)" $clone }
   $rows = ($rows | append {step: "layer clone", secs: $r.secs})
   touch ($clone | path join .git $MARKER)
+  $index = ($index | append (index-size $clone "after clone"))
   for s in [
     ["enter a leaf repo (org/r1)" "org/r1"]
     ["enter a middle repo (org/r3)" "org/r3"]
@@ -108,20 +124,35 @@ def run-steps [bin: path, mono: path, clone: path] {
   ] {
     let r = timed $clone $s.0 { ^$bin --repo $clone enter ($clone | path join $s.1) }
     $rows = ($rows | append {step: $s.0, secs: $r.secs})
+    if $s.1 == "org/r1" {
+      $index = ($index | append (index-size $clone "after enter org/r1"))
+      let st = timed $clone "status" { ^git status --porcelain }
+      $rows = ($rows | append {step: "`git status` (first after an enter)", secs: $st.secs})
+    }
   }
-  # The cd hook in an entered layer: median of 5.
-  let hook = 0..<5 | each { (timed ($clone | path join org r1) "hook" { ^$bin enter --if-stub }).secs } | math median
-  $rows = ($rows | append {step: "cd hook no-op (`enter --if-stub`)", secs: $hook})
+  if $has_ls {
+    let ls = 0..<5 | each { (timed $clone "ls" { ^$bin --repo $clone ls $clone }).secs } | math median
+    $rows = ($rows | append {step: "`layer ls` at the top (median of 5)", secs: $ls})
+  }
+  if $has_hook {
+    let hook = 0..<5 | each { (timed ($clone | path join org r1) "hook" { ^$bin enter --if-stub }).secs } | math median
+    $rows = ($rows | append {step: "cd hook no-op (`enter --if-stub`, median of 5)", secs: $hook})
+  }
   timed $clone "status" { ^git status --porcelain } | ignore
   let st = timed $clone "status" { ^git status --porcelain }
   if ($st.out | str trim) != "" { error make {msg: $"git status is not clean:\n($st.out)"} }
   $rows = ($rows | append {step: "`git status` (warm)", secs: $st.secs})
+  # The same with the other value of Git's check for files outside the
+  # cone on disk (`layer clone` of main sets true; Git's default is false).
+  let flip = ["-c" "sparse.expectFilesOutsideOfPatterns=true" "status" "--porcelain"]
+  timed $clone "status" { ^git ...$flip } | ignore
+  let st = timed $clone "status" { ^git ...$flip }
+  $rows = ($rows | append {step: "`git status` (warm, expectFilesOutsideOfPatterns=true)", secs: $st.secs})
+  $index = ($index | append (index-size $clone "after 3 enters"))
   let checkout = present $clone
   let r = timed $clone "leave" { ^$bin --repo $clone leave ($clone | path join org r3 crates c1) }
   $rows = ($rows | append {step: "leave the crate", secs: $r.secs})
-  let sparse = git-in $clone ls-files --sparse | lines | length
-  let index_kb = ls ($clone | path join .git index) | get size.0 | into int | $in // 1024
-  {rows: $rows, checkout: $checkout, index_entries: $sparse, index_kb: $index_kb}
+  {rows: $rows, index: $index, checkout: $checkout}
 }
 
 def remove-clone [clone: path] {
@@ -161,21 +192,21 @@ def main [
   let after = run-steps $bin $mono ($work | path join clone-after)
   remove-clone ($work | path join clone-after)
   mut table = $after.rows | rename step after
+  mut index = $after.index | rename point after_bytes after_entries
   if $before != null {
     let b = run-steps ($before | path expand) $mono ($work | path join clone-before)
     remove-clone ($work | path join clone-before)
-    $table = ($table | merge ($b.rows | select secs | rename before) | select step before after)
+    $table = ($b.rows | rename step before | join --outer $table step | select step before after)
+    $index = ($b.index | rename point before_bytes before_entries | join $index point)
     let extra = $after.checkout | where {|p| $p not-in $b.checkout }
     let missing = $b.checkout | where {|p| $p not-in $after.checkout }
     print $"checkout: before ($b.checkout | length) files, after ($after.checkout | length) files"
-    print $"only after \(cone mode, direct files of directories above\): ($extra | str join ', ')"
+    print $"only after: ($extra | str join ', ')"
     if ($missing | is-not-empty) {
       error make {msg: $"files missing after: ($missing | first 20 | str join ', ')"}
     }
-    print $"index: before ($b.index_entries) entries, ($b.index_kb) KiB; after ($after.index_entries) entries, ($after.index_kb) KiB"
-  } else {
-    print $"index: ($after.index_entries) entries, ($after.index_kb) KiB"
   }
+  print ($index | table --index false)
   print ($table | table --index false)
   if not $keep { rm -r $work }
 }

@@ -6,7 +6,8 @@ use anyhow::Result;
 use layer::explicit::{self, Op};
 use layer::model::{
     Blobs, Cone, LayerToml, Repo, check_paths, cone_for, containing_layer, glob_escape,
-    is_reserved, layer_candidates, layer_file_id, sparse_patterns_for, sparse_rule, writable_from,
+    is_reserved, layer_candidates, layer_file_id, layers_under, sparse_patterns_for, sparse_rule,
+    writable_from,
 };
 use layer::rebase;
 
@@ -957,6 +958,37 @@ fn tree_containing_layer() {
         Some(".")
     );
     assert_eq!(layer_candidates("a/b"), ["a/b", "a", "."]);
+}
+
+/// Spec §3.5, `layer ls`: the layers at or below a path, with their state.
+#[test]
+fn tree_layers_under_a_path() {
+    let ids = names(&[
+        "org",
+        "org/b",
+        "org/b/crates/c1",
+        "org/b/crates/c10",
+        "org/bb",
+    ]);
+    let entered = vec!["org/b".to_string()];
+    let closure = names(&["org/b", "org/b/crates/c1"]);
+    let ls = |p: &str| layers_under(&ids, &entered, &closure, p);
+    assert_eq!(
+        ls("org/b"),
+        [
+            ("entered", "org/b"),
+            ("closure", "org/b/crates/c1"),
+            ("out", "org/b/crates/c10"),
+        ]
+    );
+    assert_eq!(ls("org/b/"), ls("org/b"));
+    assert_eq!(ls("org/b/crates/c1"), [("closure", "org/b/crates/c1")]);
+    assert_eq!(ls("org/b/crates/c"), []);
+    assert_eq!(ls("org/b/b.txt"), []);
+    assert_eq!(ls("").len(), 5);
+    assert_eq!(ls("."), ls(""));
+    let root = names(&["."]);
+    assert_eq!(layers_under(&root, &[], &names(&[]), ""), [("out", ".")]);
 }
 
 /// Spec §3.5: the patterns select the own files of each layer of the set;
