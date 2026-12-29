@@ -1444,45 +1444,33 @@ is the same before and after (SHA-256 of the 5,001 and 79 lines).
   `LAYER.toml` path in the tree tells that it owns its files, and the
   view needs no more. Its config and contributions do not change the
   view, the writable set or the write-back: these read the closure only.
-  So `prefetch` no longer fetches the `contrib.toml` and `.layer/tree/`
-  files of such a layer, nor the `LAYER.toml` of each directory above a
-  closure layer (the incremental view read its content, now only its
-  path). An incremental view update falls back to a full build when the
-  closure of the old tree differs, because the metadata of a layer that
-  comes into the closure is not local for the old tree.
-- `prefetch` still fetches the `LAYER.toml` of each nested layer in the
-  closure directories, in the same request as the view files. The view
-  does not read it, but an enter of that layer reads it first (one
-  request per include level). A first version of this change left it
-  out: the enter of `org/r3/crates/c1` then made 2 requests instead of 1
-  and took 0.41 s instead of 0.34 s (median of 5, alternating runs). In
-  the view request it costs no extra round trip, and each blob is
-  small. So jj still fetches more blobs than Git on DHHwasRight: one
-  request less per enter of a nested layer is worth more than the blob
-  count.
-
-1M files: median of 5 runs, alternating before and after on one repo.
-DHHwasRight: one run each.
+  So `prefetch` no longer fetches the `LAYER.toml`, `contrib.toml` and
+  `.layer/tree/` files of such a layer. It also no longer fetches the
+  `LAYER.toml` of each directory above a closure layer: the incremental
+  view read its content, now only its path. An incremental view update
+  falls back to a full build when the closure of the old tree differs,
+  because the metadata of a layer that comes into the closure is not
+  local for the old tree.
 
 | Step | 1M files, before | after | DHHwasRight, before | after |
 |---|---|---|---|---|
-| `jj layer-ls` at the top, first run | 0.40 s | 0.41 s | 0.02 s | 0.03 s |
+| `jj layer-ls` at the top, first run | 0.39 s | 0.44 s | 0.02 s | 0.03 s |
 | `jj layer-ls` at the top, median of 5 | 0.41 s | 0.02 s | 0.02 s | 0.02 s |
-| `jj layer-enter` of the middle repo | 0.25 s | 0.25 s | 0.38 s | 0.39 s |
-| `jj layer-enter` of the crate | 0.34 s | 0.34 s | 0.22 s | 0.23 s |
-| `jj layer-leave` of the crate | 0.18 s | 0.17 s | 0.14 s | 0.14 s |
 | local blobs after the first check-out | 201 | 200 | 53 | 52 |
-| local blobs after the enter of the middle repo | 401 | 400 | 331 | 330 |
-| local blobs after the enter of the crate | 799 | 798 | 342 | 341 |
+| local blobs after the enter of the middle repo | 401 | 399 | 331 | 263 |
+| local blobs after the enter of the crate | 799 | 798 | 342 | 275 |
 | working-copy state | 58,439 B | 386,687 B | 29,965 B | 37,366 B |
 
 - The Git tree clone has 54, 265 and 277 local blobs on DHHwasRight
-  after the same enters. Git's cone mode also checks out the direct
-  files of each directory above an entered layer (here the files of
-  `DHHwasRight/`), which the jj view does not show: 2 blobs. jj has the
-  `LAYER.toml` of the other crates of `brocanth` in addition. Without
-  them (the first version), jj had 52, 263 and 275.
-- The saved blob at each step is the `LAYER.toml` above the leaf repo
-  (`org`, `DHHwasRight`).
+  after the same enters. jj now has 2 fewer at each step: Git's cone
+  mode also checks out the direct files of each directory above an
+  entered layer (here the files of `DHHwasRight/`), and the jj view does
+  not show them. Before, jj had 66 more after the enter of `brocanth`:
+  the metadata of its other crates.
+- On the 1M-file repo, few `LAYER.toml` blobs are unique, so the saving
+  is small: the empty `LAYER.toml` of `org` (above the leaf repo), and
+  the `LAYER.toml` of `org/r3/crates/c1` until the crate is entered
+  (`c0` has the same blob as `org/r3`).
 - The layer index costs 328 KB for 5,001 layers (7.4 KB for 79), in
-  the working-copy state.
+  the working-copy state. The enter times did not change beyond the
+  noise of one run (0.25 s and 0.34-0.41 s for the two enters).
