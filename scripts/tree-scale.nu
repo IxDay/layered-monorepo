@@ -212,7 +212,7 @@ def main [
   print ($index | table --index false)
   print ($table | table --index false)
   if $jj != null {
-    let r = jj-tree steps ($jj | path expand) $mono ($work | path join jj) "org/r1" ["org/r3" "org/r3/crates/c1"] "org/r3/crates/c1" $g.layers
+    let r = jj-tree steps ($jj | path expand) $mono ($work | path join jj) "org/r1" ["org/r3" "org/r3/crates/c1"] "org/r3/crates/c1" $g.layers --top org
     print $"jj: ($r.files) files in the workspace, working-copy state ($r.state_bytes) bytes \(tree_state ($r.tree_state_bytes)), ($r.blobs) local blobs, layer-ls output sha256 ($r.ls_sha256)"
     print ($r.rows | table --index false)
   }

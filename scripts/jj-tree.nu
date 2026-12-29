@@ -42,8 +42,9 @@ def bytes [dir: path] {
 
 # Run the jj steps in `work` (made here, with a marker, and deleted at the
 # end) on the bare repo `mono`. The workspace starts with layer `first`,
-# then enters each of `enters` (by path), and leaves `leave`. `layers`: the
-# number of layers of the tree. Returns the timings and sizes.
+# then enters each of `enters` (by path), leaves `leave`, and enters `top`
+# if set. `layers`: the number of layers of the tree. Returns the timings
+# and sizes.
 export def steps [
   jj: path
   mono: path
@@ -52,6 +53,7 @@ export def steps [
   enters: list<string>
   leave: string
   layers: int
+  --top: string # After the leave, enter this layer (a layer with many nested layers)
 ] {
   if ($work | path exists) {
     if not ($work | path join $MARKER | path exists) {
@@ -117,6 +119,14 @@ export def steps [
   check ($r.out | lines | any {|l| $l == $leave }) $"layer-leave prints ($leave): ($r.out)"
   check (not ($ws | path join $leave | path exists)) $"($leave) is gone after the leave"
   $rows = ($rows | append {step: $"jj layer-leave ($leave)", secs: $r.secs})
+  if $top != null {
+    let r = timed $ws $"enter ($top)" { ^$jj layer-enter $top }
+    check ($r.out | lines | any {|l| $l == $top }) $"layer-enter ($top) prints it: ($r.out)"
+    $rows = ($rows | append {step: $"jj layer-enter ($top) after the leave", secs: $r.secs, blobs: (blob-count $repo)})
+    timed $ws "status" { ^$jj status } | ignore
+    let r = timed $ws "status" { ^$jj status }
+    $rows = ($rows | append {step: $"jj status \(warm, ($top) entered)", secs: $r.secs})
+  }
   rm -r $work
   {rows: $rows, files: $files, state_bytes: $state, tree_state_bytes: $tree_state, blobs: $blobs, ls_sha256: $ls_sha256}
 }
