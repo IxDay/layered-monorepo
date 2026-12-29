@@ -1541,3 +1541,77 @@ fetch` writes a trace2 event log.
   `LAYER.toml` of c1 is read. With no speculative fetch, 2 requests is
   the minimum here, and the Git tree clone also makes 2 (before and
   after). On DHHwasRight the crate includes nothing: 1 request.
+
+#### 8.6.3 Pruned closure walk
+
+The enter of the org layer took 4.8 s on the 1M-file repo, and 0.15 s
+in the Git tree clone. The view of `org` has 3 own files: each
+directory below `org/` is a nested layer. But the view build, the
+prefetch and the full write-back walked each closure directory with a
+prefix matcher, so they read the 1M paths below `org/` and dropped
+them in the model.
+
+`wc::closure_entries` walks each closure directory and stops at a
+subdirectory whose tree has a `LAYER.toml` (a file or a symlink, not
+under `.layer/`) and that is not in the closure. Of such a nested
+layer, only the `LAYER.toml` entry comes: the model needs its path to
+know the owner of the paths below it, and never its content (§8.6.1)
+or the files below it. A closure layer below a nested layer is a root
+of its own walk. So a walk reads the trees of the own files of the
+closure plus one tree per nested layer, whatever the size of the nested
+layers. `JJ_LAYER_VIEW_LOG` gets one line per walk: `closure walk: <n>
+trees, <m> nested layers`.
+
+- jj-lib 0.48 has `DifferenceMatcher`, but a matcher cannot do this:
+  `Matcher::visit` gets a path, not the tree, and only the tree of a
+  subdirectory tells that it is a layer. A matcher would need the list
+  of nested layers first, from a walk or from the layer index of that
+  tree (§8.6.1), which exists only for the tree of `@`. So the walk is
+  explicit: it reads up to `Store::concurrency` trees at once, as
+  `entries_matching` does, through the store's tree cache.
+- Users: `read_tree` (the view build, the full write-back and its E9
+  refusals, `layer-log`, `layer-override`, `layer-rebase`, enter and
+  leave) and `prefetch::layer_blobs`.
+- A conflicted tree keeps the full walk of each closure directory.
+- `patch_view` (the incremental update) diffs two trees: it reads only
+  the subtrees that differ. It now skips a changed path below a nested
+  layer outside the closure, so that a change in many nested layers
+  does not reach `PATCH_LIMIT`. A changed `LAYER.toml` is kept, and an
+  added or removed one still makes a full build.
+- `Repo::closure_fileset` (`jj layer-log`) names only the top nested
+  layers of each closure layer. A nested layer cuts the layers below
+  it, so the fileset is the same, also with the pruned file list.
+- `jj layer-ls` lists all layers, so it reads the layer index. The
+  first run on a tree with no index still walks all trees (0.42 s
+  here).
+- With `JJ_LAYER_VERIFY_VIEW=1` (all tests), the view build and the
+  prefetch also walk all of each closure directory and fail if the view,
+  its diagnostics, the closure fileset or the blob set differ.
+  `JJ_LAYER_NO_PRUNE=1` turns the pruned walk off, to measure both ways.
+
+`scripts/jj-tree.nu` now also enters the top layer after the leave
+(`--top`), then runs `jj status`. Release builds of `origin/main`
+(before) and of this change (after), median of 5 runs, alternating,
+on mains power, 1-minute load 4-5, no sleep during a run. Each run is a
+new partial clone.
+
+| Step | 1M files, before | after | DHHwasRight, before | after |
+|---|---|---|---|---|
+| first check-out of the leaf repo (`layer-add`, `new`) | 0.20 + 0.09 s | 0.21 + 0.10 s | 0.19 + 0.09 s | 0.19 + 0.09 s |
+| enter of the middle repo | 0.25 s | 0.25 s | 0.27 s | 0.26 s |
+| enter of the crate | 0.43 s | 0.43 s | 0.22 s | 0.21 s |
+| `jj layer-ls` at the top, median of 5 | 0.02 s | 0.02 s | 0.02 s | 0.02 s |
+| `jj status` (warm) | 0.02 s | 0.02 s | 0.02 s | 0.02 s |
+| leave of the crate | 0.17 s | 0.17 s | 0.14 s | 0.13 s |
+| enter of the org layer after the leave | 4.88 s | 0.27 s | 0.22 s | 0.21 s |
+| `jj status` (warm, org layer entered) | 0.02 s | 0.02 s | 0.02 s | 0.02 s |
+| local blobs after the org enter | 801 | 801 | 277 | 277 |
+
+- The enter of the org layer is 18 times faster on the 1M-file repo.
+  It is still slower than in Git (0.15 s): the enter walks the closure
+  more than once (prefetch, the E6 check, the check-out), and fetches 3
+  blobs.
+- No other step changed beyond the noise. The local blobs and the
+  `jj layer-ls` output (SHA-256) are the same before and after.
+- On DHHwasRight, the org layer is the root of the tree, and its own
+  files are a large part of it, so the walk saves little.
