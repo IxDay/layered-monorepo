@@ -42,7 +42,7 @@ use crate::layer_index;
 use crate::prefetch;
 use crate::wc::{
     LayerWorkingCopy, Selection, check_metadata, closure_ids, has_layer, load_repo, new_conflicts,
-    path_map, read_tree, record_selection, repo_path, view_sources,
+    path_map, read_tree, record_selection, repo_path, view_model, view_sources,
 };
 
 pub(crate) fn user(e: impl ToString) -> CommandError {
@@ -565,11 +565,10 @@ async fn change(
     prefetch::prefetch_view(&tree, &new.layer, None)
         .await
         .map_err(user)?;
-    view_sources(&tree, &new.layer, new.remap)
+    // The model of the view build gives the E6 check.
+    let (_, repo, _) = view_model(&tree, &new.layer, new.remap)
         .await
         .map_err(user)?;
-    let mut rt = read_tree(&tree, &new.layer).await.map_err(user)?;
-    let repo = load_repo(&mut rt, &new.layer).map_err(user)?;
     let conflicts = new_conflicts(&repo, new);
     if !conflicts.is_empty() {
         let list = conflicts.join("\n  ");

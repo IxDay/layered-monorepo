@@ -463,7 +463,8 @@ fn layer_file_in(t: &Tree) -> Option<&TreeValue> {
 /// walk reads the trees of the own files of `ids` plus one tree per
 /// nested layer, whatever the size of the nested layers (docs/jj.md
 /// §8.6.3). A closure layer below a nested layer is a directory of its
-/// own. A conflicted tree walks all of each directory.
+/// own. Each directory is walked once per command (`dir_walks`). A
+/// conflicted tree walks all of each directory.
 pub(crate) async fn closure_entries(
     tree: &MergedTree,
     ids: &BTreeSet<String>,
@@ -472,54 +473,117 @@ pub(crate) async fn closure_entries(
         Some(root) if !no_prune() => root.clone(),
         _ => return all_closure_entries(tree, ids).await,
     };
-    let store = tree.store();
     let dirs = closure_dirs(ids)?;
-    let mut todo = Vec::new();
-    for dir in &dirs {
-        if dir.is_root() {
-            todo.push((dir.clone(), root.clone()));
-        } else if let Some(Some(TreeValue::Tree(id))) = tree.path_value(dir).await?.as_resolved() {
-            todo.push((dir.clone(), id.clone()));
+    let mut out = Vec::new();
+    for walk in dir_walks(tree, &root, &dirs).await? {
+        let files = walk.files.iter();
+        out.extend(files.map(|(p, v)| (p.clone(), Merge::normal(v.clone()))));
+        // A nested layer in the closure is a directory of its own.
+        for (dir, v) in walk.nested.iter().filter(|(d, _)| !dirs.contains(d)) {
+            let file = format!("{}/{LAYER_FILE}", dir.as_internal_file_string());
+            out.push((repo_path(&file)?, Merge::normal(v.clone())));
         }
     }
-    // Up to `concurrency` reads at once, as `entries_matching` does.
+    Ok(out)
+}
+
+/// The pruned walk of one directory: its entries down to each nested
+/// layer, and each nested layer with the value of its `LAYER.toml`. It
+/// does not depend on the closure, so walks of other closures share it.
+#[derive(Default)]
+struct DirWalk {
+    files: Vec<(RepoPathBuf, TreeValue)>,
+    nested: Vec<(RepoPathBuf, TreeValue)>,
+}
+
+/// The walks of the directories of one root tree. One command reads the
+/// same closure more than once: an enter for the prefetch, the E6 check
+/// and the view in `finish`. Only the last root tree is kept.
+type Walks = Option<(TreeId, HashMap<RepoPathBuf, Arc<DirWalk>>)>;
+static WALKS: std::sync::Mutex<Walks> = std::sync::Mutex::new(None);
+
+/// The walk of each directory of `dirs` in the resolved tree `tree` (root
+/// tree `root`). A directory walked before in this process comes from
+/// `WALKS`. The others are walked together, up to `concurrency` tree
+/// reads at once, as `entries_matching` does. `JJ_LAYER_VIEW_LOG` gets
+/// one line per walked directory.
+async fn dir_walks(
+    tree: &MergedTree,
+    root: &TreeId,
+    dirs: &BTreeSet<RepoPathBuf>,
+) -> Result<Vec<Arc<DirWalk>>, BoxError> {
+    let mut done = HashMap::new();
+    if let Some((id, walks)) = &*WALKS.lock().unwrap_or_else(|e| e.into_inner())
+        && id == root
+    {
+        for d in dirs {
+            if let Some(w) = walks.get(d) {
+                done.insert(d.clone(), w.clone());
+            }
+        }
+    }
+    let (mut starts, mut todo) = (Vec::new(), Vec::new());
+    for dir in dirs.iter().filter(|d| !done.contains_key(*d)) {
+        let id = if dir.is_root() {
+            root.clone()
+        } else if let Ok(Some(TreeValue::Tree(id))) = tree.path_value(dir).await?.into_resolved() {
+            id
+        } else {
+            continue;
+        };
+        todo.push((starts.len(), dir.clone(), id));
+        starts.push((dir.clone(), DirWalk::default(), 0));
+    }
+    let store = tree.store();
     let limit = store.concurrency().max(1);
     let mut reads = futures::stream::FuturesUnordered::new();
-    let (mut out, mut trees, mut nested) = (Vec::new(), 0, 0);
     loop {
         while reads.len() < limit
-            && let Some((dir, id)) = todo.pop()
+            && let Some((i, dir, id)) = todo.pop()
         {
             let store = store.clone();
-            reads.push(async move { store.get_tree(dir, &id).await });
+            reads.push(async move { (i, store.get_tree(dir, &id).await) });
         }
-        let Some(t) = reads.next().await else {
+        let Some((i, t)) = reads.next().await else {
             break;
         };
         let t = t?;
-        trees += 1;
+        let (start, walk, trees) = &mut starts[i];
+        *trees += 1;
         let dir = t.dir();
-        if !dirs.contains(dir)
+        if dir != start.as_ref()
             && let Some(v) = layer_file_in(&t)
         {
-            nested += 1;
-            let file = format!("{}/{LAYER_FILE}", dir.as_internal_file_string());
-            out.push((repo_path(&file)?, Merge::normal(v.clone())));
+            walk.nested.push((dir.to_owned(), v.clone()));
             continue;
         }
         for entry in t.data().entries() {
             let path = dir.join(entry.name());
             match entry.value() {
-                TreeValue::Tree(id) if !dirs.contains(&path) => todo.push((path, id.clone())),
-                TreeValue::Tree(_) => {}
-                v => out.push((path, Merge::normal(v.clone()))),
+                TreeValue::Tree(id) => todo.push((i, path, id.clone())),
+                v => walk.files.push((path, v.clone())),
             }
         }
     }
-    log_line(&format!(
-        "closure walk: {trees} trees, {nested} nested layers"
-    ));
-    Ok(out)
+    let mut cache = WALKS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|(id, _)| id != root) {
+        *cache = Some((root.clone(), HashMap::new()));
+    }
+    let walks = &mut cache.as_mut().expect("set above").1;
+    for (dir, walk, trees) in starts {
+        let name = match dir.is_root() {
+            true => ROOT,
+            false => dir.as_internal_file_string(),
+        };
+        log_line(&format!(
+            "closure walk: {name}: {trees} trees, {} nested layers",
+            walk.nested.len()
+        ));
+        let walk = Arc::new(walk);
+        walks.insert(dir.clone(), walk.clone());
+        done.insert(dir, walk);
+    }
+    Ok(dirs.iter().filter_map(|d| done.remove(d)).collect())
 }
 
 /// All entries of the directories of the layers `ids` (`closure_matcher`).
@@ -732,6 +796,16 @@ pub(crate) async fn view_sources(
     layer: &str,
     remap: bool,
 ) -> Result<(RepoTree, BTreeMap<String, String>), BoxError> {
+    let (rt, _, sources) = view_model(tree, layer, remap).await?;
+    Ok((rt, sources))
+}
+
+/// `view_sources`, and the model of the view.
+pub(crate) async fn view_model(
+    tree: &MergedTree,
+    layer: &str,
+    remap: bool,
+) -> Result<(RepoTree, Repo, BTreeMap<String, String>), BoxError> {
     let mut rt = read_tree(tree, layer).await?;
     let repo = load_repo(&mut rt, layer)?;
     check_metadata(&repo, &rt, layer)?;
@@ -760,7 +834,7 @@ pub(crate) async fn view_sources(
         let shown = map.to_view(&path).map_err(|e| other(e.to_string()))?;
         sources.insert(src, shown);
     }
-    Ok((rt, sources))
+    Ok((rt, repo, sources))
 }
 
 /// Whether the repo tree has a layer with this ID.

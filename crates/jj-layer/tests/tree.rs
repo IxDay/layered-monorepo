@@ -628,7 +628,8 @@ fn enter_and_leave_refuse_while_a_git_rebase_runs() {
 /// The view build walks no tree below a nested layer outside the closure
 /// (docs/jj.md §8.6.3): deep content in `platform/web` does not change
 /// the number of trees that an enter and a leave read for the view of
-/// `platform`. Each test checks the view against a walk of all of the
+/// `platform`. A command walks each closure directory once (docs/jj.md
+/// §8.6.4). Each test checks the view against a walk of all of the
 /// closure directories (`JJ_LAYER_VERIFY_VIEW`).
 #[test]
 fn view_walk_skips_nested_layers() {
@@ -641,9 +642,21 @@ fn view_walk_skips_nested_layers() {
         (enter, ws.walk_log())
     };
     let before = enter_leave(&ws);
-    // platform/web is a nested layer of each walk: one tree, not its files.
+    // One walk per closure directory: the E6 check and the view of
+    // `finish` share it.
+    assert_eq!(walked(&before.0), ["core", "platform", "vault"]);
+    assert_eq!(walked(&before.1), ["core", "platform"]);
+    // platform/web is a nested layer: one tree, not its files.
     for l in before.0.iter().chain(&before.1) {
-        assert!(l.ends_with(", 1 nested layers"), "{before:?}");
+        let nested = if l.starts_with("closure walk: platform:") {
+            1
+        } else {
+            0
+        };
+        assert!(
+            l.ends_with(&format!(", {nested} nested layers")),
+            "{before:?}"
+        );
     }
 
     // Changes in a nested layer outside the closure only: an incremental
@@ -686,4 +699,30 @@ fn view_walk_skips_nested_layers() {
     ws.ok(&ws.dir(), &["layer-switch", "platform/web/deep"]);
     assert_shows(&ws, &["platform/web/deep"]);
     assert_eq!(ws.read("platform/web/deep/x/y/g.txt").unwrap(), "g");
+
+    // In a partial clone, the prefetch walks one include level at a time.
+    // The view shares these walks, also of platform/web, which is a
+    // nested layer of platform and a closure layer.
+    let ws = partial();
+    ws.walk_log();
+    ws.ok(&ws.dir(), &["layer-enter", "product"]);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+    assert_eq!(
+        walked(&ws.walk_log()),
+        ["core", "platform", "platform/web", "product"]
+    );
+}
+
+/// The directories of `closure walk:` lines, sorted. A directory walked
+/// twice shows twice.
+fn walked(lines: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            let rest = l.strip_prefix("closure walk: ").unwrap();
+            rest[..rest.find(": ").unwrap()].to_string()
+        })
+        .collect();
+    dirs.sort();
+    dirs
 }

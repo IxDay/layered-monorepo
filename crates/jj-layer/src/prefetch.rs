@@ -15,9 +15,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use futures::StreamExt as _;
-use jj_lib::backend::TreeValue;
+use jj_lib::backend::{TreeId, TreeValue};
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
@@ -167,7 +168,14 @@ pub(crate) async fn prefetch_view(
     since: Option<&MergedTree>,
 ) -> Result<usize, BoxError> {
     let store = tree.store();
+    let key = git_dir(store)
+        .zip(tree.tree_ids().as_resolved().cloned())
+        .map(|(dir, id)| (dir, id, layer.to_string()));
+    if key.as_ref().is_some_and(|k| done().contains(k)) {
+        return Ok(0);
+    }
     let Some(git) = promisor(store) else {
+        done().extend(key);
         return Ok(0);
     };
     let (mut requests, mut fetched) = (0, 0);
@@ -257,5 +265,14 @@ pub(crate) async fn prefetch_view(
         "prefetch: {} blobs, {fetched} missing, {requests} requests",
         asked.len() + pending.len()
     ));
+    done().extend(key);
     Ok(fetched)
+}
+
+/// The (Git directory, tree, view) of each `prefetch_view` that ended in
+/// this process: the blobs of that view are local. `jj layer-enter` asks
+/// for the same view before its operation and in the switch of `finish`.
+fn done() -> std::sync::MutexGuard<'static, BTreeSet<(PathBuf, TreeId, String)>> {
+    static DONE: Mutex<BTreeSet<(PathBuf, TreeId, String)>> = Mutex::new(BTreeSet::new());
+    DONE.lock().unwrap_or_else(|e| e.into_inner())
 }
