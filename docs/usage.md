@@ -214,11 +214,11 @@ and runs `git diff` on them, so `--stat`, `--name-status` and
 
 A tree clone is for a tree of nested layers, for example an org
 (the root layer), its repos (one layer each) and the crates of a repo
-(sub-layers). The clone shows all layer directories at once, empty.
-The files of a layer arrive only when you enter it. Rules: spec §3.5.
+(sub-layers). The clone shows all layer directories at once. The files
+of a layer arrive only when you enter it. Rules: spec §3.5.
 
 ```sh
-layer clone <monorepo url> mono    # partial clone: no blob, no file
+layer clone <monorepo url> mono    # partial clone: no blob, files at the top only
 cd mono/DHHwasRight/jt && layer enter     # check out jt, fetch only its blobs
 layer enter DHHwasRight/brocanth   # its own files; its crates stay empty
 layer leave DHHwasRight/jt         # remove the files, keep the directory
@@ -232,17 +232,56 @@ layer leave DHHwasRight/jt         # remove the files, keep the directory
   blobs in one request. Nested layers stay empty until you enter them.
   The command prints the layers that came in.
 - `layer leave <path>` undoes `layer enter` of that layer. It refuses
-  when a file of a layer that leaves has a local change.
-- The entered layers are in the Git config (`layer.entered`). The sparse
-  patterns are in `.git/info/sparse-checkout`. No extra file goes into
-  the work tree, and the empty directories never show in `git status`.
-- `layer checkout` and `layer switch` are refused in a tree clone.
+  when a file that leaves has a local change or is untracked.
+- Git's cone mode also checks out the direct files of each directory
+  above an entered layer (for example `DHHwasRight/README.md` when you
+  enter jt), and the files at the top. They belong to other layers: you
+  can read them, and the pre-commit hook refuses their edits (E9).
+- The pre-commit hook refuses a commit that changes a file outside the
+  writable layers (E9): writable are the layers you entered, and the
+  layers they include unless an include marks them `readonly`.
+- Each worktree has its own entered layers: `git worktree add` starts
+  with none. The state is in `.git/layer-entered` (in a linked worktree,
+  in its own Git directory), the patterns in `info/sparse-checkout`.
+- After `git pull`, `git checkout` or `git rebase`, the hooks of `layer
+  clone` (post-checkout, post-merge, post-rewrite) apply a changed
+  `include` and make the directories of new layers.
+- `layer checkout` and `layer switch` are refused in a tree clone. Do not
+  run `git sparse-checkout set`, `add` or `reapply` yourself: in cone
+  mode they delete the empty layer directories.
+
+**Marker file.** The directory of each layer that is not checked out
+holds one file, `LAYER_NOT_ENTERED`: "Layer not checked out: run `layer
+enter` in this directory." `.git/info/exclude` lists it, so `git status`
+does not show it and `git add -A` does not stage it. `layer enter`
+removes it, `layer leave` puts it back.
+
+**Agents and IDEs.** An agent or an IDE does not run the cd hook. When it
+finds `LAYER_NOT_ENTERED` in a directory, it runs `layer enter <dir>`
+(or `layer enter` in that directory) before it reads or edits files
+there. `layer enter` prints the layers that came in, and nothing if the
+layer was already checked out.
+
+**Git settings.** `layer clone` sets these keys:
+
+| Key | Value | Why |
+|---|---|---|
+| `core.sparseCheckout`, `core.sparseCheckoutCone` | `true` (per worktree) | Cone mode (`git sparse-checkout init --cone`). |
+| `index.sparse` | `false` (per worktree) | Git 2.56 breaks with the empty layer directories in a sparse index (`docs/scale.md`, "Tree clone"). |
+| `sparse.expectFilesOutsideOfPatterns` | `true` | No stat of each file outside the cone at each command. |
+| `core.untrackedCache` | `true` | `git status` caches the untracked scan of each directory. |
+| `index.version` | `4` | A smaller index (72 MB, not 97 MB, at 1M files). |
+| `maintenance.auto`, `maintenance.strategy` | `true`, `incremental` | Each fetch of `layer enter` adds a small pack; `git maintenance run --auto` after each fetch packs them with a multi-pack-index, and does not rewrite the first big pack. `git maintenance register` adds the hourly schedule, if you want it. |
+| `core.fsmonitor` | `true` | Only if Git has its file system monitor daemon (`git version --build-options`). `--no-fsmonitor` skips it. |
+| `layer.tree` | `true` | Marks a tree clone. |
 
 **cd hook.** `layer enter --if-stub` is for a hook that runs on each
 `cd`. It does nothing, fast and silent, when the directory is not in a
 tree clone, is in no layer, or its layer is already checked out (about
-40 ms on the DHHwasRight tree). In a layer that is still empty, it
-enters the layer.
+40 ms, also at 1M files: it reads only the trees above the path and the
+state file). It is also silent (exit 0) on an error of that check, for
+example an unborn HEAD or a path that is not UTF-8. In a layer that is
+still empty, it enters the layer.
 
 nushell (`config.nu`):
 
@@ -427,6 +466,7 @@ view update and the check-out path.
 | `release` | Build the release binaries for the scripts. | `mise run release` |
 | `dhh-fixture` | Build the DHHwasRight tree monorepo from the pins. | `mise run dhh-fixture -- --offline` |
 | `e2e-dhh` | Tree clone e2e on the DHHwasRight monorepo. Not in `ci`. | `mise run e2e-dhh` |
+| `tree-scale` | Tree clone timings on a generated tree of 5,001 layers and 1M files; `--before <bin>` compares a second binary. | `mise run tree-scale -- --before /tmp/layer-main` |
 | `jj-scale` | jj-layer timings on a generated repo. | `mise run jj-scale -- --files 100000 --fsmonitor` |
 | `cross-client` | Phase 1, Josh and jj agree on the fixture. | `mise run cross-client -- --only platform` |
 | `e2e-watchman` | jj-layer e2e tests with watchman on. | `mise run e2e-watchman` |

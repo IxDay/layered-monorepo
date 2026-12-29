@@ -131,10 +131,15 @@ and Scalar reports `git status` 12.2 s -> 1.5 s
 For Git (Phase 1 and Josh clones). `core.fsmonitor=true` starts Git's own
 daemon (macOS and Windows since Git 2.37; Linux since Git 2.55,
 [RelNotes 2.55.0](https://github.com/git/git/blob/master/Documentation/RelNotes/2.55.0.adoc)),
-plus `core.untrackedCache=true`. The sparse index is already part of the
-Phase 1 setup ([sparse index](https://github.blog/open-source/git/make-your-monorepo-feel-small-with-gits-sparse-index/)).
-`layer setup` and `layer checkout` can set both keys, as `scalar` does
-([scalar](https://git-scm.com/docs/scalar)).
+plus `core.untrackedCache=true`. The sparse index
+([sparse index](https://github.blog/open-source/git/make-your-monorepo-feel-small-with-gits-sparse-index/))
+is not part of the Phase 1 setup: it needs cone mode, and `layer
+checkout` uses non-cone patterns (spec §7.3). The tree clone uses cone
+mode, but Git 2.56 does not support its empty layer directories in a
+sparse index (`docs/scale.md`, "Tree clone"), so it has no sparse index
+either. `layer clone` sets `core.fsmonitor` and `core.untrackedCache`
+(`docs/usage.md` §3.5); `layer setup` and `layer checkout` can set them
+too, as `scalar` does ([scalar](https://git-scm.com/docs/scalar)).
 
 Effort: 1-2 days (feature flag, `jj-scale.nu --fsmonitor`, tests with
 watchman on, Git keys in `layer setup`).

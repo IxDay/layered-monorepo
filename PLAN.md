@@ -119,9 +119,18 @@ Status (2026-12-28):
   --if-stub`. `mise run e2e-dhh` runs it on the 11 public repos of the
   GitHub org DHHwasRight as one local monorepo: 2,646 files, 79 layers
   on 3 levels (org, 11 repos, 67 brocanth crates). Over file://: clone
-  0.52 s with 1 blob; enter jt 0.32 s (54 files); hook no-op 0.04 s;
-  enter brocanth 0.44 s (213 files, crates stay empty); enter one crate
-  0.43 s (12 files). Git client only. The jj layer working copy is next.
+  0.62 s with 9 blobs (the `.gitignore` files of the skeleton); enter
+  jt 0.28 s (56 files: 54 of jt, 2 of the org directory); hook no-op
+  0.04 s; enter brocanth 0.33 s (213 more files, crates stay empty);
+  enter one crate 0.30 s (12 more files); leave it 0.20 s. Git client
+  only. The jj layer working copy is next.
+- Tree clone at scale (2026-12-29, `docs/scale.md`, "Tree clone"):
+  cone mode (sibling directories leave out a nested layer), a layer
+  index per HEAD tree, a state file and a lock per worktree, a marker
+  file in each empty layer directory, E9 in the pre-commit hook, and
+  hooks that follow HEAD moves. At 5,001 layers and 1M files: enter
+  1.1-1.3 s (was 1.6-2.6 s), leave 1.3 s (was 2.7 s), `git status`
+  0.08 s (was 0.27 s); clone 4.0 s (was 2.6 s).
 
 ### Phase 2: Per-layer repos with Josh — DONE for model A
 
@@ -305,6 +314,16 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     waiter. More speed only through changes that keep M1 (a batched
     queue, a compare-and-swap push, a lower fixed cost per refresh),
     and only if a push-rate target needs it (§8.6 item 1 there).
+14. ~~Scale path past 1M files~~ Decided 2026-12-29: Git stays the
+    source of truth now. For Google size (billions of files, millions
+    of commits), jj-server is the planned store, and plain Git users
+    work in per-layer Josh clones. Reason: a tree clone (`git clone
+    --filter=blob:none`) leaves out blobs but downloads every commit
+    and tree of all history, and its index holds one entry per file
+    (no sparse index, spec §7.3). At about 1M files and a short history
+    this is fine (`docs/scale.md`, "Tree clone": 30 MB of trees, enter
+    1.1-1.3 s, `git status` 0.08 s); tree data grows with history
+    (spec §7.5).
 
 ## 6. Where to read more
 

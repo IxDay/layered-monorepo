@@ -68,6 +68,11 @@ description = "Josh experiments on the fixture (docs/josh.md §3-4)"
 depends = ["release"]
 run = "nu scripts/josh-e2e.nu"
 
+[tasks.tree-scale]
+description = "Tree clone timings on a generated 1M-file tree of layers (docs/scale.md, Tree clone): [--repos N] [--files N] [--before <bin>] [--keep]"
+depends = ["release"]
+run = "nu scripts/tree-scale.nu"
+
 [tasks.josh-scale]
 description = "Josh timings: <repo> <layer> [extra commits] (docs/josh.md §5)"
 depends = ["release"]
