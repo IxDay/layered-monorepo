@@ -615,3 +615,22 @@ power, 1-minute load 3-5. Requests per step in brackets.
   of c1. Before, jj had fetched that `LAYER.toml` early, with no bound.
 - The jj enter of the org layer takes 4.8 s: its view walks the 1M
   paths below `org/`.
+
+Update, same day: pruned closure walk (`docs/jj.md` §8.6.3). The jj
+view build, prefetch and full write-back stop at each nested layer
+outside the closure: they read its `LAYER.toml` entry, not its trees.
+Release builds of `origin/main` (before) and of the change (after),
+median of 5 runs, alternating, mains power, 1-minute load 4-5.
+
+| Step | jj before | jj after | Git tree clone |
+|---|---|---|---|
+| leaf repo (`layer-add`, first check-out) | 0.20 + 0.09 s | 0.21 + 0.10 s | 0.30 s |
+| middle repo | 0.25 s | 0.25 s | 0.24 s |
+| crate | 0.43 s | 0.43 s | 0.37 s |
+| leave the crate | 0.17 s | 0.17 s | 0.21 s |
+| org layer, after the leave | 4.88 s | 0.27 s | 0.15 s |
+| `jj status` (warm), after the crate / after the org enter | 0.02 / 0.02 s | 0.02 / 0.02 s | - |
+| local blobs after the org enter | 801 | 801 | 801 |
+
+The Git column is from the run above. DHHwasRight: no step changed
+beyond the noise (org layer 0.22 s before, 0.21 s after).
