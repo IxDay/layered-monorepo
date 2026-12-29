@@ -16,7 +16,7 @@ are in §5.
 | Item | Value |
 |---|---|
 | jj | `jj-lib` and `jj-cli` 0.48.0, pinned with `=0.48.0` in `crates/jj-layer/Cargo.toml`. 0.48.0 is the latest release; it has all the API the spike needs. The pin is exact because the working-copy traits change between releases. |
-| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap] [--from <workspace>]`, `layer-switch [--remap] [--no-remap]`, `layer-override`, `layer-whiteout`, `layer-rebase`, `layer-restore`, `layer-diff`, `layer-status`, `layer-file-show` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
+| Binary | `jj-layer`: the stock jj CLI plus one working-copy type (`layer`) and the commands `layer-add [--remap] [--from <workspace>]`, `layer-switch [--remap] [--no-remap]`, `layer-enter`, `layer-leave`, `layer-ls` (§8), `layer-override`, `layer-whiteout`, `layer-rebase`, `layer-restore`, `layer-diff`, `layer-status`, `layer-file-show` and `layer-log`. Same pattern as jj's `cli/examples/custom-working-copy`. No stock `jj` binary is needed, so `mise.toml` has no jj entry. |
 | Mapping | `layer::writeback::write_back` (`src/writeback.rs`), a pure function. Remap: `layer::remap::Remap` (`src/remap.rs`), also pure. |
 | Working copy | `crates/jj-layer/src/wc.rs` |
 | Tests | `tests/writeback.rs` (mapping, 25 tests), `tests/remap.rs` (remap, 7 tests), `crates/jj-layer/tests/e2e.rs` (jj end to end, 68 tests), `crates/jj-layer/tests/sequences.rs` (random command sequences against a layer workspace, checked after each step; `JJ_LAYER_SEQ_SEED=<n>` replays a case, `JJ_LAYER_SEQ_CASES=<n>` runs more). All run in `mise run ci`. |
@@ -1188,3 +1188,208 @@ create rate of APFS, not the reads. Numbers: `docs/phase4.md` §3.4,
 "Profile". Its 1M runs used another input (1M files, 50 layers, view
 420,091 files, see §7.1), so do not compare them with the 1M columns of
 this section.
+
+## 8. Entered layers: the tree clone in jj, 2026-12-29
+
+Question: can a jj layer workspace enter layers on demand, as the Git
+tree clone does (spec §3.5), with a partial clone behind it?
+
+Short answer: **yes.** `jj layer-enter <path>`, `jj layer-leave <path>`
+and `jj layer-ls [<path>]` work in a layer workspace. The entered set is
+in the operation log. In a partial Git clone, an enter fetches the blobs
+of the new view in one request. Tests: `crates/jj-layer/tests/tree.rs`
+(10), unit tests in `crates/jj-layer/src/wc.rs` (4) and
+`tests/model.rs` (3).
+
+### 8.1 The view of more than one layer
+
+The view model held one layer (`Selection { layer, remap }`). Rule
+(proposed, then refined): the view of an entered set is the view (spec
+§4.3) of a **virtual layer** that includes each entered layer and owns
+no file (`Repo::add_entered`). So:
+
+- Own files: those of each entered closure (model A union).
+- Contributions: the rules of §4.3 on the union of the closures. A
+  higher layer wins at a path, also across entered layers: if `top`
+  includes `core` and overrides `core/x`, the view shows the override,
+  also for another entered layer that includes `core`. An entered layer
+  that the closure of another one has adds no file.
+- Two entered layers that do not include each other and contribute to
+  the same path give E6. `jj layer-enter` refuses such a set and names
+  the path and both layers. An E6 that a view of one entered layer has
+  already is not new: it is not refused (the view shows the lower file,
+  as for one layer).
+
+Why this rule and not "overrides apply only when they do not conflict":
+the proposal refuses two overrides of one target from layers where one
+is above the other, but spec §4.3 already orders them, and the view of
+the higher layer alone shows the same result. The virtual layer gives
+that order for free, and it is the same code path as one layer:
+`Repo::view`, `winners`, `writable`, `closure` and `write_back` take its
+ID. The ID is a newline and the entered IDs, each after a newline
+(`model::entered_id`). A layer ID cannot have a newline (E8), so no
+layer has it. The ID of one entered layer is its layer ID, so a
+workspace of one layer is unchanged.
+
+After the enter, a commit can still add a conflicting contribution (a
+pull, a rebase). The view then shows the lower file at that path, as a
+view of one layer does with E6; `jj layer-leave` prints a warning when
+its new set has such a path.
+
+Commands that write the contributions of the current layer
+(`layer-override`, `layer-whiteout`, `layer-rebase`) refuse a set of more
+than one layer: the virtual layer owns no `.layer/`. `jj layer-switch
+<layer>` shows one layer, and `jj undo` brings back the set. A remapped
+view shows one layer, so `jj layer-enter` refuses in a remapped view.
+
+### 8.2 The entered set in the operation log (Q1)
+
+The attribute `jj-layer:<workspace>` (§5 item 4) holds the set:
+
+- One layer: `remap=<bool> layer=<id>`, the old form. Older binaries
+  read it, and each workspace from before keeps working (test
+  `old_attribute_form_stays_readable`: an `op restore` to an old-form
+  operation).
+- Another count: `remap=false entered=<id>` with a newline between the
+  IDs (none for an empty set). An older binary fails on it with "bad
+  jj-layer operation attribute".
+
+`layer_state` caches it: one `layer` line, or an `entered_set true` line
+and one `entered <id>` line per layer. `jj layer-enter` and `jj
+layer-leave` write one operation each that sets the attribute and
+rewrites `@` with the same tree, as `jj layer-switch` does, so `jj
+undo`, `jj redo` and `jj op restore` bring back the old set (test
+`undo_redo_and_op_restore_bring_back_the_entered_layers`).
+
+A merge of concurrent operations was "the side that differs from the
+base". For a set, that loses one side. Now it is a 3-way set merge:
+base, plus the layers that a side added, minus the layers that a side
+removed (`Selection::merge`). Remap: the value of a side that changed
+it, and false for any count but one. Two concurrent `layer-switch`
+operations to `x` and `y` now give the set `{x, y}`, not `x` (before:
+an arbitrary side). Test `concurrent_operations_merge_the_entered_layers`
+writes the second operation with `--at-op`; with `--at-op` or
+`--ignore-working-copy`, the commands write only the operation. `jj op
+revert` keeps its rule (§5 item 4): it compares whole sets.
+
+### 8.3 Partial clone (Q2)
+
+jj's Git backend has no lazy fetch: a missing blob is
+`BackendError::ObjectNotFound`, and gix has no promisor fetch. So
+`crates/jj-layer/src/prefetch.rs` fetches before jj reads:
+
+- When: before each view build and check-out of the working copy
+  (`check_out`, a selection change in `finish`, `reset`, `recover`),
+  before the checks of `layer-enter`, `layer-leave`, `layer-switch` and
+  `layer-add`, and before `layer-diff`, `layer-status` and
+  `layer-file-show` build the view of another commit. Only if the Git
+  repo has a promisor remote (`remote.*.promisor` or
+  `extensions.partialClone`).
+- What: the `LAYER.toml` of each closure layer (one request per include
+  level), then in one request the `LAYER.toml` of each directory above a
+  closure layer, the files that the model reads in the closure
+  directories (`LAYER.toml`, `contrib.toml`, `.layer/tree/`), and the own
+  files of the closure layers. A check-out of another commit asks only
+  for the paths that differ from the checked-out tree, unless the
+  closure changed. `git cat-file --batch-check` (no lazy fetch) finds
+  the missing ones; `Git::prefetch` fetches them (`git fetch
+  --filter=blob:none --stdin`).
+- gix finds the new pack without a reopen: on a miss, its object store
+  looks for new packs. The test
+  `partial_clone_fetches_the_blobs_of_an_entered_layer` shows it: the
+  same process fetches, builds the view and checks out the new files.
+  It also checks that the blobs of layers that are not entered stay
+  out, and logs one request for the `LAYER.toml` of `vault` and one
+  for its files.
+- Set-up: a colocated jj repo on a partial clone, with no sparse
+  pattern in the default workspace (`docs/usage.md` §3.5).
+
+**Limit.** Any other jj read of a blob outside the entered layers fails
+hard: `jj diff`, `jj file show` or `jj file annotate` of another layer,
+`jj diff` of an old commit whose blobs were never checked out, a merge
+or `jj rebase` that must merge the content of a file that upstream also
+changed, and `jj layer-rebase` of an override whose base blob is not
+local. Work-around: check out the new commit in the layer workspace
+first (`jj new <commit>`), which fetches the blobs of the view. Tree
+data of all history is still downloaded (spec §7.5); jj-server stays
+the planned store at Google size (PLAN.md §5, question 14).
+
+### 8.4 Writable layers (Q3)
+
+The writable set of a workspace is `Repo::writable` of its view ID: for
+a set, each entered layer, and the layers of their closures that no
+include path from an entered layer marks read-only (`writable_from`),
+as `layer hook pre-commit` does in a Git tree clone (`tree::writable`).
+The write-back refusal (E9) uses this set. It reads only the closure
+directories, as before: the `LAYER.toml` files of the closures and
+their contributions. Test `entered_layers_set_the_writable_layers`:
+with `platform` (includes `core` read-only) and `vault` (includes
+`core`) entered, an edit of `core/LICENSE` is refused, and edits of the
+own files and contributions of both layers land in the right layer.
+
+A new file at a slot or drop-in of a closure layer is a contribution of
+the entered layer that includes the owner. If more than one entered
+layer includes it, the edit is refused (E4, "leave all but one"). With
+one layer, nothing changed.
+
+### 8.5 No directory for a layer outside the view, Git rebase
+
+- The view has only the files of the entered closures, so a layer
+  outside them has no directory: no skeleton, as in a Git tree clone.
+  A leave (also an undo of an enter, or an `op restore`) removes the
+  files of the layers that leave. After the check-out, it removes the
+  directory of each such layer if only ignored files are in it (build
+  output), and then each empty directory above it. A directory with
+  another file stays, with a warning. The ignore rules are the
+  `.gitignore` files on disk, read before the check-out removes them
+  (test `leave_removes_a_directory_with_only_ignored_files`).
+- `jj layer-enter` and `jj layer-leave` refuse while a Git rebase runs
+  in the Git repo behind the workspace (`rebase-merge` or
+  `rebase-apply` in it): jj imports the moving `HEAD` of Git at each
+  command, and the fetch would write to the repo of the rebase (test
+  `enter_and_leave_refuse_while_a_git_rebase_runs`). A layer workspace
+  is never the work tree of Git (the colocated work tree is the default
+  workspace), so no jj-layer check-out touches the work tree of the
+  rebase.
+- `jj layer-ls [<path>]` gives the same lines as `layer ls`
+  (`model::layers_under`). It reads tree objects under the path and the
+  `LAYER.toml` files of the closures. It has no index cache, unlike
+  `layer ls` (`.git/layer-index`).
+
+### 8.6 Scale
+
+`mise run tree-scale -- --jj <jj-layer>` and `nu scripts/dhh-e2e.nu
+--jj <jj-layer>` (release builds, `scripts/jj-tree.nu`): a colocated jj
+repo on a partial clone over file://, a layer workspace of a leaf repo,
+then an enter of a middle repo (its crates stay out) and of a crate
+that includes another crate, `jj layer-ls` at the top, `jj status`,
+and a leave of the crate. Wall time, one run, 1-minute load 4-5.
+
+| Step | 1M files, 5,001 layers | DHHwasRight, 2,646 files, 79 layers |
+|---|---|---|
+| partial fetch (Git, no blob) | 0.83 s | 0.09 s |
+| `jj git init --colocate` | 0.10 s | 0.09 s |
+| default workspace on `main`, no files | 0.45 s | 0.08 s |
+| `jj layer-add` of the leaf repo | 0.30 s | 0.28 s |
+| `jj new main@origin` (first check-out) | 0.09 s | 0.10 s |
+| `jj layer-enter` of the middle repo | 0.25 s | 0.38 s |
+| `jj layer-enter` of the crate | 0.34 s | 0.23 s |
+| `jj layer-ls` at the top (median of 5) | 0.41 s | 0.02 s |
+| `jj status` (warm) | 0.03 s | 0.02 s |
+| `jj layer-leave` of the crate | 0.18 s | 0.14 s |
+| files in the workspace after the enters | 800 | 279 |
+| working-copy state (`.jj/working_copy`) | 58,439 B (`tree_state` 32,626 B) | 29,965 B (`tree_state` 17,378 B) |
+| local blobs | 799 | 342 |
+
+- An enter costs about as much as `layer enter` in a Git tree clone
+  (0.22-0.32 s, `docs/scale.md`). The working-copy state grows with the
+  files of the view, not with the repo.
+- `jj layer-ls` at the top walks all trees of the commit (1M files in
+  0.41 s); `layer ls` reads its cached layer index (0.05 s). A cache in
+  `layer_state` is possible if this matters.
+- Local blobs: the Git tree clone fetches 277 on DHHwasRight, the jj
+  workspace 342. The view build reads the `LAYER.toml` of each nested
+  layer under a closure directory (here the other crates of `brocanth`)
+  to know which files they own; the cone of Git does not need them. The
+  jj view has 2 files fewer: no direct files of the directories above a
+  layer.

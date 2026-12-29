@@ -334,6 +334,13 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     The index is no longer O(all files): at 1M files, 454 bytes after
     the clone (was 72 MB), 308 KB after an enter; enter 0.2-0.3 s,
     `git status` 0.01 s (spec §7.3).
+    Update 2026-12-29 (jj): a jj layer workspace enters layers too (`jj
+    layer-enter`, `layer-leave`, `layer-ls`, `docs/jj.md` §8). The view
+    of the entered set is the view of a virtual layer that includes
+    them; the set is in the operation log; on a partial Git clone, an
+    enter fetches the blobs of the new view in one request (jj's Git
+    backend has no lazy fetch, so other reads outside the set fail). At
+    1M files: enter 0.25-0.34 s, working-copy state 58 KB for 800 files.
 
 ## 6. Where to read more
 

@@ -6,8 +6,9 @@
 # each timed (wall clock, one run), and the index size after the clone
 # and after the enters. With --before, the same steps with a second binary
 # (for example the build of origin/main) on the same repo, and the two
-# checkouts are compared.
-# Results: docs/scale.md, "Tree clone".
+# checkouts are compared. With --jj, the same enters in a jj layer
+# workspace on a partial clone (scripts/jj-tree.nu).
+# Results: docs/scale.md, "Tree clone" and "jj tree clone".
 #
 # Layout (seeded by the arguments, no randomness):
 #
@@ -21,6 +22,7 @@
 # clone after its run, and the monorepo at the end (unless --keep).
 
 use noindex.nu
+use jj-tree.nu
 
 const MARKER = ".tree-scale-work"
 
@@ -171,6 +173,7 @@ def main [
   --bin: path           # The layer binary. Default: $CARGO_TARGET_DIR/release/layer, else target/release/layer
   --before: path        # A second layer binary to time on the same repo
   --keep                # Keep the work folder
+  --jj: path            # Also time the jj steps (scripts/jj-tree.nu) with this jj-layer binary
 ] {
   let top = $env.FILE_PWD | path dirname
   let work = $work | default (noindex root $top | path join tree-scale) | path expand
@@ -208,5 +211,10 @@ def main [
   }
   print ($index | table --index false)
   print ($table | table --index false)
+  if $jj != null {
+    let r = jj-tree steps ($jj | path expand) $mono ($work | path join jj) "org/r1" ["org/r3" "org/r3/crates/c1"] "org/r3/crates/c1" $g.layers
+    print $"jj: ($r.files) files in the workspace, working-copy state ($r.state_bytes) bytes \(tree_state ($r.tree_state_bytes)), ($r.blobs) local blobs"
+    print ($r.rows | table --index false)
+  }
   if not $keep { rm -r $work }
 }

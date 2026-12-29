@@ -128,9 +128,9 @@ few dozen pushes (`docs/josh.md` §9).
 
 ### 3.3 jj layer workspace
 
-A layer workspace shows the model B view of one layer. Each edit maps
-back to the correct repo path when jj takes a snapshot. Details:
-`docs/jj.md`.
+A layer workspace shows the model B view of one layer, or of a set of
+entered layers (§3.5). Each edit maps back to the correct repo path when
+jj takes a snapshot. Details: `docs/jj.md`.
 
 ```sh
 jj git clone --no-colocate <monorepo url> mono && cd mono
@@ -154,6 +154,9 @@ Commands in a layer workspace. All paths are view paths.
 | Command | Example | Does |
 |---|---|---|
 | `layer-switch` | `jj layer-switch platform` | Show another layer. `--remap` or `--no-remap` toggles the remap. `jj undo` brings back the old layer. |
+| `layer-enter` | `jj layer-enter vault` | Add the layer of a path to the shown layers (§3.5). `jj undo` takes it out again. |
+| `layer-leave` | `jj layer-leave vault` | Remove a layer that `layer-enter` added. |
+| `layer-ls` | `jj layer-ls org` | One `<state>\t<layer>` line per layer at or below the path, as `layer ls`. |
 | `layer-status` | `jj layer-status` | Changes of `@` in the view, refused edits and view conflicts. |
 | `layer-diff` | `jj layer-diff -r @-` | Diff of two views. `--from` and `--to` take revisions. Default: `@-` against `@`. Takes the `jj diff` format flags. |
 | `layer-log` | `jj layer-log -- core/config.yaml` | `jj log` of the commits that touch the closure. Paths after `--` limit it. `--print-revset` prints the revset. |
@@ -286,6 +289,51 @@ hook: you cannot `cd` into a layer that is not on disk.
 | `maintenance.auto`, `maintenance.strategy` | `true`, `incremental` | Each fetch of `layer enter` adds a small pack; `git maintenance run --auto` after each fetch packs them with a multi-pack-index, and does not rewrite the first big pack. `git maintenance register` adds the hourly schedule, if you want it. |
 | `core.fsmonitor` | `true` | Only if Git has its file system monitor daemon (`git version --build-options`). `--no-fsmonitor` skips it. |
 | `layer.tree` | `true` | Marks a tree clone. |
+
+**jj.** A jj layer workspace enters layers the same way. The view is
+the model B view (§3.3) of all entered layers together. Details and
+limits: `docs/jj.md` §8.
+
+```sh
+git init mono && cd mono           # a partial clone that jj can use
+git remote add origin <monorepo url>
+git config remote.origin.promisor true
+git config remote.origin.partialclonefilter blob:none
+git fetch --filter=blob:none origin
+jj git init --colocate
+jj sparse set --clear              # the default workspace reads no blob
+jj new main@origin
+jj layer-add ../ws org/b           # a layer workspace, first layer org/b
+cd ../ws && jj new main@origin
+jj layer-ls org                    # same output as `layer ls`
+jj layer-enter org/c/src           # fetch and show org/c too
+jj layer-leave org/c
+```
+
+- `jj layer-enter <path>` adds the layer of the path. The path need not
+  exist on disk. It prints the layers that came in. In a partial clone,
+  it fetches the blobs of the new view in one request first.
+- `jj layer-leave <path>` removes a layer that `layer-enter` added. Its
+  directory goes too, if only ignored files stay in it.
+- `jj layer-ls [<path>]` prints the same lines as `layer ls`.
+- The entered layers are in the operation log: `jj undo`, `jj redo` and
+  `jj op restore` bring back the old set. Two concurrent operations
+  merge their sets.
+- Writable: the entered layers, and the layers they include unless an
+  include marks them `readonly`. Other edits are refused (E9).
+- `jj layer-enter` refuses two entered layers that contribute to the
+  same path when neither includes the other (E6). It also refuses in a
+  remapped view, with refused edits, and while a Git rebase runs in a
+  colocated repo.
+- `jj layer-switch <layer>` shows one layer again; `jj undo` brings back
+  the set. `jj layer-override`, `layer-whiteout` and `layer-rebase`
+  need a workspace that shows one layer.
+- Limit: jj's Git backend has no lazy fetch. A jj command that reads a
+  blob outside the entered layers fails (for example `jj diff` or `jj
+  file show` of another layer, or `jj rebase` onto a commit that changed
+  a file you also changed). Check out the new commit in the layer
+  workspace first (`jj new <commit>`): the check-out fetches the blobs of
+  the view.
 
 `mise run e2e-dhh` runs a tree clone on a local monorepo of the 11
 public repos of the GitHub org DHHwasRight, at the commits that

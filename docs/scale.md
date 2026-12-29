@@ -548,3 +548,27 @@ of another commit fail with `fatal: oops in prep_exclude`, and this
 change saw the same in `git pull --rebase` when a hook made a layer
 directory during the rebase. Each empty layer directory with its
 ignored `LAYER_NOT_ENTERED` marker was such a directory.
+
+## jj tree clone, 2026-12-29
+
+`jj layer-enter`, `jj layer-leave` and `jj layer-ls` in a jj layer
+workspace on a partial Git clone (`docs/jj.md` §8).
+`mise run tree-scale -- --jj <jj-layer>`, same generated repo as above
+(5,001 layers, 1,000,003 files), file://, release builds, 1-minute load
+4-5. The Git column is the run of the same script on the same repo.
+
+| Step | Git tree clone | jj layer workspace |
+|---|---|---|
+| clone (Git: `layer clone`; jj: partial fetch, `jj git init --colocate`, default workspace with no files) | 1.27 s | 0.83 + 0.10 + 0.45 s |
+| enter a leaf repo (`org/r1`; jj: `layer-add` and first check-out) | 0.32 s | 0.30 + 0.09 s |
+| enter a middle repo (`org/r3`) | 0.22 s | 0.25 s |
+| enter a crate (`org/r3/crates/c1`, includes c0) | 0.32 s | 0.34 s |
+| `ls` at the top, 5,001 lines (median of 5) | 0.05 s | 0.41 s |
+| status (warm) | 0.01 s | 0.03 s |
+| leave the crate | 0.18 s | 0.18 s |
+
+State after the 3 enters: Git index 354,073 B (3,801 entries); jj
+`.jj/working_copy` 58,439 B (`tree_state` 32,626 B) for 800 files. Local
+blobs in the jj repo: 799. `jj layer-ls` walks all trees of the commit;
+`layer ls` reads a cached layer index. DHHwasRight numbers: `docs/jj.md`
+§8.6.
