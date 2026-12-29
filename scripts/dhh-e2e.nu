@@ -166,7 +166,7 @@ def main [
   print $"index: (ls ($clone | path join .git index) | get size.0 | into int) bytes, (git-in $clone ls-files --sparse | lines | length) entries"
   print ($steps | table --index false)
   if $jj != null {
-    let r = jj-tree steps ($jj | path expand) $mono ($work | path join jj-e2e) $"($org)/jt" [$"($org)/brocanth" $crate] $crate $layers
+    let r = jj-tree steps ($jj | path expand) $mono ($work | path join jj-e2e) $"($org)/jt" [$"($org)/brocanth" $crate] $crate $layers --top $org
     print $"jj: ($r.files) files in the workspace, working-copy state ($r.state_bytes) bytes \(tree_state ($r.tree_state_bytes)), ($r.blobs) local blobs, layer-ls output sha256 ($r.ls_sha256)"
     print ($r.rows | table --index false)
   }
