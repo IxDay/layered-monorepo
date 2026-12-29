@@ -69,6 +69,26 @@ Rules:
    contribution goes to the layer that made it, reviewed by its owners.)
 4. Layer order: X is **above** Y if Y is in the closure of X. Two layers
    are **unordered** if neither is above the other.
+5. **Tree clone** (decision 2026-12-29). A tree clone is a partial clone
+   (no blob in the clone) that shows the empty directory of each layer.
+   Layers nest to any depth, for example org, repo, crate.
+   - The layer of a path is the deepest layer directory at or above the
+     path. A path in no layer directory has no layer.
+   - `layer enter <path>` adds the layer of the path to the **entered**
+     layers. The checkout then contains, as in rule 1, the own files and
+     the `.layer/` directory of each layer in the closure of an entered
+     layer. A nested layer outside these closures stays an empty
+     directory. Its blobs are not fetched.
+   - `layer leave <path>` removes the layer of the path from the entered
+     layers. Only a layer that `enter` named can leave. It is refused if
+     a file of a layer that leaves has a local change.
+   - The clone keeps the entered layers in its Git config and the sparse
+     patterns in its sparse-checkout file. It writes no file to the work
+     tree. Git shows no empty directory, so the empty directories never
+     show in `git status` and no commit holds them.
+   - The clone also fetches the `LAYER.toml` of each entered closure and
+     the `.gitignore` files of the directories above a layer directory.
+     Git reads these `.gitignore` files to list untracked files.
 
 ## 4. Model B: contributions
 
@@ -307,6 +327,9 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer whiteout <path>` | Add a whiteout record for the lower content to the current layer (§4.5). |
 | `layer rebase [<path>...] [--accept]` | 3-way merge each stale override (§4.4). With `--accept`, also refresh the record of each stale whiteout. The paths are targets or directories above them (default: all). Exit 1 if a stale contribution is left. If `contrib.toml` or an override file that the rebase changes differs from `--rev` (an uncommitted change), it stops before any write (exit 2). In a remapped clone (§4.6), the paths are clone paths. `jj layer-rebase` does the same in a live view. |
 | `layer hook pre-commit` | Refuse a commit with E9. |
+| `layer clone <url> <dir>` | Make a tree clone (§3.5): `git clone --filter=blob:none --no-checkout`, no file checked out, the empty directory of each layer. |
+| `layer enter [<path>] [--if-stub]` | In a tree clone: enter the layer of the path (default: the current directory) and check out its closure (§3.5). Prints the layers that came in. With `--if-stub`, do nothing and print nothing when the path is in no layer, the checkout is not a tree clone, or the layer is already checked out (for a cd hook). `layer checkout` and `layer switch` are refused in a tree clone. |
+| `layer leave [<path>]` | In a tree clone: undo `layer enter` of the layer of the path (§3.5). Prints the layers that went out. |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
 | `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. |
 | `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3: CI gets no reader names). Exit 1 on any error. |
@@ -323,6 +346,8 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
    which are slower on big repos.
 4. Two layers that change parts of one file: not supported. Use a drop-in
    directory instead.
+5. A tree clone (§3.5) has no current layer, so the pre-commit hook does
+   not refuse E9 there. The server rules (§8) still apply.
 
 ## 8. Server enforcement (PROPOSED ADDITION, Phase 2b)
 

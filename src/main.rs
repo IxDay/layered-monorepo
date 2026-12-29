@@ -16,6 +16,7 @@ use layer::model::{
 };
 use layer::rebase;
 use layer::remap::Remap;
+use layer::tree::{self, Tree};
 
 /// Layered monorepo tool. Spec: spec/layers.md.
 #[derive(Parser)]
@@ -72,6 +73,26 @@ enum Cmd {
     /// to its closure and record it for the hooks. Refused with local
     /// changes outside the new closure, and in a Josh clone.
     Switch { layer: String },
+    /// Make a tree clone (spec §3.5): a partial clone with no file checked
+    /// out and the empty directory of each layer.
+    Clone { url: String, dir: PathBuf },
+    /// In a tree clone: check out the own files of the layer that holds
+    /// <path> and of the layers it includes. Nested layers stay empty.
+    /// Prints the layers that came in.
+    Enter {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// For a cd hook: do nothing, fast and silent, when <path> is not in
+        /// a layer of a tree clone, or its layer is already checked out.
+        #[arg(long)]
+        if_stub: bool,
+    },
+    /// In a tree clone: undo `layer enter` of the layer that holds <path>.
+    /// Refused if a layer that leaves has a local change.
+    Leave {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Record the layer of a per-layer (Josh) clone and install the
     /// pre-commit hook. No sparse-checkout.
     Setup {
@@ -395,6 +416,42 @@ fn run(cli: Cli) -> Result<ExitCode> {
             diff(&git, &revs, flags, &paths)
         }
         Cmd::Switch { layer } => switch(&git, &cli.rev, &layer),
+        Cmd::Clone { url, dir } => {
+            Git::new(".").run(&[
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                "--no-checkout",
+                &url,
+                dir.to_str().context("non-UTF-8 directory")?,
+            ])?;
+            let n = tree::init(&Git::new(&dir))?;
+            eprintln!("layer: tree clone in {}, {n} layers", dir.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Enter { path, if_stub } => {
+            if if_stub && tree::stub_layer(&git, &path)?.is_none() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let t = tree_at(&git)?;
+            let rp = tree_path(&git, &path)?;
+            let change = t.enter(&rp)?;
+            for l in &change.layers {
+                println!("{l}");
+            }
+            if change.layers.is_empty() && !if_stub {
+                eprintln!("layer: {} is already entered", change.layer);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Leave { path } => {
+            let t = tree_at(&git)?;
+            let rp = tree_path(&git, &path)?;
+            for l in t.leave(&rp)?.layers {
+                println!("{l}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Setup { layer, remap } => {
             // The remap of the root layer changes nothing (spec §4.6 rule 5).
             let remap = remap && layer != ROOT;
@@ -466,6 +523,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
             hook: HookCmd::Ci(args),
         } => ci(&git, args),
     }
+}
+
+/// The layers of a tree clone at HEAD. Refused in another checkout.
+fn tree_at(git: &Git) -> Result<Tree> {
+    if !tree::is_tree(git) {
+        bail!("not a tree clone: make one with `layer clone <url> <dir>`");
+    }
+    Tree::load(git, "HEAD")
+}
+
+/// The repo path of a path argument (relative to the current directory).
+fn tree_path(git: &Git, path: &std::path::Path) -> Result<String> {
+    tree::repo_path(&git.toplevel()?, path)?
+        .with_context(|| format!("{} is outside the work tree", path.display()))
 }
 
 fn exit(failed: bool) -> ExitCode {
@@ -1340,6 +1411,9 @@ fn tempdir() -> Result<PathBuf> {
 /// Set sparse-checkout to the closure of `layer` (spec §3.1), record the
 /// layer and install the hook. Prints the patterns.
 fn sparse_checkout(git: &Git, repo: &Repo, layer: &str) -> Result<ExitCode> {
+    if tree::is_tree(git) {
+        bail!("this is a tree clone: use `layer enter` and `layer leave`");
+    }
     let patterns = repo.sparse_patterns(layer).join("\n") + "\n";
     // A `clone --no-checkout` has no index: sparse-checkout alone writes no files.
     let unborn = !git.git_path("index")?.exists();

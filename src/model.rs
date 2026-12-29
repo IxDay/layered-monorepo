@@ -952,30 +952,70 @@ impl Repo {
 
     /// Non-cone sparse-checkout patterns for the closure of a layer (spec §3.1).
     pub fn sparse_patterns(&self, id: &str) -> Vec<String> {
-        let closure = self.closure(id);
-        let mut rules: Vec<(usize, String)> = Vec::new();
-        for lid in self.layers.keys() {
-            let depth = if lid == ROOT {
-                0
-            } else {
-                lid.split('/').count()
-            };
-            if closure.contains(lid) {
-                rules.push((
-                    depth,
-                    if lid == ROOT {
-                        "/*".into()
-                    } else {
-                        format!("/{lid}/")
-                    },
-                ));
-            } else if closure.iter().any(|c| c == ROOT || under(lid, c)) {
-                rules.push((depth, format!("!/{lid}/")));
-            }
-        }
-        rules.sort();
-        rules.into_iter().map(|(_, r)| r).collect()
+        sparse_patterns_for(self.layers.keys(), self.closure(id))
     }
+}
+
+/// Non-cone sparse-checkout patterns that select the own files and the
+/// `.layer/` directory of each layer in `set` (spec §3.1, §3.5). `ids` are
+/// all layer IDs of the tree. A nested layer outside `set` is excluded.
+/// Deeper rules come later, so they win.
+pub fn sparse_patterns_for<'a>(
+    ids: impl IntoIterator<Item = &'a String>,
+    set: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut rules: Vec<(usize, String)> = Vec::new();
+    for lid in ids {
+        let depth = if lid == ROOT {
+            0
+        } else {
+            lid.split('/').count()
+        };
+        if set.contains(lid) {
+            rules.push((depth, sparse_rule(lid)));
+        } else if set.iter().any(|c| c == ROOT || under(lid, c)) {
+            rules.push((depth, format!("!/{lid}/")));
+        }
+    }
+    rules.sort();
+    rules.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The pattern of `sparse_patterns_for` that selects layer `id`.
+pub fn sparse_rule(id: &str) -> String {
+    if id == ROOT {
+        "/*".into()
+    } else {
+        format!("/{id}/")
+    }
+}
+
+/// The layer whose own files hold `path` (a repo path; `""` or `.` is the
+/// root): the deepest layer directory at or above it (spec §3.5).
+/// `is_layer` tells if a directory (`.` for the root) has a `LAYER.toml`.
+pub fn containing_layer(path: &str, mut is_layer: impl FnMut(&str) -> bool) -> Option<String> {
+    let path = path.trim_matches('/');
+    let mut dir = if path.is_empty() { ROOT } else { path };
+    loop {
+        if is_layer(dir) {
+            return Some(dir.to_string());
+        }
+        if dir == ROOT {
+            return None;
+        }
+        dir = dir.rsplit_once('/').map_or(ROOT, |(parent, _)| parent);
+    }
+}
+
+/// The directories that `containing_layer` asks about for `path`, from
+/// the deepest to the root.
+pub fn layer_candidates(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    containing_layer(path, |d| {
+        out.push(d.to_string());
+        false
+    });
+    out
 }
 
 /// Josh filter syntax reserves these characters; generated filters do not quote.
