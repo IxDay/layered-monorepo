@@ -322,10 +322,27 @@ impl Ws {
         files
     }
 }
+/// The prefix of the log line of a closure walk (`closure_entries`).
+const WALK: &str = "closure walk:";
+
 impl Ws {
     /// Lines of `JJ_LAYER_VIEW_LOG` since the last call: how each view
     /// update and write-back ran.
     pub fn view_log(&self) -> Vec<String> {
+        let mut lines = self.full_log();
+        lines.retain(|l| !l.starts_with(WALK));
+        lines
+    }
+
+    /// The `closure walk:` lines of `JJ_LAYER_VIEW_LOG` since the last
+    /// call: the trees that each walk of a closure read.
+    pub fn walk_log(&self) -> Vec<String> {
+        let mut lines = self.full_log();
+        lines.retain(|l| l.starts_with(WALK));
+        lines
+    }
+
+    fn full_log(&self) -> Vec<String> {
         let file = self.tmp.path().join("view.log");
         let text = fs::read_to_string(&file).unwrap_or_default();
         let _ = fs::remove_file(&file);

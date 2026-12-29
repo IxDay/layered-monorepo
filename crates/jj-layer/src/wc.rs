@@ -44,11 +44,12 @@ use jj_lib::op_store::{self, OpStore, OpStoreError, OperationId, RootOperationDa
 use jj_lib::op_walk::closest_common_ancestors;
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
-use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponentBuf};
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::store_factories::StoreFactories;
 use jj_lib::transaction::Transaction;
+use jj_lib::tree::Tree;
 use jj_lib::working_copy::{
     CheckoutError, CheckoutStats, LockedWorkingCopy, ResetError, SnapshotError, SnapshotOptions,
     SnapshotStats, UntrackedReason, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
@@ -56,7 +57,7 @@ use jj_lib::working_copy::{
 use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, WorkspaceLoaderFactory as _};
 use layer::model::{
     Blobs, ContribToml, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, entered_id, entered_layers,
-    entered_of, is_reserved, layer_file_id, prefix, view_name,
+    entered_of, is_reserved, layer_candidates, layer_file_id, prefix, view_name,
 };
 use layer::remap::Remap;
 use layer::writeback::{Change, RepoChange, contrib_file, tree_path, write_back};
@@ -424,32 +425,139 @@ pub(crate) async fn closure_ids(
 
 /// A matcher for the directories of the layers `ids`.
 pub(crate) fn closure_matcher(ids: &BTreeSet<String>) -> Result<PrefixMatcher, BoxError> {
-    let dirs = ids
-        .iter()
+    Ok(PrefixMatcher::new(&closure_dirs(ids)?))
+}
+
+/// The directories of the layers `ids` (not the ID of an entered set).
+fn closure_dirs(ids: &BTreeSet<String>) -> Result<BTreeSet<RepoPathBuf>, BoxError> {
+    ids.iter()
         .filter(|id| entered_of(id).is_none())
         .map(|id| match id.as_str() {
             ROOT => Ok(RepoPathBuf::root()),
             _ => repo_path(id),
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(PrefixMatcher::new(&dirs))
+        .collect()
+}
+
+/// `JJ_LAYER_NO_PRUNE=1`: `closure_entries` walks all of each closure
+/// directory, as before the pruned walk. To measure both ways.
+fn no_prune() -> bool {
+    std::env::var_os("JJ_LAYER_NO_PRUNE").is_some_and(|v| v == "1")
+}
+
+/// The `LAYER.toml` value in the tree `t` if it makes the directory of
+/// `t` a layer for the model (`Repo::load_with`): a file or a symlink,
+/// not under `.layer/`.
+fn layer_file_in(t: &Tree) -> Option<&TreeValue> {
+    let file = format!("{}{LAYER_FILE}", prefix(t.dir().as_internal_file_string()));
+    layer_file_id(&file)?;
+    let name = RepoPathComponentBuf::new(LAYER_FILE).ok()?;
+    t.value(&name)
+        .filter(|v| matches!(v, TreeValue::File { .. } | TreeValue::Symlink(_)))
+}
+
+/// The entries of `tree` that the model needs for the view of the closure
+/// `ids`: the directories of the closure layers minus each nested layer
+/// outside `ids`. Of such a nested layer only the `LAYER.toml` comes: its
+/// path tells the model that the layer owns the paths below it. So the
+/// walk reads the trees of the own files of `ids` plus one tree per
+/// nested layer, whatever the size of the nested layers (docs/jj.md
+/// §8.6.3). A closure layer below a nested layer is a directory of its
+/// own. A conflicted tree walks all of each directory.
+pub(crate) async fn closure_entries(
+    tree: &MergedTree,
+    ids: &BTreeSet<String>,
+) -> Result<Vec<(RepoPathBuf, MergedTreeValue)>, BoxError> {
+    let root = match tree.tree_ids().as_resolved() {
+        Some(root) if !no_prune() => root.clone(),
+        _ => return all_closure_entries(tree, ids).await,
+    };
+    let store = tree.store();
+    let dirs = closure_dirs(ids)?;
+    let mut todo = Vec::new();
+    for dir in &dirs {
+        if dir.is_root() {
+            todo.push((dir.clone(), root.clone()));
+        } else if let Some(Some(TreeValue::Tree(id))) = tree.path_value(dir).await?.as_resolved() {
+            todo.push((dir.clone(), id.clone()));
+        }
+    }
+    // Up to `concurrency` reads at once, as `entries_matching` does.
+    let limit = store.concurrency().max(1);
+    let mut reads = futures::stream::FuturesUnordered::new();
+    let (mut out, mut trees, mut nested) = (Vec::new(), 0, 0);
+    loop {
+        while reads.len() < limit
+            && let Some((dir, id)) = todo.pop()
+        {
+            let store = store.clone();
+            reads.push(async move { store.get_tree(dir, &id).await });
+        }
+        let Some(t) = reads.next().await else {
+            break;
+        };
+        let t = t?;
+        trees += 1;
+        let dir = t.dir();
+        if !dirs.contains(dir)
+            && let Some(v) = layer_file_in(&t)
+        {
+            nested += 1;
+            let file = format!("{}/{LAYER_FILE}", dir.as_internal_file_string());
+            out.push((repo_path(&file)?, Merge::normal(v.clone())));
+            continue;
+        }
+        for entry in t.data().entries() {
+            let path = dir.join(entry.name());
+            match entry.value() {
+                TreeValue::Tree(id) if !dirs.contains(&path) => todo.push((path, id.clone())),
+                TreeValue::Tree(_) => {}
+                v => out.push((path, Merge::normal(v.clone()))),
+            }
+        }
+    }
+    log_line(&format!(
+        "closure walk: {trees} trees, {nested} nested layers"
+    ));
+    Ok(out)
+}
+
+/// All entries of the directories of the layers `ids` (`closure_matcher`).
+pub(crate) async fn all_closure_entries(
+    tree: &MergedTree,
+    ids: &BTreeSet<String>,
+) -> Result<Vec<(RepoPathBuf, MergedTreeValue)>, BoxError> {
+    let matcher = closure_matcher(ids)?;
+    let mut out = Vec::new();
+    let mut entries = tree.entries_matching(&matcher);
+    while let Some((path, value)) = entries.next().await {
+        out.push((path, value?));
+    }
+    Ok(out)
 }
 
 /// Read the part of a repo tree that the view of `layer` needs: the
-/// directories of the layers in its include closure. Nested layers and
+/// entries of its include closure (`closure_entries`). Nested layers and
 /// all files that the closure layers own or contribute to are in them.
 /// Reads the blobs of `view_reads` only.
 pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree, BoxError> {
-    let store = tree.store();
     let closure = closure_ids(tree, layer).await?;
-    let matcher = closure_matcher(&closure)?;
+    let entries = closure_entries(tree, &closure).await?;
+    repo_tree(tree.store(), closure, entries).await
+}
+
+/// The repo tree of `entries`, for the view of the closure `closure`.
+async fn repo_tree(
+    store: &Store,
+    closure: BTreeSet<String>,
+    entries: Vec<(RepoPathBuf, MergedTreeValue)>,
+) -> Result<RepoTree, BoxError> {
     let mut values = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
     let mut blobs = HashMap::new();
-    let mut entries = tree.entries_matching(&matcher);
-    while let Some((path, value)) = entries.next().await {
+    for (path, value) in entries {
         let p = path.as_internal_file_string().to_string();
-        let v = match value?.into_resolved() {
+        let v = match value.into_resolved() {
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(conflict) => {
@@ -627,6 +735,21 @@ pub(crate) async fn view_sources(
     let mut rt = read_tree(tree, layer).await?;
     let repo = load_repo(&mut rt, layer)?;
     check_metadata(&repo, &rt, layer)?;
+    if verify() {
+        let entries = all_closure_entries(tree, &rt.closure).await?;
+        let mut full = repo_tree(tree.store(), rt.closure.clone(), entries).await?;
+        let full = load_repo(&mut full, layer)?;
+        let (mut d1, mut d2) = (Vec::new(), Vec::new());
+        if repo.view(layer, &mut d1) != full.view(layer, &mut d2)
+            || d1 != d2
+            || repo.closure_fileset(layer) != full.closure_fileset(layer)
+        {
+            return Err(other(format!(
+                "JJ_LAYER_VERIFY_VIEW: the view of layer {layer} from the pruned walk differs \
+                 from the view from all of the closure directories"
+            )));
+        }
+    }
     let map = path_map(&repo, layer, remap)?;
     let mut sources = BTreeMap::new();
     for (path, e) in repo.view(layer, &mut Vec::new()) {
@@ -861,6 +984,46 @@ fn view_targets(p: &str) -> impl Iterator<Item = String> + '_ {
     std::iter::once(p.to_string()).chain(targets)
 }
 
+/// Whether a change at repo path `p` of a closure directory of `ids` can
+/// change the view in the resolved `tree`: `p` is a `LAYER.toml`, or the
+/// deepest layer directory above it is in `ids`. A path below a nested
+/// layer outside `ids` changes no view entry: only closure layers own and
+/// contribute. An added or removed `LAYER.toml` makes `patch_view` fall
+/// back, so `tree` has the layers of the old tree. `cache` keeps whether
+/// a directory is a layer.
+async fn owned_by(
+    tree: &MergedTree,
+    cache: &mut HashMap<String, bool>,
+    ids: &BTreeSet<String>,
+    p: &str,
+) -> Result<bool, BoxError> {
+    if layer_file_id(p).is_some() {
+        return Ok(true);
+    }
+    for d in layer_candidates(p).into_iter().skip(1) {
+        if ids.contains(&d) {
+            return Ok(true);
+        }
+        let is_layer = match cache.get(&d) {
+            Some(b) => *b,
+            None => {
+                let file = format!("{}{LAYER_FILE}", prefix(&d));
+                let b = layer_file_id(&file).is_some()
+                    && matches!(
+                        tree.path_value(&repo_path(&file)?).await?.as_resolved(),
+                        Some(Some(TreeValue::File { .. } | TreeValue::Symlink(_)))
+                    );
+                cache.insert(d, b);
+                b
+            }
+        };
+        if is_layer {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The closure of `layer` in `tree` if an incremental update can use it:
 /// `tree` is resolved and has the layer.
 async fn patch_closure(
@@ -906,12 +1069,16 @@ async fn patch_view(
     let limit = patch_limit();
     let mut targets = BTreeSet::new();
     let mut metadata = Vec::new();
+    let mut layer_dirs = HashMap::new();
     let mut diff = old.diff(new, &matcher);
     while let Some(entry) = diff.next().await {
         entry.values?;
         let p = entry.path.as_internal_file_string();
         if metadata_of(p).is_some() {
             metadata.push(p.to_string());
+        }
+        if !owned_by(new, &mut layer_dirs, &ids, p).await? {
+            continue;
         }
         targets.extend(view_targets(p));
         if targets.len() > limit {

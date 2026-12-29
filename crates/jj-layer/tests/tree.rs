@@ -624,3 +624,66 @@ fn enter_and_leave_refuse_while_a_git_rebase_runs() {
     fs::remove_dir(&rebase).unwrap();
     assert_eq!(ws.ok(&ws.dir(), &["layer-enter", "vault"]), "vault\n");
 }
+
+/// The view build walks no tree below a nested layer outside the closure
+/// (docs/jj.md §8.6.3): deep content in `platform/web` does not change
+/// the number of trees that an enter and a leave read for the view of
+/// `platform`. Each test checks the view against a walk of all of the
+/// closure directories (`JJ_LAYER_VERIFY_VIEW`).
+#[test]
+fn view_walk_skips_nested_layers() {
+    let ws = Ws::new("platform");
+    let enter_leave = |ws: &Ws| {
+        ws.walk_log();
+        ws.ok(&ws.dir(), &["layer-enter", "vault"]);
+        let enter = ws.walk_log();
+        ws.ok(&ws.dir(), &["layer-leave", "vault"]);
+        (enter, ws.walk_log())
+    };
+    let before = enter_leave(&ws);
+    // platform/web is a nested layer of each walk: one tree, not its files.
+    for l in before.0.iter().chain(&before.1) {
+        assert!(l.ends_with(", 1 nested layers"), "{before:?}");
+    }
+
+    // Changes in a nested layer outside the closure only: an incremental
+    // update with no target, also with a limit of one path.
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", "main", "-m", "web"]);
+    fs::create_dir_all(mono.join("platform/web/a")).unwrap();
+    for f in ["1", "2", "3"] {
+        fs::write(mono.join(format!("platform/web/a/{f}.txt")), f).unwrap();
+    }
+    let web = ws.id(&mono, "@");
+    ws.view_log();
+    let env = [("JJ_LAYER_PATCH_LIMIT", "1".to_string())];
+    let out = ws.jj_env(&ws.dir(), &["new", &web], &env);
+    assert!(out.status.success(), "{out:?}");
+    let log = ws.view_log();
+    assert!(log.contains(&"view incremental".to_string()), "{log:?}");
+    assert_shows(&ws, &["platform"]);
+
+    // Deep directories and a layer below `platform/web`.
+    ws.ok(&mono, &["new", "main", "-m", "deep"]);
+    for d in ["platform/web/a/b/c", "platform/web/deep/x/y"] {
+        fs::create_dir_all(mono.join(d)).unwrap();
+    }
+    fs::write(mono.join("platform/web/a/b/c/f.txt"), "f").unwrap();
+    fs::write(mono.join("platform/web/deep/LAYER.toml"), "include = []\n").unwrap();
+    fs::write(mono.join("platform/web/deep/x/y/g.txt"), "g").unwrap();
+    let deep = ws.id(&mono, "@");
+    ws.ok(&ws.dir(), &["new", &deep]);
+    assert_shows(&ws, &["platform"]);
+    assert_eq!(enter_leave(&ws), before);
+
+    // A closure layer with a nested layer below it: product includes
+    // platform/web, and the deep layer stays out.
+    ws.ok(&ws.dir(), &["layer-enter", "product"]);
+    assert_shows(&ws, &["platform", "product"]);
+    assert_eq!(ws.read("platform/web/a/b/c/f.txt").unwrap(), "f");
+    assert!(!ws.dir().join("platform/web/deep/x").exists());
+    // A layer below nested layers outside the closure.
+    ws.ok(&ws.dir(), &["layer-switch", "platform/web/deep"]);
+    assert_shows(&ws, &["platform/web/deep"]);
+    assert_eq!(ws.read("platform/web/deep/x/y/g.txt").unwrap(), "g");
+}
