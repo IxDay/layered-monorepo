@@ -464,6 +464,25 @@ pub(crate) fn load_repo(rt: &mut RepoTree, layer: &str) -> Result<Repo, BoxError
     Ok(repo)
 }
 
+/// The contribution conflicts (E6) of the view of an entered set that no
+/// view of one entered layer has: two entered layers that do not include
+/// each other contribute to the same path (docs/jj.md §8).
+pub(crate) fn new_conflicts(repo: &Repo, set: &Selection) -> Vec<String> {
+    let mut diags = Vec::new();
+    repo.winners(&set.layer, &mut diags);
+    let mut own = BTreeSet::new();
+    for l in set.layers() {
+        let mut d = Vec::new();
+        repo.winners(&l, &mut d);
+        own.extend(d.into_iter().map(|d| d.path));
+    }
+    diags
+        .into_iter()
+        .filter(|d| d.code == "E6" && !own.contains(&d.path))
+        .map(|d| format!("{}: {}", d.path, d.msg))
+        .collect()
+}
+
 /// The layer whose `LAYER.toml` or `contrib.toml` is at `path`.
 fn metadata_of(path: &str) -> Option<String> {
     if let Some(id) = layer_file_id(path) {
@@ -1008,10 +1027,17 @@ impl Selection {
         Ok(Self::entered(&set, remap))
     }
 
-    /// The 3-way merge of concurrent selections: the entered layers of
-    /// `base`, plus the layers that a side added, minus the layers that a
-    /// side removed. Remap: the value of a side that changed it.
-    fn merge(base: &Self, sides: &[&Self]) -> Self {
+    /// A delta against `base`: the side only adds or only removes layers,
+    /// and keeps the remap (`jj layer-enter`, `jj layer-leave`). Any other
+    /// change replaces the selection (`jj layer-switch`).
+    fn is_delta(&self, base: &Self) -> bool {
+        let (old, new) = (base.layers(), self.layers());
+        self.remap == base.remap && (new.is_superset(&old) || new.is_subset(&old))
+    }
+
+    /// The 3-way set merge of deltas: the entered layers of `base`, plus
+    /// the layers that a side added, minus the layers that a side removed.
+    fn merge_sets(base: &Self, sides: &[&Self]) -> Self {
         let old = base.layers();
         let mut added = BTreeSet::new();
         let mut removed = BTreeSet::new();
@@ -1025,13 +1051,87 @@ impl Selection {
             .filter(|l| !removed.contains(*l))
             .cloned()
             .collect();
-        let remap = sides
-            .iter()
-            .map(|s| s.remap)
-            .find(|r| *r != base.remap)
-            .unwrap_or(base.remap);
-        Self::entered(&set, remap)
+        Self::entered(&set, base.remap)
     }
+
+    /// The merge of concurrent selections (docs/jj.md §8.2), before the
+    /// E6 check of a set merge. `kept`: the side whose `@` the merge
+    /// operation kept.
+    fn merge(base: &Self, sides: &[&Self], kept: usize) -> Merge3 {
+        // Distinct changes: two sides with the same change count once.
+        let mut changed: Vec<&Self> = Vec::new();
+        for s in sides {
+            if *s != base && !changed.contains(s) {
+                changed.push(s);
+            }
+        }
+        match changed.as_slice() {
+            [] => Merge3::Side(kept),
+            [one] => Merge3::Side(sides.iter().position(|s| s == one).unwrap_or(kept)),
+            _ if changed.iter().all(|s| s.is_delta(base)) => {
+                Merge3::Sets(Self::merge_sets(base, &changed))
+            }
+            _ => Merge3::Side(kept),
+        }
+    }
+}
+
+/// The result of `Selection::merge`.
+#[derive(Debug, PartialEq, Eq)]
+enum Merge3 {
+    /// The whole selection of one side, by index.
+    Side(usize),
+    /// The set merge of deltas.
+    Sets(Selection),
+}
+
+/// The warning of a merge of concurrent selections that took the whole
+/// selection `shown` of one side: it names the other changed sides.
+/// `why`: a reason before the list, or empty. `None`: no side dropped.
+fn merge_warning(
+    workspace: &WorkspaceName,
+    base: Option<&Selection>,
+    sides: &[Option<&Selection>],
+    shown: &Selection,
+    why: &str,
+) -> Option<String> {
+    let mut dropped: Vec<String> = Vec::new();
+    for s in sides.iter().flatten() {
+        let name = view_name(&s.layer);
+        if Some(*s) != base && *s != shown && !dropped.contains(&name) {
+            dropped.push(name);
+        }
+    }
+    let ws = workspace.as_symbol();
+    if dropped.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Warning: Concurrent operations changed the layers of workspace {ws}. {why}It shows \
+         {}, the selection of its working-copy commit. Dropped: {}.\nHint: Run `jj \
+         layer-switch <layer>` or `jj layer-enter <path>` to show a dropped layer again.\n",
+        view_name(&shown.layer),
+        dropped.join("; "),
+    ))
+}
+
+/// The warning of a set merge that left no entered layer, though no side
+/// asked for that (two concurrent leaves of the last layers).
+fn empty_warning(
+    workspace: &WorkspaceName,
+    sides: &[Option<&Selection>],
+    merged: &Selection,
+) -> Option<String> {
+    let empty = |s: &Selection| entered_of(&s.layer).is_some_and(|e| e.is_empty());
+    if !empty(merged) || sides.iter().flatten().any(|s| empty(s)) {
+        return None;
+    }
+    Some(format!(
+        "Warning: Concurrent operations left each entered layer of workspace {}. It shows no \
+         entered layer now.\nHint: Run `jj layer-enter <path>` or `jj layer-switch <layer>` to \
+         show a layer again.\n",
+        workspace.as_symbol()
+    ))
 }
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -1052,8 +1152,9 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 ///   Else (`--what remote-tracking`, or `@` changed after `S`): the
 ///   parent.
 /// - `workspace rename`: the parent, under the old name.
-/// - A merge of concurrent operations: a 3-way merge of the entered
-///   layers against the common ancestor (`Selection::merge`).
+/// - A merge of concurrent operations: against the common ancestor, a
+///   set merge of enters and leaves, else the side of the `@` that the
+///   merge kept (`OpLayers::merge`).
 /// - Any other operation: the selection at its parent.
 ///
 /// The attribute key holds the workspace name, so the walk carries the
@@ -1063,13 +1164,32 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 /// attributes, or an abandoned history).
 struct OpLayers {
     ops: Arc<dyn OpStore>,
+    /// The commit store, for the E6 check of a set merge.
+    store: Arc<Store>,
     /// The operation of the working copy and its selection.
     seed: (OperationId, Selection),
     /// Known selections, by operation and workspace name at it.
-    known: HashMap<(OperationId, WorkspaceNameBuf), Option<Selection>>,
+    known: HashMap<(OperationId, WorkspaceNameBuf), Found>,
     /// Former names of the workspace, newest first: from `layer_state` and
     /// from the renames that the walk went through.
     former: Vec<WorkspaceNameBuf>,
+}
+
+/// A selection from the operation log, and the warnings of the merges
+/// that chose it (`merge_warning`). `finish` prints them once.
+#[derive(Clone, Debug, Default)]
+struct Found {
+    sel: Option<Selection>,
+    warnings: Vec<String>,
+}
+
+impl Found {
+    fn of(sel: Selection) -> Self {
+        Self {
+            sel: Some(sel),
+            warnings: Vec::new(),
+        }
+    }
 }
 
 impl OpLayers {
@@ -1077,7 +1197,7 @@ impl OpLayers {
         &mut self,
         id: OperationId,
         name: WorkspaceNameBuf,
-    ) -> BoxFuture<'_, Result<Option<Selection>, BoxError>> {
+    ) -> BoxFuture<'_, Result<Found, BoxError>> {
         Box::pin(async move {
             let key = (id, name);
             if let Some(s) = self.known.get(&key) {
@@ -1110,22 +1230,22 @@ impl OpLayers {
         &mut self,
         mut id: OperationId,
         mut name: WorkspaceNameBuf,
-    ) -> Result<Option<Selection>, BoxError> {
+    ) -> Result<Found, BoxError> {
         loop {
             if id == self.seed.0 {
-                return Ok(Some(self.seed.1.clone()));
+                return Ok(Found::of(self.seed.1.clone()));
             }
             if let Some(s) = self.known.get(&(id.clone(), name.clone())) {
                 return Ok(s.clone());
             }
             if id == *self.ops.root_operation_id() {
-                return Ok(None);
+                return Ok(Found::default());
             }
             let Some(op) = self.read(&id).await? else {
-                return Ok(None);
+                return Ok(Found::default());
             };
             if let Some(v) = op.metadata.attributes.get(&selection_key(&name)) {
-                return Selection::from_attribute(v).map(Some);
+                return Selection::from_attribute(v).map(Found::of);
             }
             let parent = match op.parents.as_slice() {
                 [p] => Some(p.clone()),
@@ -1170,15 +1290,15 @@ impl OpLayers {
                 // Created before this workspace had an attribute.
                 OpDesc::AddWorkspace(symbol) => {
                     if symbol == name.as_symbol().to_string() {
-                        return Ok(None);
+                        return Ok(Found::default());
                     }
                 }
                 OpDesc::Other => {}
             }
             match op.parents.as_slice() {
-                [] => return Ok(None),
+                [] => return Ok(Found::default()),
                 [parent] => id = parent.clone(),
-                parents => return self.merge(parents.to_vec(), name).await,
+                parents => return self.merge(&op, parents.to_vec(), name).await,
             }
         }
     }
@@ -1248,7 +1368,7 @@ impl OpLayers {
         parent: OperationId,
         reverted: OperationId,
         name: WorkspaceNameBuf,
-    ) -> Result<Option<Selection>, BoxError> {
+    ) -> Result<Found, BoxError> {
         let view = self.ops.read_view(&op.view_id).await?;
         let parent_view = self.view(&parent).await?;
         let now = self.at(parent, name.clone()).await?;
@@ -1273,22 +1393,44 @@ impl OpLayers {
         let at_reverted = self.at(reverted, name.clone()).await?;
         let name = self.name_in(before_view.as_ref(), &name);
         let before = self.at(before.clone(), name).await?;
-        Ok(if now == at_reverted { before } else { now })
+        Ok(if now.sel == at_reverted.sel {
+            before
+        } else {
+            now
+        })
     }
 
+    /// A merge of concurrent operations (docs/jj.md §8.2). Against the
+    /// common ancestor: enters and leaves only give a set merge, if it has
+    /// no new E6. Else the whole selection of the side whose `@` the merge
+    /// kept, so the selection follows the commit that jj shows. At a
+    /// conflict, jj-lib keeps the `@` of its first parent and shows the
+    /// other `@` as a divergent rewrite. A side with no answer (an
+    /// abandoned history) follows the same rule.
     async fn merge(
         &mut self,
+        op: &op_store::Operation,
         parents: Vec<OperationId>,
         name: WorkspaceNameBuf,
-    ) -> Result<Option<Selection>, BoxError> {
+    ) -> Result<Found, BoxError> {
+        let view = self.ops.read_view(&op.view_id).await?;
+        let kept_wc = self.wc_commit(Some(&view), &name);
         let mut sides = Vec::new();
-        for p in &parents {
-            let view = self.view(p).await?;
-            let n = self.name_in(view.as_ref(), &name);
+        let mut kept = None;
+        for (i, p) in parents.iter().enumerate() {
+            let side_view = self.view(p).await?;
+            if kept.is_none()
+                && kept_wc.is_some()
+                && self.wc_commit(side_view.as_ref(), &name) == kept_wc
+            {
+                kept = Some(i);
+            }
+            let n = self.name_in(side_view.as_ref(), &name);
             sides.push(self.at(p.clone(), n).await?);
         }
-        if sides.iter().all(|s| *s == sides[0]) {
-            return Ok(sides.swap_remove(0));
+        let kept = kept.unwrap_or(0);
+        if sides.iter().all(|s| s.sel == sides[0].sel) {
+            return Ok(sides.swap_remove(kept));
         }
         let mut heads = Vec::new();
         for p in &parents {
@@ -1306,20 +1448,100 @@ impl OpLayers {
             Some(op) => {
                 let view = self.view(op.id()).await?;
                 let n = self.name_in(view.as_ref(), &name);
-                self.at(op.id().clone(), n).await?
+                self.at(op.id().clone(), n).await?.sel
             }
             None => None,
         };
-        // A set: base plus what each side added, minus what each removed.
-        // A side with no answer (an abandoned history): the side that
-        // differs from the base.
-        if let Some(b) = &base {
-            let known: Vec<&Selection> = sides.iter().flatten().collect();
-            if known.len() == sides.len() {
-                return Ok(Some(Selection::merge(b, &known)));
+        let sels: Vec<Option<Selection>> = sides.iter().map(|s| s.sel.clone()).collect();
+        let refs: Vec<Option<&Selection>> = sels.iter().map(Option::as_ref).collect();
+        let mut why = String::new();
+        let pick = match (&base, refs.iter().all(Option::is_some)) {
+            (Some(b), true) => {
+                let known: Vec<&Selection> = refs.iter().flatten().copied().collect();
+                match Selection::merge(b, &known, kept) {
+                    Merge3::Side(i) => Some(i),
+                    Merge3::Sets(set) => match self.new_e6(&view, &name, b, &set).await {
+                        Some(reason) => {
+                            why = reason;
+                            Some(kept)
+                        }
+                        None => {
+                            let mut warnings: Vec<String> = sides
+                                .iter()
+                                .filter(|s| s.sel.as_ref() != Some(b))
+                                .flat_map(|s| s.warnings.clone())
+                                .collect();
+                            warnings.extend(empty_warning(&name, &refs, &set));
+                            return Ok(Found {
+                                sel: Some(set),
+                                warnings,
+                            });
+                        }
+                    },
+                }
             }
+            // Partial knowledge: the one known side that changed, else the
+            // kept side if it changed, else the first that changed.
+            _ => {
+                let changed: Vec<usize> = (0..refs.len())
+                    .filter(|&i| refs[i].is_some() && refs[i] != base.as_ref())
+                    .collect();
+                match changed.first() {
+                    None => None,
+                    Some(_) if changed.contains(&kept) => Some(kept),
+                    Some(&first) => Some(first),
+                }
+            }
+        };
+        let Some(i) = pick else {
+            return Ok(Found {
+                sel: base,
+                warnings: Vec::new(),
+            });
+        };
+        let mut found = sides.swap_remove(i);
+        if let Some(shown) = &found.sel {
+            found
+                .warnings
+                .extend(merge_warning(&name, base.as_ref(), &refs, shown, &why));
         }
-        Ok(sides.iter().find(|s| **s != base).cloned().unwrap_or(base))
+        Ok(found)
+    }
+
+    /// Why a set merge falls back to the kept side: a new E6 in the view
+    /// of `set` at the kept `@`, or an error of that check. `None` if the
+    /// set adds no layer to `base`: a leave only warns about an E6, as
+    /// `jj layer-leave` does.
+    async fn new_e6(
+        &self,
+        view: &op_store::View,
+        name: &WorkspaceName,
+        base: &Selection,
+        set: &Selection,
+    ) -> Option<String> {
+        if set.layers().is_subset(&base.layers()) {
+            return None;
+        }
+        let id = self.wc_commit(Some(view), name)?;
+        let check = async {
+            let tree = self.store.get_commit_async(&id).await?.tree();
+            prefetch::prefetch_view(&tree, &set.layer, None).await?;
+            let mut rt = read_tree(&tree, &set.layer).await?;
+            let repo = load_repo(&mut rt, &set.layer)?;
+            Ok::<_, BoxError>(new_conflicts(&repo, set))
+        };
+        let name = view_name(&set.layer);
+        match check.await {
+            Ok(c) if c.is_empty() => None,
+            Ok(c) => Some(format!(
+                "The merge of the entered layers ({name}) has a contribution conflict (E6): \
+                 {}. ",
+                c.join("; ")
+            )),
+            Err(e) => Some(format!(
+                "The E6 check of the merged entered layers ({name}) failed: {e}. "
+            )),
+        }
     }
 }
 
@@ -1512,8 +1734,13 @@ impl LayerWorkingCopy {
         &self,
         op: &OperationId,
     ) -> Result<Option<Selection>, BoxError> {
+        Ok(self.found_at(op).await?.sel)
+    }
+
+    /// `selection_at`, with the warnings of the merges that chose it.
+    async fn found_at(&self, op: &OperationId) -> Result<Found, BoxError> {
         if *op == self.state.op {
-            return Ok(Some(self.selection()));
+            return Ok(Found::of(self.selection()));
         }
         let repo_path = DefaultWorkspaceLoaderFactory
             .create(&self.wc_path)?
@@ -1535,6 +1762,7 @@ impl LayerWorkingCopy {
         };
         let mut walk = OpLayers {
             ops,
+            store: self.store.clone(),
             seed: (self.state.op.clone(), self.selection()),
             known: HashMap::new(),
             former: self.state.former.iter().rev().cloned().collect(),
@@ -2320,12 +2548,17 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         // the selection at its operation. jj gives the operation only here,
         // so a change (`jj layer-switch`, `jj undo` of it, `jj op restore`)
         // shows on disk here.
-        let selection = self
+        let found = self
             .wc
-            .selection_at(&operation_id)
+            .found_at(&operation_id)
             .await
             .map_err(|e| err("read the layer from the operation log", e))?;
-        if let Some(s) = selection
+        // The walk starts at the operation of the last `finish`, so each
+        // merge warning shows once: here, when its selection applies.
+        for w in &found.warnings {
+            let _ = std::io::stderr().write_all(w.as_bytes());
+        }
+        if let Some(s) = found.sel
             && s != self.wc.selection()
         {
             self.switch(s)
@@ -2415,33 +2648,153 @@ mod tests {
         assert_eq!(sel(&["a", "b"], true), sel(&["a", "b"], false));
     }
 
+    fn sets(s: Selection) -> Merge3 {
+        Merge3::Sets(s)
+    }
+
     #[test]
     fn merge_adds_and_removes_per_side() {
         let base = sel(&["a", "b"], false);
         let enter = sel(&["a", "b", "c"], false);
         let leave = sel(&["a"], false);
         assert_eq!(
-            Selection::merge(&base, &[&enter, &leave]),
-            sel(&["a", "c"], false)
+            Selection::merge(&base, &[&enter, &leave], 0),
+            sets(sel(&["a", "c"], false))
         );
         let other = sel(&["a", "b", "d"], false);
         assert_eq!(
-            Selection::merge(&base, &[&enter, &other]),
-            sel(&["a", "b", "c", "d"], false)
+            Selection::merge(&base, &[&enter, &other], 1),
+            sets(sel(&["a", "b", "c", "d"], false))
+        );
+        // Parent order does not change a set merge.
+        assert_eq!(
+            Selection::merge(&base, &[&leave, &enter], 1),
+            sets(sel(&["a", "c"], false))
+        );
+    }
+
+    #[test]
+    fn merge_of_three_sides() {
+        let base = sel(&["a"], false);
+        let b = sel(&["a", "b"], false);
+        let c = sel(&["a", "c"], false);
+        let none = sel(&[], false);
+        assert_eq!(
+            Selection::merge(&base, &[&b, &c, &none], 0),
+            sets(sel(&["b", "c"], false))
+        );
+        // An unchanged side adds nothing.
+        assert_eq!(
+            Selection::merge(&base, &[&b, &base, &c], 1),
+            sets(sel(&["a", "b", "c"], false))
+        );
+        // One switch among three: the kept side, whole.
+        let x = sel(&["x"], false);
+        assert_eq!(Selection::merge(&base, &[&b, &x, &c], 2), Merge3::Side(2));
+        // The same change on two sides counts once.
+        assert_eq!(
+            Selection::merge(&base, &[&x, &base, &x], 1),
+            Merge3::Side(0)
         );
     }
 
     #[test]
     fn merge_of_switches() {
         let base = sel(&["a"], false);
-        // One side switched, the other did not: the switch (as before sets).
+        // One side switched, the other did not: the switch.
         let x = sel(&["x"], false);
-        assert_eq!(Selection::merge(&base, &[&x, &base]), x);
-        // Both switched: both layers.
+        assert_eq!(Selection::merge(&base, &[&x, &base], 1), Merge3::Side(0));
+        // Both switched: the side of the kept `@`, never the union.
         let y = sel(&["y"], false);
-        assert_eq!(Selection::merge(&base, &[&x, &y]), sel(&["x", "y"], false));
+        assert_eq!(Selection::merge(&base, &[&x, &y], 0), Merge3::Side(0));
+        assert_eq!(Selection::merge(&base, &[&x, &y], 1), Merge3::Side(1));
         // A remap toggle of one layer stays.
         let remapped = sel(&["a"], true);
-        assert_eq!(Selection::merge(&base, &[&base, &remapped]), remapped);
+        assert_eq!(
+            Selection::merge(&base, &[&base, &remapped], 0),
+            Merge3::Side(1)
+        );
+    }
+
+    #[test]
+    fn merge_of_a_switch_and_a_delta() {
+        let base = sel(&["a"], false);
+        let x = sel(&["x"], false);
+        let enter = sel(&["a", "b"], false);
+        assert!(!x.is_delta(&base));
+        assert!(enter.is_delta(&base));
+        assert_eq!(Selection::merge(&base, &[&x, &enter], 1), Merge3::Side(1));
+        assert_eq!(Selection::merge(&base, &[&x, &enter], 0), Merge3::Side(0));
+        // A remap toggle is a replace, also next to a set change.
+        let remapped = sel(&["a"], true);
+        assert!(!remapped.is_delta(&base));
+        assert_eq!(
+            Selection::merge(&base, &[&enter, &remapped], 1),
+            Merge3::Side(1)
+        );
+        // A switch that keeps one old layer and adds one: a replace.
+        let base = sel(&["a", "b"], false);
+        let switch = sel(&["a", "c"], false);
+        assert!(!switch.is_delta(&base));
+    }
+
+    #[test]
+    fn merge_of_old_and_set_attributes() {
+        // The old form for one layer and the set form mix: `layer=a` is
+        // the set {a}.
+        let base = Selection::from_attribute("remap=false layer=a").unwrap();
+        let enter = Selection::from_attribute("remap=false entered=a\nb").unwrap();
+        let leave = Selection::from_attribute("remap=false entered=").unwrap();
+        assert!(enter.is_delta(&base) && leave.is_delta(&base));
+        assert_eq!(
+            Selection::merge(&base, &[&enter, &leave], 0),
+            sets(sel(&["b"], false))
+        );
+        // The leave of a remapped layer drops the remap: a replace.
+        let remapped = Selection::from_attribute("remap=true layer=a").unwrap();
+        assert!(!leave.is_delta(&remapped));
+    }
+
+    #[test]
+    fn merge_warning_names_the_dropped_side() {
+        let ws = WorkspaceNameBuf::from("ws");
+        let base = sel(&["a"], false);
+        let x = sel(&["x"], false);
+        let y = sel(&["y", "z"], false);
+        let w = merge_warning(&ws, Some(&base), &[Some(&x), Some(&y)], &x, "").unwrap();
+        assert!(
+            w.starts_with("Warning: Concurrent operations changed the layers of workspace ws.")
+        );
+        assert!(w.contains("It shows layer x,"), "{w}");
+        assert!(w.contains("Dropped: layers y, z."), "{w}");
+        assert!(w.contains("Hint: Run `jj layer-switch <layer>`"), "{w}");
+        assert_eq!(w.lines().count(), 2, "{w}");
+        // A fall back gives its reason first.
+        let w = merge_warning(&ws, Some(&base), &[Some(&x), Some(&y)], &x, "E6 here. ").unwrap();
+        assert!(w.contains("workspace ws. E6 here. It shows"), "{w}");
+        // One side changed: no warning.
+        assert_eq!(
+            merge_warning(&ws, Some(&base), &[Some(&x), Some(&base)], &x, ""),
+            None
+        );
+        // Partial knowledge: an unknown side drops nothing.
+        assert_eq!(merge_warning(&ws, None, &[Some(&x), None], &x, ""), None);
+    }
+
+    #[test]
+    fn merge_warning_for_an_empty_result() {
+        let ws = WorkspaceNameBuf::from("ws");
+        let base = sel(&["a", "b"], false);
+        let a = sel(&["a"], false);
+        let b = sel(&["b"], false);
+        let none = sel(&[], false);
+        assert_eq!(Selection::merge(&base, &[&a, &b], 0), sets(none.clone()));
+        let w = empty_warning(&ws, &[Some(&a), Some(&b)], &none).unwrap();
+        assert!(w.contains("left each entered layer of workspace ws"), "{w}");
+        // A side that left all layers asked for the empty set.
+        assert_eq!(empty_warning(&ws, &[Some(&none), Some(&a)], &none), None);
+        // A set merge with layers left: no warning.
+        let ab = sel(&["a", "b", "c"], false);
+        assert_eq!(empty_warning(&ws, &[Some(&a), Some(&b)], &ab), None);
     }
 }

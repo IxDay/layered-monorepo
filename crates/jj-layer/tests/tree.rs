@@ -173,6 +173,85 @@ fn concurrent_operations_merge_the_entered_layers() {
     assert_shows(&ws, &["core", "platform", "platform/web"]);
 }
 
+fn wc_commit(ws: &Ws) -> String {
+    ws.ok(
+        &ws.dir(),
+        &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+    )
+}
+
+/// The stderr of a command that succeeds.
+fn stderr(ws: &Ws, args: &[&str]) -> String {
+    let out = ws.jj(&ws.dir(), args);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "jj {args:?}: {err}");
+    err
+}
+
+const DROPPED: &str = "Warning: Concurrent operations changed the layers of workspace ws.";
+
+#[test]
+fn concurrent_switches_follow_the_kept_working_copy() {
+    let ws = Ws::new("product");
+    let start = op(&ws);
+    ws.ok(&ws.dir(), &["layer-switch", "platform"]);
+    let platform_wc = wc_commit(&ws);
+    // A sibling switch: it writes only the operation.
+    ws.ok(&ws.dir(), &["--at-op", &start, "layer-switch", "core"]);
+    assert_eq!(entered(&ws), set_of(&["platform"]));
+    // jj keeps the `@` of the older operation (its first merge parent),
+    // and the selection follows that `@`: platform, not {core, platform}.
+    let err = stderr(&ws, &["diff", "--summary"]);
+    assert_eq!(err.matches(DROPPED).count(), 1, "{err}");
+    assert!(err.contains("It shows layer platform,"), "{err}");
+    assert!(err.contains("Dropped: layer core."), "{err}");
+    assert!(err.contains("`jj layer-switch <layer>`"), "{err}");
+    assert_eq!(wc_commit(&ws), platform_wc);
+    assert_shows(&ws, &["platform"]);
+    // The warning shows once.
+    let err = stderr(&ws, &["diff", "--summary"]);
+    assert!(!err.contains(DROPPED), "{err}");
+    // core stays read-only (E9): the union would make it writable.
+    ws.write("core/LICENSE", "mine");
+    let err = stderr(&ws, &["diff", "--summary"]);
+    assert!(err.contains("E9 core/LICENSE"), "{err}");
+    assert!(ws.summary().is_empty());
+}
+
+#[test]
+fn concurrent_enters_with_a_conflict_follow_the_kept_working_copy() {
+    // Each enter alone has no E6. Together, vault (an override) and
+    // product (a whiteout) contribute to core/legacy.txt (E6).
+    let ws = Ws::new("platform");
+    let start = op(&ws);
+    ws.ok(&ws.dir(), &["layer-enter", "vault"]);
+    ws.ok(&ws.dir(), &["--at-op", &start, "layer-enter", "product"]);
+    let err = stderr(&ws, &["diff", "--summary"]);
+    assert_eq!(err.matches(DROPPED).count(), 1, "{err}");
+    assert!(err.contains("contribution conflict (E6)"), "{err}");
+    assert!(err.contains("core/legacy.txt"), "{err}");
+    assert!(err.contains("It shows layers platform, vault,"), "{err}");
+    assert!(err.contains("Dropped: layers platform, product."), "{err}");
+    assert_shows(&ws, &["platform", "vault"]);
+}
+
+#[test]
+fn concurrent_leaves_of_the_last_layers_warn() {
+    let ws = Ws::new("platform");
+    ws.ok(&ws.dir(), &["layer-enter", "vault"]);
+    let start = op(&ws);
+    ws.ok(&ws.dir(), &["layer-leave", "vault"]);
+    ws.ok(&ws.dir(), &["--at-op", &start, "layer-leave", "platform"]);
+    let err = stderr(&ws, &["diff", "--summary"]);
+    assert!(
+        err.contains("Warning: Concurrent operations left each entered layer of workspace ws."),
+        "{err}"
+    );
+    assert_shows(&ws, &[]);
+    let err = stderr(&ws, &["diff", "--summary"]);
+    assert!(!err.contains("Concurrent operations"), "{err}");
+}
+
 fn set_of(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|s| s.to_string()).collect()
 }

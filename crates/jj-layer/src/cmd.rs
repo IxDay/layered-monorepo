@@ -41,8 +41,8 @@ use layer::remap::Remap;
 
 use crate::prefetch;
 use crate::wc::{
-    LayerWorkingCopy, Selection, check_metadata, closure_ids, has_layer, load_repo, path_map,
-    read_tree, record_selection, repo_path, view_sources,
+    LayerWorkingCopy, Selection, check_metadata, closure_ids, has_layer, load_repo, new_conflicts,
+    path_map, read_tree, record_selection, repo_path, view_sources,
 };
 
 pub(crate) fn user(e: impl ToString) -> CommandError {
@@ -320,17 +320,18 @@ pub async fn switch(
     remap: Option<bool>,
 ) -> Result<(), CommandError> {
     let mut ws = command.workspace_helper(ui).await?;
+    let old = loaded_selection(&ws).await?;
     let wc = layer_wc(&ws)?;
     let new = Selection {
         layer,
-        remap: remap.unwrap_or(wc.remap()),
+        remap: remap.unwrap_or(old.remap),
     };
     if !wc.disk_is_view() {
         return Err(user(
             "the workspace has refused edits: run `jj layer-restore` (or undo the edits) first",
         ));
     }
-    if new.layer == wc.layer() && new.remap == wc.remap() {
+    if new == old {
         writeln!(ui.status(), "Nothing changed.")?;
         return Ok(());
     }
@@ -353,6 +354,10 @@ pub async fn switch(
     view_sources(&tree, &new.layer, new.remap)
         .await
         .map_err(user)?;
+    // As `change`: with `--at-op` or `--ignore-working-copy`, write only
+    // the operation.
+    let may_update =
+        !command.global_args().ignore_working_copy && wc.operation_id() == ws.repo().op_id();
 
     let name = ws.workspace_name().to_owned();
     let mut tx = ws.start_transaction().into_inner();
@@ -376,13 +381,15 @@ pub async fn switch(
         .map_err(user)?;
     // As jj-cli does after a transaction: check out the new `@`, then
     // `finish` at the new operation, which switches the view.
-    let (mut locked, _) = ws.start_working_copy_mutation().await?;
-    locked
-        .locked_wc()
-        .check_out(&new_commit)
-        .await
-        .map_err(user)?;
-    locked.finish(repo.op_id().clone()).await?;
+    if may_update {
+        let (mut locked, _) = ws.start_working_copy_mutation().await?;
+        locked
+            .locked_wc()
+            .check_out(&new_commit)
+            .await
+            .map_err(user)?;
+        locked.finish(repo.op_id().clone()).await?;
+    }
     writeln!(
         ui.status(),
         "Workspace {} now shows layer {shown}",
@@ -457,25 +464,6 @@ async fn layer_of(
         }
     }
     Err(user(format!("{path} is in no layer")))
-}
-
-/// Refuse an entered set whose view has a contribution conflict (E6) that
-/// no view of one entered layer has: two entered layers that do not
-/// include each other contribute to the same path (docs/jj.md §8).
-fn new_conflicts(repo: &layer::model::Repo, set: &Selection) -> Vec<String> {
-    let mut diags = Vec::new();
-    repo.winners(&set.layer, &mut diags);
-    let mut own = std::collections::BTreeSet::new();
-    for l in set.layers() {
-        let mut d = Vec::new();
-        repo.winners(&l, &mut d);
-        own.extend(d.into_iter().map(|d| d.path));
-    }
-    diags
-        .into_iter()
-        .filter(|d| d.code == "E6" && !own.contains(&d.path))
-        .map(|d| format!("{}: {}", d.path, d.msg))
-        .collect()
 }
 
 /// `jj layer-enter <path>`: add the layer of the path to the entered
