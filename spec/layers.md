@@ -129,11 +129,12 @@ Rules:
      has an E6 that no view of one entered layer has: two entered layers
      that do not include each other contribute to one path. The entered
      set is in the jj operation log, so undo and `op restore` bring it
-     back; concurrent operations merge it (base, plus what each side
-     added, minus what each side removed). The writable layers are as
-     above (E9). A new file at a slot or drop-in of a closure layer goes
-     to the one entered layer that includes it; if more than one does,
-     the edit is refused (E4).
+     back. Concurrent enters and leaves merge it (base, plus what each
+     side added, minus what each side removed); other concurrent
+     changes keep the selection of one side, with a warning. The
+     writable layers are as above (E9). A new file at a slot or drop-in
+     of a closure layer goes to the one entered layer that includes it;
+     if more than one does, the edit is refused (E4).
 
 ## 4. Model B: contributions
 

@@ -317,8 +317,10 @@ jj layer-leave org/c
   directory goes too, if only ignored files stay in it.
 - `jj layer-ls [<path>]` prints the same lines as `layer ls`.
 - The entered layers are in the operation log: `jj undo`, `jj redo` and
-  `jj op restore` bring back the old set. Two concurrent operations
-  merge their sets.
+  `jj op restore` bring back the old set. Concurrent enters and leaves
+  merge their sets. After other concurrent changes (`jj layer-switch`),
+  the workspace shows the selection of the `@` that jj kept, and a
+  warning names the dropped selection.
 - Writable: the entered layers, and the layers they include unless an
   include marks them `readonly`. Other edits are refused (E9).
 - `jj layer-enter` refuses two entered layers that contribute to the

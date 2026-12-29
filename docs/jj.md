@@ -445,8 +445,10 @@ jj API surface used:
        the layer moves with `@` there too;
      - `Renamed workspace ...`: the parent, under the old name (the View
        change gives the names: the old name has the same `@` commit);
-     - a merge of concurrent operations: the side that differs from the
-       common ancestor;
+     - a merge of concurrent operations: against the common ancestor, a
+       set merge if each side that changed only entered or only left
+       layers, else the whole selection of the side whose `@` the merge
+       kept (§8.2);
      - other operations: the parent. The walk stops at the cached
        operation, at "add workspace '<name>'", at the root, or at an
        abandoned operation. With no attribute found, the cache stays (a
@@ -1261,15 +1263,46 @@ rewrites `@` with the same tree, as `jj layer-switch` does, so `jj
 undo`, `jj redo` and `jj op restore` bring back the old set (test
 `undo_redo_and_op_restore_bring_back_the_entered_layers`).
 
-A merge of concurrent operations was "the side that differs from the
-base". For a set, that loses one side. Now it is a 3-way set merge:
-base, plus the layers that a side added, minus the layers that a side
-removed (`Selection::merge`). Remap: the value of a side that changed
-it, and false for any count but one. Two concurrent `layer-switch`
-operations to `x` and `y` now give the set `{x, y}`, not `x` (before:
-an arbitrary side). Test `concurrent_operations_merge_the_entered_layers`
-writes the second operation with `--at-op`; with `--at-op` or
-`--ignore-working-copy`, the commands write only the operation. `jj op
+A merge of concurrent operations that change the selection of one
+workspace (decision 2026-12-29; `OpLayers::merge`, `Selection::merge`):
+
+1. Each side that changed is a delta or a replace, against the common
+   ancestor (the base). A delta only adds layers or only removes layers,
+   and keeps the remap of the base (`jj layer-enter`, `jj layer-leave`).
+   Any other change is a replace (`jj layer-switch`, a remap change).
+2. If each side that changed is a delta: a 3-way set merge. The result
+   is the base, plus the layers that a side added, minus the layers that
+   a side removed. Parent order does not change it. If the result adds
+   a layer, it gets the E6 check of `jj layer-enter` at the kept `@`. A
+   new E6 (or a failed check) makes the merge use rule 3.
+3. If one side changed: that side. Else: the whole selection of the
+   side whose `@` equals the `@` of the merge operation. The selection
+   follows the commit that jj shows. jj-lib 0.48 (`merge_wc_commit`)
+   keeps the `@` of its first parent at a conflict, and shows the other
+   `@` as a divergent rewrite. The first parent is the older operation.
+   If no side has that `@`, the first parent. A merge never gives the
+   union of two replaces.
+4. A merge that dropped a side prints one warning on stderr. The warning
+   names the dropped selections, and gives the reason of a fall back
+   (E6). The hint names `jj layer-switch` and `jj layer-enter`. A set
+   merge that leaves no layer also warns (two concurrent leaves), unless
+   a side asked for no layer. `finish` prints the warnings of the walk,
+   and the next walk starts at that operation, so each warning shows
+   once.
+5. A side with no answer (an abandoned history), or no base: the one
+   known side that changed. Else the side of the kept `@` if it changed,
+   else the first side that changed.
+
+Before this decision, two concurrent `layer-switch` operations gave the
+union. The view then had both layers writable, and the selection did
+not match the `@` that jj kept. Tests: `concurrent_operations_merge_the_entered_layers`
+(set merges), `concurrent_switches_follow_the_kept_working_copy` (two
+switches: the kept side, one warning, the other layer stays read-only
+with E9), `concurrent_enters_with_a_conflict_follow_the_kept_working_copy`
+(E6 fall back), `concurrent_leaves_of_the_last_layers_warn`, and the
+unit tests in `wc.rs`. The tests write the second operation with
+`--at-op`. With `--at-op` or `--ignore-working-copy`, `layer-enter`,
+`layer-leave` and `layer-switch` write only the operation. `jj op
 revert` keeps its rule (§5 item 4): it compares whole sets.
 
 ### 8.3 Partial clone (Q2)
