@@ -503,8 +503,10 @@ fn partial_clone_fetches_the_blobs_of_an_entered_layer() {
         "log: json\nworkers: 4\nport: 8080"
     );
     assert!(!has_object(&mono, &blob("vault/keys.txt")));
-    // The view needs no metadata of a nested layer outside the closure.
-    assert!(!has_object(&mono, &blob("platform/web/LAYER.toml")));
+    // The view reads no metadata of a nested layer outside the closure,
+    // but the prefetch takes its `LAYER.toml` for a later enter, and none
+    // of its other files.
+    assert!(has_object(&mono, &blob("platform/web/LAYER.toml")));
     // Limit: another jj read of a blob outside the entered layers fails.
     let out = ws.jj(
         &mono,
