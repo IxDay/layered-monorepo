@@ -634,3 +634,26 @@ median of 5 runs, alternating, mains power, 1-minute load 4-5.
 
 The Git column is from the run above. DHHwasRight: no step changed
 beyond the noise (org layer 0.22 s before, 0.21 s after).
+
+Update, same day: one walk per closure directory (`docs/jj.md` §8.6.4).
+An enter walked its closure 5 times (prefetch, view check, E6 check,
+then prefetch and view again in `finish`). Now each closure directory
+is walked once per command, and the second prefetch is skipped. Release
+builds of `origin/main` (before) and of the change (after), median of 5
+runs, alternating, mains power, 1-minute load 4-5, no sleep during a
+run.
+
+| Step | jj before | jj after | Git tree clone |
+|---|---|---|---|
+| leaf repo (`layer-add`, first check-out) | 0.21 + 0.10 s | 0.21 + 0.10 s | 0.30 s |
+| middle repo | 0.25 s | 0.22 s | 0.24 s |
+| crate | 0.42 s | 0.39 s | 0.37 s |
+| leave the crate | 0.17 s | 0.15 s | 0.21 s |
+| org layer, after the leave | 0.27 s | 0.21 s | 0.15 s |
+| trees read by the org enter | 15,190 (5 walks) | 3,040 (1 per directory) | - |
+| local blobs after the org enter | 801 | 801 | 801 |
+
+The Git column is from the runs above. The view tree ID, the workspace
+files and the `jj layer-ls` output are the same before and after.
+DHHwasRight: each enter and leave is 0.03-0.04 s faster (org layer
+0.22 s before, 0.19 s after).

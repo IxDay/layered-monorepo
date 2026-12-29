@@ -1559,8 +1559,9 @@ know the owner of the paths below it, and never its content (§8.6.1)
 or the files below it. A closure layer below a nested layer is a root
 of its own walk. So a walk reads the trees of the own files of the
 closure plus one tree per nested layer, whatever the size of the nested
-layers. `JJ_LAYER_VIEW_LOG` gets one line per walk: `closure walk: <n>
-trees, <m> nested layers`.
+layers. `JJ_LAYER_VIEW_LOG` gets one line per walk (since §8.6.4, one
+line per walked directory: `closure walk: <dir>: <n> trees, <m> nested
+layers`).
 
 - jj-lib 0.48 has `DifferenceMatcher`, but a matcher cannot do this:
   `Matcher::visit` gets a path, not the tree, and only the tree of a
@@ -1615,3 +1616,70 @@ new partial clone.
   `jj layer-ls` output (SHA-256) are the same before and after.
 - On DHHwasRight, the org layer is the root of the tree, and its own
   files are a large part of it, so the walk saves little.
+
+#### 8.6.4 One walk per closure directory
+
+After §8.6.3, `jj layer-enter org` took 0.27 s on the 1M-file repo,
+and the Git tree clone 0.15 s. One enter walked the closure 5 times: the
+prefetch (one walk per include level), the view check before the
+operation, a second `read_tree` for the E6 check, then the prefetch and
+the view build again in the switch of `finish`. All of these read the
+same tree.
+
+- The pruned walk of a directory now stops at each nested layer, also
+  at a nested layer in the closure. So the walk does not depend on the
+  closure: `closure_entries` drops the `LAYER.toml` entry of a nested
+  layer that is in the closure, because that layer is a directory of
+  its own. The result is the same as in §8.6.3.
+- `wc::dir_walks` keeps the walk of each directory, keyed by the root
+  tree ID, for the duration of the process. The prefetch levels, the
+  view check, the E6 check and the view build of `finish` share it.
+  Only the last root tree is kept, so the memory stays bounded.
+- The E6 check takes the model of the view check (`wc::view_model`).
+- A `prefetch_view` that ended for a (Git directory, tree, view) is not
+  done again in the same process. The second call in `finish` started
+  the same `git config` and `git cat-file` processes for nothing.
+- `JJ_LAYER_VIEW_LOG` gets one `closure walk:` line per walked
+  directory. `view_walk_skips_nested_layers` checks that an enter and
+  a leave walk each closure directory once, also in a partial clone,
+  where the prefetch walks one include level at a time.
+- A leave does not walk the old view. The switch in `finish` gets the
+  old closure from `closure_ids` (the `LAYER.toml` files only), and the
+  check-out diffs the stored view tree with the new one.
+- `JJ_LAYER_VERIFY_VIEW=1` still compares the view and the blob set with
+  a walk of all of each closure directory (no cache).
+
+Closure walks and trees read per step (`JJ_LAYER_VIEW_LOG`, release
+builds, before: `origin/main`). Before, a line is one walk of the whole
+closure; after, one walk of one directory.
+
+| Step | 1M files, before | after | DHHwasRight, before | after |
+|---|---|---|---|---|
+| first check-out of the leaf repo | 2 walks, 36 trees | 1 dir, 18 trees | 2 walks, 48 trees | 1 dir, 24 trees |
+| enter of the middle repo | 5 walks, 195 trees | 2 dirs, 39 trees | 5 walks, 570 trees | 2 dirs, 114 trees |
+| enter of the crate | 7 walks, 367 trees | 4 dirs, 75 trees | 5 walks, 580 trees | 3 dirs, 117 trees |
+| leave of the crate | 5 walks, 195 trees | 2 dirs, 39 trees | 5 walks, 570 trees | 2 dirs, 114 trees |
+| enter of the org layer | 5 walks, 15,190 trees | 3 dirs, 3,040 trees | 5 walks, 620 trees | 3 dirs, 126 trees |
+| prefetch runs per enter or leave | 2 | 1 | 2 | 1 |
+
+`scripts/jj-tree.nu` steps on one generated repo, release builds of
+`origin/main` (before) and of this change (after), median of 5 runs,
+alternating, mains power, 1-minute load 4-5, no sleep during a run. Each
+run is a new partial clone.
+
+| Step | 1M files, before | after | DHHwasRight, before | after |
+|---|---|---|---|---|
+| first check-out of the leaf repo (`layer-add`, `new`) | 0.21 + 0.10 s | 0.21 + 0.10 s | 0.19 + 0.10 s | 0.19 + 0.09 s |
+| enter of the middle repo | 0.25 s | 0.22 s | 0.28 s | 0.24 s |
+| enter of the crate | 0.42 s | 0.39 s | 0.21 s | 0.18 s |
+| `jj layer-ls` at the top, median of 5 | 0.02 s | 0.02 s | 0.02 s | 0.02 s |
+| `jj status` (warm) | 0.02 s | 0.02 s | 0.02 s | 0.02 s |
+| leave of the crate | 0.17 s | 0.15 s | 0.13 s | 0.10 s |
+| enter of the org layer after the leave | 0.27 s | 0.21 s | 0.22 s | 0.19 s |
+| `jj status` (warm, org layer entered) | 0.02 s | 0.02 s | 0.02 s | 0.02 s |
+
+- Each enter and leave is 0.02-0.06 s faster. The enter of the org
+  layer on the 1M-file repo is 0.21 s; the Git tree clone takes 0.15 s.
+- The view tree ID, the files in the workspace (800 and 279), the local
+  blobs (801 and 277 after the org enter) and the `jj layer-ls` output
+  (SHA-256) are the same before and after.
