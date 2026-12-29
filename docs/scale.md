@@ -572,3 +572,21 @@ State after the 3 enters: Git index 354,073 B (3,801 entries); jj
 blobs in the jj repo: 799. `jj layer-ls` walks all trees of the commit;
 `layer ls` reads a cached layer index. DHHwasRight numbers: `docs/jj.md`
 §8.6.
+
+Update, same day: `jj layer-ls` reads a cached layer index too
+(`.jj/working_copy/layer_index`, the format of `.git/layer-index`), and
+the jj view no longer reads the metadata of nested layers outside the
+closure (`docs/jj.md` §8.6.1). Same script, same repo, one run, 1-minute
+load 5. Same `jj layer-ls` output before and after.
+
+| Step | jj before | jj after | Git tree clone |
+|---|---|---|---|
+| `ls` at the top, first run (jj: builds the index) | 0.39 s | 0.44 s | - |
+| `ls` at the top, median of 5 | 0.41 s | 0.02 s | 0.06 s |
+| local blobs after the first check-out / middle repo / crate | 201 / 401 / 799 | 200 / 399 / 798 | - |
+| working-copy state after the 3 enters | 58,439 B | 386,687 B | - |
+
+The index adds 328 KB (5,001 layers) to the working-copy state. On
+DHHwasRight, the local blobs go from 53 / 331 / 342 to 52 / 263 / 275;
+the Git tree clone has 54 / 265 / 277 (it also checks out the direct
+files of the directories above a layer).

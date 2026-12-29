@@ -1319,14 +1319,13 @@ jj's Git backend has no lazy fetch: a missing blob is
   repo has a promisor remote (`remote.*.promisor` or
   `extensions.partialClone`).
 - What: the `LAYER.toml` of each closure layer (one request per include
-  level), then in one request the `LAYER.toml` of each directory above a
-  closure layer, the files that the model reads in the closure
-  directories (`LAYER.toml`, `contrib.toml`, `.layer/tree/`), and the own
-  files of the closure layers. A check-out of another commit asks only
-  for the paths that differ from the checked-out tree, unless the
-  closure changed. `git cat-file --batch-check` (no lazy fetch) finds
-  the missing ones; `Git::prefetch` fetches them (`git fetch
-  --filter=blob:none --stdin`).
+  level), then in one request the metadata of the closure layers that
+  the model reads (`contrib.toml`, `.layer/tree/`) and the own files of
+  the closure layers. No metadata of a nested layer outside the closure
+  (§8.6). A check-out of another commit asks only for the paths that
+  differ from the checked-out tree, unless the closure changed. `git
+  cat-file --batch-check` (no lazy fetch) finds the missing ones;
+  `Git::prefetch` fetches them (`git fetch --filter=blob:none --stdin`).
 - gix finds the new pack without a reopen: on a miss, its object store
   looks for new packs. The test
   `partial_clone_fetches_the_blobs_of_an_entered_layer` shows it: the
@@ -1385,9 +1384,13 @@ one layer, nothing changed.
   workspace), so no jj-layer check-out touches the work tree of the
   rebase.
 - `jj layer-ls [<path>]` gives the same lines as `layer ls`
-  (`model::layers_under`). It reads tree objects under the path and the
-  `LAYER.toml` files of the closures. It has no index cache, unlike
-  `layer ls` (`.git/layer-index`).
+  (`model::layers_under`). It reads the layer index of the workspace and
+  the `LAYER.toml` files of the closures. The index
+  (`.jj/working_copy/layer_index`, `layer::layer_index`, the same format
+  as `.git/layer-index`) holds the layer directories of one tree, keyed
+  by the tree ID. When `@` has another tree, the diff of the two trees
+  updates it; a full walk runs only the first time, or when the old tree
+  is not readable. With `--ignore-working-copy`, it is not written.
 
 ### 8.6 Scale
 
@@ -1417,12 +1420,57 @@ and a leave of the crate. Wall time, one run, 1-minute load 4-5.
 - An enter costs about as much as `layer enter` in a Git tree clone
   (0.22-0.32 s, `docs/scale.md`). The working-copy state grows with the
   files of the view, not with the repo.
-- `jj layer-ls` at the top walks all trees of the commit (1M files in
-  0.41 s); `layer ls` reads its cached layer index (0.05 s). A cache in
-  `layer_state` is possible if this matters.
-- Local blobs: the Git tree clone fetches 277 on DHHwasRight, the jj
-  workspace 342. The view build reads the `LAYER.toml` of each nested
-  layer under a closure directory (here the other crates of `brocanth`)
-  to know which files they own; the cone of Git does not need them. The
-  jj view has 2 files fewer: no direct files of the directories above a
-  layer.
+- `jj layer-ls` at the top walked all trees of the commit (1M files in
+  0.41 s); `layer ls` reads its cached layer index (0.05 s). §8.6.1 adds
+  the same index to jj.
+- Local blobs: the Git tree clone fetched 277 on DHHwasRight, the jj
+  workspace 342. The view build read the `LAYER.toml` of each nested
+  layer under a closure directory (here the other crates of `brocanth`).
+  §8.6.1 removes these reads.
+
+#### 8.6.1 Layer index and closure metadata only
+
+Two changes, measured with the same scripts on the same repos (release
+builds, one run each, 1-minute load 4-6). The output of `jj layer-ls`
+is the same before and after (SHA-256 of the 5,001 and 79 lines).
+
+- `jj layer-ls` reads a layer index (`layer::layer_index`, shared with
+  the Git tree clone): `.jj/working_copy/layer_index`, keyed by the tree
+  ID, updated from the diff of two trees (§8.5). The first run walks all
+  trees and writes it.
+- The view reads only the metadata of the closure layers
+  (`Repo::load_with`, `wc::view_reads`). A nested layer outside the
+  closure has the default config and no contributions in the model: its
+  `LAYER.toml` path in the tree tells that it owns its files, and the
+  view needs no more. Its config and contributions do not change the
+  view, the writable set or the write-back: these read the closure only.
+  So `prefetch` no longer fetches the `LAYER.toml`, `contrib.toml` and
+  `.layer/tree/` files of such a layer. It also no longer fetches the
+  `LAYER.toml` of each directory above a closure layer: the incremental
+  view read its content, now only its path. An incremental view update
+  falls back to a full build when the closure of the old tree differs,
+  because the metadata of a layer that comes into the closure is not
+  local for the old tree.
+
+| Step | 1M files, before | after | DHHwasRight, before | after |
+|---|---|---|---|---|
+| `jj layer-ls` at the top, first run | 0.39 s | 0.44 s | 0.02 s | 0.03 s |
+| `jj layer-ls` at the top, median of 5 | 0.41 s | 0.02 s | 0.02 s | 0.02 s |
+| local blobs after the first check-out | 201 | 200 | 53 | 52 |
+| local blobs after the enter of the middle repo | 401 | 399 | 331 | 263 |
+| local blobs after the enter of the crate | 799 | 798 | 342 | 275 |
+| working-copy state | 58,439 B | 386,687 B | 29,965 B | 37,366 B |
+
+- The Git tree clone has 54, 265 and 277 local blobs on DHHwasRight
+  after the same enters. jj now has 2 fewer at each step: Git's cone
+  mode also checks out the direct files of each directory above an
+  entered layer (here the files of `DHHwasRight/`), and the jj view does
+  not show them. Before, jj had 66 more after the enter of `brocanth`:
+  the metadata of its other crates.
+- On the 1M-file repo, few `LAYER.toml` blobs are unique, so the saving
+  is small: the empty `LAYER.toml` of `org` (above the leaf repo), and
+  the `LAYER.toml` of `org/r3/crates/c1` until the crate is entered
+  (`c0` has the same blob as `org/r3`).
+- The layer index costs 328 KB for 5,001 layers (7.4 KB for 79), in
+  the working-copy state. The enter times did not change beyond the
+  noise of one run (0.25 s and 0.34-0.41 s for the two enters).
