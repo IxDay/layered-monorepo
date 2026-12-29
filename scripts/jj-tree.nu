@@ -3,9 +3,11 @@
 # partial Git clone (`--filter=blob:none`) of a bare monorepo, a layer
 # workspace, `jj layer-enter` of each layer, `jj layer-ls` at the top, `jj
 # status`, then `jj layer-leave`. Each step is timed (wall clock, one run;
-# `layer-ls` the median of 5) and checked: the layer directory is on disk
-# after its enter and gone after its leave, and the blobs of the layers that
-# are not entered stay out of the object store.
+# `layer-ls` the first run and the median of 5) and checked: the layer
+# directory is on disk after its enter and gone after its leave, and the
+# blobs of the layers that are not entered stay out of the object store.
+# The local blob count after each check-out and enter, and the SHA-256 of
+# the `layer-ls` output (to compare two binaries), go to the result.
 
 const MARKER = ".jj-tree-work"
 
@@ -84,7 +86,7 @@ export def steps [
   let r = timed $repo "layer-add" { ^$jj layer-add $ws $first }
   $rows = ($rows | append {step: $"jj layer-add \(($first))", secs: $r.secs})
   let r = timed $ws "new" { ^$jj new main@origin }
-  $rows = ($rows | append {step: "jj new main@origin (first check-out)", secs: $r.secs})
+  $rows = ($rows | append {step: "jj new main@origin (first check-out)", secs: $r.secs, blobs: (blob-count $repo)})
   check ($ws | path join $first | path exists) $"($first) is on disk"
 
   mut entered = [$first]
@@ -92,14 +94,18 @@ export def steps [
     let r = timed $ws $"enter ($e)" { ^$jj layer-enter $e }
     check ($r.out | lines | any {|l| $l == $e }) $"layer-enter ($e) prints it: ($r.out)"
     check ($ws | path join $e | path exists) $"($e) is on disk"
-    $rows = ($rows | append {step: $"jj layer-enter ($e)", secs: $r.secs})
+    $rows = ($rows | append {step: $"jj layer-enter ($e)", secs: $r.secs, blobs: (blob-count $repo)})
     $entered = ($entered | append $e)
   }
+  # The first run may build a cache; the median is of all 5.
   let ls = 0..<5 | each { timed $ws "ls" { ^$jj layer-ls } }
+  check ($ls | all {|r| $r.out == $ls.0.out }) "layer-ls gives the same output each time"
   let lines = $ls.0.out | lines | parse "{state}\t{layer}"
   check (($lines | length) == $layers) $"layer-ls: ($lines | length) layers, want ($layers)"
   check (($lines | where state == entered | get layer | sort) == ($entered | sort)) $"layer-ls entered: ($lines | where state == entered | get layer)"
+  $rows = ($rows | append {step: "jj layer-ls at the top (first run)", secs: $ls.0.secs})
   $rows = ($rows | append {step: "jj layer-ls at the top (median of 5)", secs: ($ls | get secs | math median)})
+  let ls_sha256 = $ls.0.out | hash sha256
   timed $ws "status" { ^$jj status } | ignore
   let r = timed $ws "status" { ^$jj status }
   $rows = ($rows | append {step: "jj status (warm)", secs: $r.secs})
@@ -112,5 +118,5 @@ export def steps [
   check (not ($ws | path join $leave | path exists)) $"($leave) is gone after the leave"
   $rows = ($rows | append {step: $"jj layer-leave ($leave)", secs: $r.secs})
   rm -r $work
-  {rows: $rows, files: $files, state_bytes: $state, tree_state_bytes: $tree_state, blobs: $blobs}
+  {rows: $rows, files: $files, state_bytes: $state, tree_state_bytes: $tree_state, blobs: $blobs, ls_sha256: $ls_sha256}
 }

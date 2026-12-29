@@ -167,7 +167,7 @@ def main [
   print ($steps | table --index false)
   if $jj != null {
     let r = jj-tree steps ($jj | path expand) $mono ($work | path join jj-e2e) $"($org)/jt" [$"($org)/brocanth" $crate] $crate $layers
-    print $"jj: ($r.files) files in the workspace, working-copy state ($r.state_bytes) bytes \(tree_state ($r.tree_state_bytes)), ($r.blobs) local blobs"
+    print $"jj: ($r.files) files in the workspace, working-copy state ($r.state_bytes) bytes \(tree_state ($r.tree_state_bytes)), ($r.blobs) local blobs, layer-ls output sha256 ($r.ls_sha256)"
     print ($r.rows | table --index false)
   }
 }
