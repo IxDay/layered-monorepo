@@ -9,6 +9,7 @@
 # Offline when the fetch cache has all pins.
 
 use noindex.nu
+use jj-tree.nu
 
 def --wrapped git-in [dir: path, ...args: string] {
   ^git -C $dir ...$args
@@ -69,6 +70,7 @@ def sparse-dirs [repo: path] {
 def main [
   --work: path    # Work folder. Default: .work.noindex/dhh at the repo top
   --bin: path     # The layer binary. Default: $CARGO_TARGET_DIR/release/layer, else target/release/layer
+  --jj: path      # Also run the jj steps (scripts/jj-tree.nu) with this jj-layer binary
 ] {
   let top = $env.FILE_PWD | path dirname
   let work = $work | default (noindex root $top | path join dhh) | path expand
@@ -163,4 +165,9 @@ def main [
   print $"tree: ($files | length) files, ($layers) layers \(1 org, ($pins_count) repos, ($crates | length) crates); crate: ($crate)"
   print $"index: (ls ($clone | path join .git index) | get size.0 | into int) bytes, (git-in $clone ls-files --sparse | lines | length) entries"
   print ($steps | table --index false)
+  if $jj != null {
+    let r = jj-tree steps ($jj | path expand) $mono ($work | path join jj-e2e) $"($org)/jt" [$"($org)/brocanth" $crate] $crate $layers
+    print $"jj: ($r.files) files in the workspace, working-copy state ($r.state_bytes) bytes \(tree_state ($r.tree_state_bytes)), ($r.blobs) local blobs"
+    print ($r.rows | table --index false)
+  }
 }
