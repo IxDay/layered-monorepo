@@ -3,4 +3,5 @@ pub mod git;
 pub mod model;
 pub mod rebase;
 pub mod remap;
+pub mod tree;
 pub mod writeback;

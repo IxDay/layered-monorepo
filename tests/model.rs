@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use layer::explicit::{self, Op};
-use layer::model::{Blobs, Repo, check_paths, is_reserved, layer_file_id};
+use layer::model::{
+    Blobs, Repo, check_paths, containing_layer, is_reserved, layer_candidates, layer_file_id,
+    sparse_patterns_for,
+};
 use layer::rebase;
 
 struct Mem;
@@ -929,5 +932,64 @@ fn readable_layers_need_a_readable_closure() {
     assert_eq!(
         r.readable_layers(&names(&["@top", "@vault"])),
         ["core", "top", "vault"]
+    );
+}
+
+/// Spec §3.5: the layer of a path is the deepest layer directory at or
+/// above it, the path itself included.
+#[test]
+fn tree_containing_layer() {
+    let ids = names(&["org", "org/b", "org/b/crates/c1"]);
+    let of = |p: &str| containing_layer(p, |d| ids.contains(d));
+    assert_eq!(of("org/b").as_deref(), Some("org/b"));
+    assert_eq!(of("org/b/crates").as_deref(), Some("org/b"));
+    assert_eq!(
+        of("org/b/crates/c1/src/x.rs").as_deref(),
+        Some("org/b/crates/c1")
+    );
+    assert_eq!(of("org/b/crates/c10").as_deref(), Some("org/b"));
+    assert_eq!(of("org/README.md").as_deref(), Some("org"));
+    assert_eq!(of("other"), None);
+    assert_eq!(of(""), None);
+    let root = names(&["."]);
+    assert_eq!(
+        containing_layer("x/y", |d| root.contains(d)).as_deref(),
+        Some(".")
+    );
+    assert_eq!(layer_candidates("a/b"), ["a/b", "a", "."]);
+}
+
+/// Spec §3.5: the patterns select the own files of each layer of the set;
+/// a nested layer outside the set is excluded, a deeper rule wins.
+#[test]
+fn tree_sparse_patterns_for_entered_layers() {
+    let ids = names(&[
+        "org",
+        "org/a",
+        "org/b",
+        "org/b/crates/c1",
+        "org/b/crates/c2",
+    ]);
+    let pats = |set: &[&str]| sparse_patterns_for(&ids, &names(set));
+    assert_eq!(pats(&[]), Vec::<String>::new());
+    assert_eq!(pats(&["org/a"]), ["/org/a/"]);
+    assert_eq!(
+        pats(&["org/b"]),
+        ["/org/b/", "!/org/b/crates/c1/", "!/org/b/crates/c2/"]
+    );
+    assert_eq!(
+        pats(&["org/b", "org/b/crates/c2"]),
+        ["/org/b/", "!/org/b/crates/c1/", "/org/b/crates/c2/"]
+    );
+    assert_eq!(pats(&["org/b/crates/c1"]), ["/org/b/crates/c1/"]);
+    assert_eq!(
+        pats(&["org"]),
+        [
+            "/org/",
+            "!/org/a/",
+            "!/org/b/",
+            "!/org/b/crates/c1/",
+            "!/org/b/crates/c2/"
+        ]
     );
 }

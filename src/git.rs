@@ -72,6 +72,14 @@ impl Git {
         Ok(out.stdout)
     }
 
+    /// Run git, return the exit code and stdout. Fails only if git cannot
+    /// start or a signal kills it.
+    pub fn run_code(&self, args: &[&str]) -> Result<(i32, Vec<u8>)> {
+        let out = self.cmd().args(args).output().context("run git")?;
+        let code = out.status.code().context("git killed by a signal")?;
+        Ok((code, out.stdout))
+    }
+
     pub fn run_stdin(&self, args: &[&str], input: &[u8]) -> Result<()> {
         let mut child = self
             .cmd()
@@ -546,6 +554,128 @@ impl Git {
                 let hex =
                     matches!(first.len(), 40 | 64) && first.iter().all(|b| b.is_ascii_hexdigit());
                 hex.then(|| String::from_utf8_lossy(first).into_owned())
+            })
+            .collect())
+    }
+
+    /// The objects of `oids` that are not in the local object store. No
+    /// lazy fetch from a promisor remote.
+    pub fn missing(&self, oids: &[String]) -> Result<Vec<String>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let input: Vec<u8> = oids
+            .iter()
+            .flat_map(|o| format!("{o}\n").into_bytes())
+            .collect();
+        let mut child = self
+            .cmd()
+            .args(["cat-file", "--batch-check=%(objecttype)"])
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("run git cat-file")?;
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output()?;
+        writer.join().expect("cat-file writer")?;
+        if !out.status.success() {
+            bail!("git cat-file --batch-check failed");
+        }
+        let records = lines(&out.stdout);
+        if records.len() != oids.len() {
+            bail!("git cat-file --batch-check: {} records", records.len());
+        }
+        Ok(oids
+            .iter()
+            .zip(records)
+            .filter(|(_, r)| r.ends_with(" missing"))
+            .map(|(o, _)| o.clone())
+            .collect())
+    }
+
+    /// Fetch the missing objects of `oids` from the promisor remote in one
+    /// request, as Git's own lazy fetch does for one object.
+    pub fn prefetch(&self, oids: &[String]) -> Result<()> {
+        let missing = self.missing(oids)?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // `remote.<name>.promisor`; older Git: `extensions.partialClone`.
+        let (_, out) = self.run_code(&["config", "--get-regexp", r"^remote\..*\.promisor$"])?;
+        let promisor = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| l.strip_suffix(".promisor true"))
+            .find_map(|k| k.strip_prefix("remote."))
+            .map(str::to_string);
+        let remote = match promisor {
+            Some(r) => r,
+            None => {
+                let (_, out) = self.run_code(&["config", "--get", "extensions.partialClone"])?;
+                String::from_utf8_lossy(&out).trim().to_string()
+            }
+        };
+        if remote.is_empty() {
+            bail!(
+                "{} objects are missing and no promisor remote is set",
+                missing.len()
+            );
+        }
+        let input: Vec<u8> = missing
+            .iter()
+            .flat_map(|o| format!("{o}\n").into_bytes())
+            .collect();
+        self.run_stdin(
+            &[
+                "-c",
+                "fetch.negotiationAlgorithm=noop",
+                "fetch",
+                "-q",
+                &remote,
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--recurse-submodules=no",
+                "--filter=blob:none",
+                "--stdin",
+            ],
+            &input,
+        )
+    }
+
+    /// The paths of `paths` that are blobs in the tree at `rev`, with their
+    /// blob IDs. Reads tree objects only, so a partial clone fetches nothing.
+    pub fn existing_files(&self, rev: &str, paths: &[String]) -> Result<BTreeMap<String, Oid>> {
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", rev, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let out = self
+            .cmd()
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env_remove("GIT_GLOB_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS")
+            .args(&args)
+            .output()
+            .context("run git ls-tree")?;
+        if !out.status.success() {
+            bail!(
+                "git ls-tree {rev}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        // `<mode> <type> <oid>` TAB `<path>` NUL.
+        Ok(out
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|e| {
+                let e = String::from_utf8_lossy(e);
+                let (meta, path) = e.split_once('\t')?;
+                let mut parts = meta.split(' ');
+                let (_, kind, oid) = (parts.next(), parts.next()?, parts.next()?);
+                (kind == "blob").then(|| (path.to_string(), oid.to_string()))
             })
             .collect())
     }
