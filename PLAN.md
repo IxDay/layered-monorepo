@@ -112,6 +112,16 @@ Status (2026-12-28):
   `hook pre-commit` 0.62 s to 0.24 s (`docs/scale.md`, "Hooks").
 - Open: `checkout` uses non-cone patterns (spec §7.3). No test has deep
   history or large blobs.
+- Tree clone (2026-12-29, spec §3.5, `docs/usage.md` §3.5): `layer
+  clone` makes a partial clone that shows the empty directory of each
+  layer. `layer enter` checks out one layer and fetches only its blobs.
+  `layer leave` undoes it. A cd hook (nushell, zsh) calls `layer enter
+  --if-stub`. `mise run e2e-dhh` runs it on the 11 public repos of the
+  GitHub org DHHwasRight as one local monorepo: 2,646 files, 79 layers
+  on 3 levels (org, 11 repos, 67 brocanth crates). Over file://: clone
+  0.52 s with 1 blob; enter jt 0.32 s (54 files); hook no-op 0.04 s;
+  enter brocanth 0.44 s (213 files, crates stay empty); enter one crate
+  0.43 s (12 files). Git client only. The jj layer working copy is next.
 
 ### Phase 2: Per-layer repos with Josh — DONE for model A
 
