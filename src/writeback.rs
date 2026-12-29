@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 
-use crate::model::{Blobs, ContribToml, Diag, Entry, Kind, Oid, Record, Repo, prefix};
+use crate::model::{Blobs, ContribToml, Diag, Entry, Kind, Oid, Record, Repo, entered_of, prefix};
 
 /// A change of one path: new content, or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,9 +233,38 @@ impl WriteBack<'_> {
             return self.recreate(path, owner, &src, oid, blobs);
         }
         let extension = self.repo.extension_kind(owner, path).is_some();
-        if owner != self.layer && extension {
-            match self.repo.target_owner(self.layer, path) {
-                Ok(_) => self.put(tree_path(self.layer, path), oid, path),
+        let entered = entered_of(self.layer);
+        let owner_entered = entered
+            .as_ref()
+            .is_some_and(|e| e.iter().any(|l| l == owner));
+        if owner != self.layer && !owner_entered && extension {
+            // An entered set (spec §3.5) owns no `.layer/`: the entered
+            // layer above the owner contributes, if only one is.
+            let home = match &entered {
+                None => self.layer.to_string(),
+                Some(entered) => {
+                    let homes: Vec<&String> = entered
+                        .iter()
+                        .filter(|l| self.repo.closure(l).contains(owner))
+                        .collect();
+                    let [home] = homes.as_slice() else {
+                        let names: Vec<&str> = homes.iter().map(|l| l.as_str()).collect();
+                        self.refuse(
+                            "E4",
+                            path,
+                            format!(
+                                "new file at a slot or drop-in of {owner}, and more than one \
+                                 entered layer includes {owner} ({}): leave all but one",
+                                names.join(", ")
+                            ),
+                        );
+                        return Ok(());
+                    };
+                    (*home).clone()
+                }
+            };
+            match self.repo.target_owner(&home, path) {
+                Ok(_) => self.put(tree_path(&home, path), oid, path),
                 Err(d) => self.plan.refused.push(d),
             }
         } else if self.writable.contains(owner) {

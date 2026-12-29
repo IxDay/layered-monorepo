@@ -119,6 +119,21 @@ Rules:
      `?`, `[`, `\`) are escaped in the sparse patterns.
    - The clone fetches the `LAYER.toml` of each entered closure, and the
      files that the cone shows.
+   - **jj layer workspace** (decision 2026-12-29, `docs/jj.md` §8). `jj
+     layer-enter`, `jj layer-leave` and `jj layer-ls` follow the rules
+     above, with these differences. The disk shows the view (§4.3) of
+     the entered set: the view of a layer that includes each entered
+     layer and owns no file. So a higher layer wins at a path, and the
+     rules of §4.3 resolve the rest. No cone: no file of a layer outside
+     the closures is on disk. `jj layer-enter` refuses a set whose view
+     has an E6 that no view of one entered layer has: two entered layers
+     that do not include each other contribute to one path. The entered
+     set is in the jj operation log, so undo and `op restore` bring it
+     back; concurrent operations merge it (base, plus what each side
+     added, minus what each side removed). The writable layers are as
+     above (E9). A new file at a slot or drop-in of a closure layer goes
+     to the one entered layer that includes it; if more than one does,
+     the edit is refused (E4).
 
 ## 4. Model B: contributions
 

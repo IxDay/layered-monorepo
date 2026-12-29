@@ -369,8 +369,51 @@ impl Repo {
     }
 
     /// Spec §3.2: a layer is read-only if any include path marks it so.
+    /// For an entered set (`entered_id`): spec §3.5, each entered layer
+    /// and the layers of their closures that no include path marks
+    /// read-only.
     pub fn writable(&self, id: &str) -> BTreeSet<String> {
-        writable_from(&[id.to_string()], |l| self.layers.get(l).map(|x| &x.cfg))
+        let cfg = |l: &str| self.layers.get(l).map(|x| &x.cfg);
+        match entered_of(id) {
+            None => writable_from(&[id.to_string()], cfg),
+            Some(entered) => {
+                let mut out = writable_from(&entered, cfg);
+                out.extend(entered.into_iter().filter(|e| self.layers.contains_key(e)));
+                out
+            }
+        }
+    }
+
+    /// Add the layer of an entered set (`entered_id`): it includes each
+    /// entered layer that the tree has, and owns no file. So `view`,
+    /// `winners`, `writable` and `closure` work for the set as for one
+    /// layer (spec §3.5). Its closure does not hold its own ID. Nothing
+    /// for a layer ID.
+    pub fn add_entered(&mut self, id: &str) {
+        let Some(entered) = entered_of(id) else {
+            return;
+        };
+        let include: Vec<String> = entered
+            .into_iter()
+            .filter(|e| self.layers.contains_key(e))
+            .collect();
+        let closure = include
+            .iter()
+            .flat_map(|i| self.closure(i).iter().cloned())
+            .collect();
+        let cfg = LayerToml {
+            include,
+            ..LayerToml::default()
+        };
+        self.layers.insert(
+            id.to_string(),
+            Layer {
+                id: id.to_string(),
+                cfg,
+                contribs: Vec::new(),
+            },
+        );
+        self.closures.insert(id.to_string(), closure);
     }
 
     fn validate_configs(&mut self) {
@@ -1147,6 +1190,50 @@ pub fn layer_candidates(path: &str) -> Vec<String> {
         false
     });
     out
+}
+
+/// The view ID of a set of entered layers (spec §3.5, jj layer
+/// workspace): the layer ID for one layer. Else a newline and the IDs,
+/// each after a newline (no ID: one newline). A layer ID has no newline
+/// (E8), so it is no layer ID, and `entered_of` gives the set back.
+pub fn entered_id<'a>(entered: impl IntoIterator<Item = &'a String>) -> String {
+    let set: BTreeSet<&String> = entered.into_iter().collect();
+    match set.iter().next() {
+        Some(one) if set.len() == 1 => (*one).clone(),
+        _ => set.iter().fold(String::from("\n"), |mut out, id| {
+            if out.len() > 1 {
+                out.push('\n');
+            }
+            out.push_str(id);
+            out
+        }),
+    }
+}
+
+/// The entered layers of a view ID that `entered_id` made for no layer or
+/// for two or more; `None` for a layer ID.
+pub fn entered_of(id: &str) -> Option<Vec<String>> {
+    let rest = id.strip_prefix('\n')?;
+    Some(
+        rest.split('\n')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// The entered layers of a view ID: the set, or the one layer.
+pub fn entered_layers(id: &str) -> Vec<String> {
+    entered_of(id).unwrap_or_else(|| vec![id.to_string()])
+}
+
+/// A view ID for messages: `layer <id>` or `layers <a>, <b>`.
+pub fn view_name(id: &str) -> String {
+    match entered_of(id) {
+        None => format!("layer {id}"),
+        Some(e) if e.is_empty() => "no entered layer".to_string(),
+        Some(e) => format!("layers {}", e.join(", ")),
+    }
 }
 
 /// The layers at or below `path` (a repo path; `""` or `.` is the whole

@@ -6,6 +6,7 @@ mod clone;
 mod cmd;
 mod op_desc;
 mod par_checkout;
+mod prefetch;
 mod view;
 mod view_store;
 mod wc;
@@ -64,6 +65,39 @@ enum LayerCommand {
         /// Show the view at real paths
         #[arg(long)]
         no_remap: bool,
+    },
+    /// Add the layer of a path to the layers that this workspace shows
+    ///
+    /// The layer of a path is the deepest layer directory at or above it.
+    /// The path need not exist on disk. The view then shows the own files
+    /// of each entered layer and of the layers they include, with their
+    /// contributions (spec §3.5). A layer that is not in the view has no
+    /// directory. Prints the layers that came in. One operation records
+    /// the entered layers, so `jj undo` brings back the old set. Refused
+    /// if two entered layers that do not include each other contribute to
+    /// the same path (E6), and in a remapped view. In a partial Git clone,
+    /// the blobs of the new view are fetched in one request first.
+    LayerEnter {
+        /// A path in the layer, for example `org/repo/src`
+        path: String,
+    },
+    /// Remove a layer that `layer-enter` added from this workspace
+    ///
+    /// Its files leave the disk, and its directory too if only ignored
+    /// files are left in it. Prints the layers that went out.
+    LayerLeave {
+        /// A path in the layer, or its layer ID
+        path: String,
+    },
+    /// List the layers at or below a path and their state
+    ///
+    /// One `<state>\t<layer>` line per layer, as `layer ls` prints it in
+    /// a Git tree clone. State: `entered`, `closure` (in the view because
+    /// an entered layer includes it) or `out` (not in the view, no
+    /// directory on disk).
+    LayerLs {
+        /// Default: the current directory
+        path: Option<String>,
     },
     /// Copy a lower file into the current layer as an override (or slot
     /// fill), in the working-copy commit
@@ -201,6 +235,9 @@ async fn run(
             };
             cmd::switch(ui, command, layer, remap).await
         }
+        LayerCommand::LayerEnter { path } => cmd::enter(ui, command, &path).await,
+        LayerCommand::LayerLeave { path } => cmd::leave(ui, command, &path).await,
+        LayerCommand::LayerLs { path } => cmd::ls(ui, command, path.as_deref()).await,
         LayerCommand::LayerOverride { path } => {
             cmd::explicit(ui, command, &path, Op::Override).await
         }
@@ -253,6 +290,9 @@ async fn layer_add(
         .get_wc_commit()
         .await?
         .ok_or_else(|| user_error("this workspace has no working-copy commit"))?;
+    prefetch::prefetch_view(&commit.tree(), &layer, None)
+        .await
+        .map_err(|e| user_error(e.to_string()))?;
     let known = wc::has_layer(&commit.tree(), &layer)
         .await
         .map_err(|e| user_error(e.to_string()))?;
