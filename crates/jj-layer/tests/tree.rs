@@ -119,6 +119,59 @@ fn enter_leave_and_ls() {
     assert_shows(&ws, &["platform/web"]);
 }
 
+/// `jj layer-ls` keeps a layer index keyed by the tree ID: a full walk
+/// the first time, then the diff of the old and the new tree.
+#[test]
+fn ls_index_follows_the_commit() {
+    let ws = Ws::new("platform");
+    let index = ws.dir().join(".jj/working_copy/layer_index");
+    let index_log = |ws: &Ws| -> Vec<String> {
+        ws.view_log()
+            .into_iter()
+            .filter(|l| l.starts_with("layer index:"))
+            .collect()
+    };
+    index_log(&ws);
+    let before = "closure\tcore\nentered\tplatform\nout\tplatform/web\nout\tproduct\nout\tvault\n";
+    assert_eq!(ls(&ws, &[]), before);
+    assert_eq!(index_log(&ws), ["layer index: walk"]);
+    let text = fs::read_to_string(&index).unwrap();
+    assert!(text.starts_with("tree "), "{text}");
+    assert!(text.contains(" platform/web/LAYER.toml\n"), "{text}");
+    assert_eq!(
+        ls(&ws, &["platform"]),
+        "entered\tplatform\nout\tplatform/web\n"
+    );
+    assert_eq!(index_log(&ws), ["layer index: same tree"]);
+
+    // A commit adds a layer and removes one. It also changes the
+    // `LAYER.toml` of a nested layer outside the closure: the view update
+    // stays incremental and reads no blob of it.
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", "main", "-m", "layers"]);
+    fs::create_dir_all(mono.join("tools")).unwrap();
+    fs::write(mono.join("tools/LAYER.toml"), "include = []\n").unwrap();
+    fs::remove_file(mono.join("product/LAYER.toml")).unwrap();
+    fs::write(mono.join("platform/web/LAYER.toml"), "include = []\n").unwrap();
+    let id = ws.id(&mono, "@");
+    ws.view_log();
+    ws.ok(&ws.dir(), &["new", &id]);
+    let log = ws.view_log();
+    assert!(log.contains(&"view incremental".to_string()), "{log:?}");
+    let after = "closure\tcore\nentered\tplatform\nout\tplatform/web\nout\ttools\nout\tvault\n";
+    assert_eq!(ls(&ws, &[]), after);
+    assert_eq!(index_log(&ws), ["layer index: diff"]);
+    // The same lines as a full walk.
+    fs::remove_file(&index).unwrap();
+    assert_eq!(ls(&ws, &[]), after);
+    assert_eq!(index_log(&ws), ["layer index: walk"]);
+    // `--ignore-working-copy` does not write the index.
+    ws.ok(&ws.dir(), &["new", "main"]);
+    let text = fs::read_to_string(&index).unwrap();
+    assert_eq!(ls(&ws, &["--ignore-working-copy"]), before);
+    assert_eq!(fs::read_to_string(&index).unwrap(), text);
+}
+
 #[test]
 fn undo_redo_and_op_restore_bring_back_the_entered_layers() {
     let ws = Ws::new("platform");
@@ -450,6 +503,8 @@ fn partial_clone_fetches_the_blobs_of_an_entered_layer() {
         "log: json\nworkers: 4\nport: 8080"
     );
     assert!(!has_object(&mono, &blob("vault/keys.txt")));
+    // The view needs no metadata of a nested layer outside the closure.
+    assert!(!has_object(&mono, &blob("platform/web/LAYER.toml")));
     // Limit: another jj read of a blob outside the entered layers fails.
     let out = ws.jj(
         &mono,

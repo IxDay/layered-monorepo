@@ -134,7 +134,7 @@ struct LayerState {
 const CODES: [&str; 9] = ["E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9"];
 
 /// A key for a disk value: its file IDs, executable bits and absent terms.
-fn value_key(value: &MergedTreeValue) -> String {
+pub(crate) fn value_key(value: &MergedTreeValue) -> String {
     let terms: Vec<String> = value
         .iter()
         .map(|t| match t {
@@ -296,6 +296,9 @@ pub(crate) struct RepoTree {
     /// Conflicted paths. The model sees each as a file with a `conflict_oid`.
     conflicts: BTreeMap<String, MergedTreeValue>,
     blobs: HashMap<String, Vec<u8>>,
+    /// The closure of the view (`closure_ids`): the layers whose metadata
+    /// the model reads (`Repo::load_with`).
+    closure: BTreeSet<String>,
 }
 
 const CONFLICT: &str = "conflict:";
@@ -341,6 +344,26 @@ pub(crate) fn model_reads(path: &str) -> bool {
         || path.ends_with(".layer/contrib.toml")
         || path.starts_with(".layer/tree/")
         || path.contains("/.layer/tree/")
+}
+
+/// The layer of a `model_reads` path: the directory of a `LAYER.toml`, or
+/// the directory above the first `.layer/`.
+fn meta_layer(path: &str) -> Option<String> {
+    if let Some(id) = layer_file_id(path) {
+        return Some(id);
+    }
+    if path.starts_with(".layer/") {
+        return Some(ROOT.to_string());
+    }
+    path.find("/.layer/").map(|i| path[..i].to_string())
+}
+
+/// Whether the view of the closure `ids` reads the content of `path`: a
+/// `model_reads` path of a closure layer. The model needs no metadata of
+/// a nested layer outside the closure, only its `LAYER.toml` path, which
+/// the tree gives (`Repo::load_with`).
+pub(crate) fn view_reads(path: &str, ids: &BTreeSet<String>) -> bool {
+    model_reads(path) && meta_layer(path).is_some_and(|l| ids.contains(&l))
 }
 
 pub(crate) async fn read_blob(
@@ -415,9 +438,11 @@ pub(crate) fn closure_matcher(ids: &BTreeSet<String>) -> Result<PrefixMatcher, B
 /// Read the part of a repo tree that the view of `layer` needs: the
 /// directories of the layers in its include closure. Nested layers and
 /// all files that the closure layers own or contribute to are in them.
+/// Reads the blobs of `view_reads` only.
 pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree, BoxError> {
     let store = tree.store();
-    let matcher = closure_matcher(&closure_ids(tree, layer).await?)?;
+    let closure = closure_ids(tree, layer).await?;
+    let matcher = closure_matcher(&closure)?;
     let mut values = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
     let mut blobs = HashMap::new();
@@ -433,7 +458,7 @@ pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree
             }
         };
         if let TreeValue::File { id, .. } = &v
-            && model_reads(&p)
+            && view_reads(&p, &closure)
         {
             blobs.insert(id.hex(), read_blob(store, &path, id).await?);
         }
@@ -443,11 +468,13 @@ pub(crate) async fn read_tree(tree: &MergedTree, layer: &str) -> Result<RepoTree
         values,
         conflicts,
         blobs,
+        closure,
     })
 }
 
 /// The model of a repo tree for the view of `layer` (a layer ID or an
-/// entered set, `Repo::add_entered`).
+/// entered set, `Repo::add_entered`). It reads the metadata of the closure
+/// layers only.
 pub(crate) fn load_repo(rt: &mut RepoTree, layer: &str) -> Result<Repo, BoxError> {
     let resolved = rt
         .values
@@ -458,7 +485,9 @@ pub(crate) fn load_repo(rt: &mut RepoTree, layer: &str) -> Result<Repo, BoxError
         .iter()
         .map(|(p, v)| (p.clone(), conflict_oid(v)));
     let files = resolved.chain(conflicted).collect();
-    let mut repo = Repo::load(files, rt).map_err(|e| other(e.to_string()))?;
+    let closure = rt.closure.clone();
+    let mut repo =
+        Repo::load_with(files, rt, |id| closure.contains(id)).map_err(|e| other(e.to_string()))?;
     repo.load_contribs(rt).map_err(|e| other(e.to_string()))?;
     repo.add_entered(layer);
     Ok(repo)
@@ -710,12 +739,31 @@ fn view_fields(content: &[u8]) -> [Vec<String>; 4] {
 ///   equal, or if the layer is outside the closure. Else a full build.
 /// - An added or removed `LAYER.toml` changes the owner of paths: a
 ///   full build.
+///
+/// It reads no blob of a layer outside the closure: a partial clone does
+/// not fetch them (`view_reads`).
 async fn metadata_targets(
     old: &MergedTree,
     new: &MergedTree,
     ids: &BTreeSet<String>,
     path: &str,
 ) -> Result<Result<BTreeSet<String>, Fallback>, BoxError> {
+    if let Some(id) = layer_file_id(path)
+        && !ids.contains(&id)
+    {
+        let rp = repo_path(path)?;
+        let present = (
+            old.path_value(&rp).await?.is_present(),
+            new.path_value(&rp).await?.is_present(),
+        );
+        return Ok(match present {
+            (true, true) => Ok(BTreeSet::new()),
+            _ => Err("a LAYER.toml was added or removed"),
+        });
+    }
+    if metadata_of(path).is_none_or(|id| !ids.contains(&id)) {
+        return Ok(Ok(BTreeSet::new()));
+    }
     let (before, after) = match (
         file_content(old, path).await?,
         file_content(new, path).await?,
@@ -723,20 +771,12 @@ async fn metadata_targets(
         (Ok(b), Ok(a)) => (b, a),
         (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
     };
-    if let Some(id) = layer_file_id(path) {
+    if layer_file_id(path).is_some() {
         return Ok(match (before, after) {
-            (Some(b), Some(a)) if !ids.contains(&id) || view_fields(&b) == view_fields(&a) => {
-                Ok(BTreeSet::new())
-            }
+            (Some(b), Some(a)) if view_fields(&b) == view_fields(&a) => Ok(BTreeSet::new()),
             (Some(_), Some(_)) => Err("a LAYER.toml field that the view reads changed"),
             _ => Err("a LAYER.toml was added or removed"),
         });
-    }
-    let Some(id) = metadata_of(path) else {
-        return Ok(Ok(BTreeSet::new()));
-    };
-    if !ids.contains(&id) {
-        return Ok(Ok(BTreeSet::new()));
     }
     let (b, a) = (
         contrib_records(before.as_deref()),
@@ -758,8 +798,9 @@ fn resolved(t: &MergedTree) -> bool {
 /// The part of a resolved `tree` that the model needs for the view at
 /// `targets` (repo view paths) in the closure `ids`: the metadata of each
 /// closure layer, and for each target its file, the contributions of the
-/// closure layers to it and each `LAYER.toml` above it. With these, the
-/// model gives the same entries at `targets` as with the full tree.
+/// closure layers to it and each `LAYER.toml` above it (blobs of
+/// `view_reads` only). With these, the model gives the same entries at
+/// `targets` as with the full tree.
 async fn read_paths(
     tree: &MergedTree,
     ids: &BTreeSet<String>,
@@ -784,6 +825,7 @@ async fn read_paths(
         values: BTreeMap::new(),
         conflicts: BTreeMap::new(),
         blobs: HashMap::new(),
+        closure: ids.clone(),
     };
     for p in paths {
         let Ok(path) = RepoPathBuf::from_internal_string(&p) else {
@@ -796,7 +838,7 @@ async fn read_paths(
             None => return Err(other(format!("{p}: unexpected conflict"))),
         };
         if let TreeValue::File { id, .. } = v
-            && model_reads(&p)
+            && view_reads(&p, ids)
         {
             rt.blobs
                 .insert(id.hex(), read_blob(tree.store(), &path, id).await?);
@@ -852,6 +894,11 @@ async fn patch_view(
     let Some(ids) = patch_closure(new, layer).await? else {
         return Ok(Err("conflict or no layer"));
     };
+    // `metadata_targets` reads metadata of `old`: in a partial clone, only
+    // that of its closure is local (`view_reads`).
+    if closure_ids(old, layer).await? != ids {
+        return Ok(Err("the closure changed"));
+    }
     // Only the closure dirs can change the view (`read_tree` reads no
     // more), so the diff skips the rest of the repo. A closure change
     // changes the `include` of a layer in both closures: a full build.
@@ -1588,6 +1635,11 @@ impl LayerWorkingCopy {
     /// Store of the view trees (`crate::view_store`).
     pub(crate) fn view_store(&self) -> &Arc<Store> {
         &self.view_store
+    }
+
+    /// The state directory (`.jj/working_copy`).
+    pub(crate) fn state_path(&self) -> &Path {
+        &self.state_path
     }
 
     /// Tree on disk at the last snapshot.

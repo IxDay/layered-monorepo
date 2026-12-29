@@ -991,6 +991,53 @@ fn tree_layers_under_a_path() {
     assert_eq!(layers_under(&root, &[], &names(&[]), ""), [("out", ".")]);
 }
 
+/// Blobs of a fake tree, except `hidden`: a read of one fails.
+struct Without(&'static [&'static str]);
+
+impl Blobs for Without {
+    fn read(&mut self, oid: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(!self.0.contains(&oid), "read of {oid}");
+        Ok(oid.as_bytes().to_vec())
+    }
+}
+
+/// `Repo::load_with`: the view of a layer reads the metadata of its
+/// closure only. A nested layer outside the closure still owns its files.
+#[test]
+fn load_with_reads_only_the_closure_metadata() {
+    const NESTED: &str = "include = [\"top\"]\nslots = [\"top/nested/x\"]";
+    const RECORDS: &str = "[[override]]\npath = \"top/b\"\nbase = \"b\"";
+    let files = [
+        CORE,
+        TOP,
+        ("core/a", "a"),
+        ("core/slot", "s"),
+        ("top/b", "b"),
+        ("top/.layer/tree/core/slot", "top slot"),
+        ("top/nested/LAYER.toml", NESTED),
+        ("top/nested/x", "x"),
+        ("top/nested/.layer/contrib.toml", RECORDS),
+        ("top/nested/.layer/tree/top/b", "nested b"),
+    ];
+    let full = repo(&files);
+    let closure = full.closure("top").clone();
+    assert_eq!(closure, names(&["core", "top"]));
+    let map = files
+        .iter()
+        .map(|(p, c)| (p.to_string(), c.to_string()))
+        .collect();
+    let mut blobs = Without(&[NESTED, RECORDS, "nested b"]);
+    let mut part = Repo::load_with(map, &mut blobs, |id| closure.contains(id)).unwrap();
+    part.load_contribs(&mut blobs).unwrap();
+    assert_eq!(
+        part.view("top", &mut Vec::new()),
+        full.view("top", &mut Vec::new())
+    );
+    assert_eq!(part.writable("top"), full.writable("top"));
+    assert_eq!(part.owner("top/nested/x"), Some("top/nested"));
+    assert!(part.layers["top/nested"].contribs.is_empty());
+}
+
 /// Spec §3.5: the patterns select the own files of each layer of the set;
 /// a nested layer outside the set is excluded, a deeper rule wins.
 #[test]

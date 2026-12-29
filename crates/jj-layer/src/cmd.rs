@@ -22,7 +22,6 @@ use jj_cli::ui::Ui;
 use jj_lib::backend::{CopyId, FileId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::default_index::DefaultMutableIndex;
-use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
@@ -39,6 +38,7 @@ use layer::model::{
 use layer::rebase;
 use layer::remap::Remap;
 
+use crate::layer_index;
 use crate::prefetch;
 use crate::wc::{
     LayerWorkingCopy, Selection, check_metadata, closure_ids, has_layer, load_repo, new_conflicts,
@@ -626,8 +626,9 @@ async fn change(
 
 /// `jj layer-ls [<path>]`: one `<state>\t<layer>` line for each layer at
 /// or below the path (default: the current directory), as `layer ls`
-/// prints it (spec §3.5). State: `entered`, `closure` or `out`. Reads tree
-/// objects and the `LAYER.toml` files of the closure only.
+/// prints it (spec §3.5). State: `entered`, `closure` or `out`. Reads the
+/// layer index of the workspace (`layer_index`) and the `LAYER.toml` files
+/// of the closure only.
 pub async fn ls(
     ui: &mut Ui,
     command: &CommandHelper,
@@ -650,17 +651,10 @@ pub async fn ls(
         }
         (p, false) => ws.parse_file_path(p.unwrap_or("."))?,
     };
-    let mut ids = std::collections::BTreeSet::new();
-    let matcher: Box<dyn Matcher> = match dir.is_root() {
-        true => Box::new(EverythingMatcher),
-        false => Box::new(PrefixMatcher::new([&dir])),
-    };
-    let mut entries = tree.entries_matching(matcher.as_ref());
-    while let Some((p, _)) = entries.next().await {
-        if let Some(id) = layer_file_id(p.as_internal_file_string()) {
-            ids.insert(id);
-        }
-    }
+    let save = !command.global_args().ignore_working_copy;
+    let ids = layer_index::layer_ids(wc.state_path(), &tree, save)
+        .await
+        .map_err(user)?;
     let entered: Vec<String> = sel.layers().into_iter().collect();
     let closure = closure_ids(&tree, &sel.layer).await.map_err(user)?;
     let mut out = String::new();
