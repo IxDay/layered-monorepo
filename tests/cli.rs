@@ -27,6 +27,11 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn layer(repo: &Path, args: &[&str]) -> Output {
+    layer_env(repo, args, &[])
+}
+
+/// `layer` with more environment variables.
+fn layer_env(repo: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
     // The pre-commit hook runs `layer`, so the binary must be on PATH.
     let path = format!(
         "{}:{}",
@@ -38,6 +43,7 @@ fn layer(repo: &Path, args: &[&str]) -> Output {
         .arg(repo)
         .args(args)
         .env("PATH", path)
+        .envs(env.iter().copied())
         .output()
         .unwrap()
 }
@@ -2947,6 +2953,69 @@ fn enter_a_sub_layer_brings_its_closure() {
     assert!(out.status.success());
     assert_eq!(stdout(&out), "");
     assert!(stderr(&out).contains("already entered"));
+}
+
+/// Run `layer` with Git's trace2 event log. Returns the number of `git
+/// fetch` processes that it started: one per request to the remote.
+fn requests(repo: &Path, args: &[&str]) -> usize {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let out = layer_env(repo, args, &[("GIT_TRACE2_EVENT", log.path())]);
+    assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(r#""event":"cmd_name""#) && l.contains(r#""name":"fetch""#))
+        .count()
+}
+
+fn enter_requests(repo: &Path, path: &str) -> usize {
+    requests(repo, &["enter", repo.join(path).to_str().unwrap()])
+}
+
+#[test]
+fn enter_fetches_a_layer_toml_with_the_files_of_its_layer() {
+    // A leaf: one request takes its LAYER.toml and its files.
+    let (_tmp, clone) = tree_clone();
+    assert_eq!(enter_requests(&clone, "org/a"), 1);
+    let want = [ORG_FILES, &["org/a/LAYER.toml", "org/a/a.txt"]].concat();
+    assert_eq!(local_blobs(&clone), blobs_of(&clone, &want));
+    let a = clone.join("org/a");
+    assert_eq!(requests(&clone, &["leave", a.to_str().unwrap()]), 0);
+
+    // An include level whose LAYER.toml is not local: one more request.
+    let (_tmp, clone) = tree_clone();
+    assert_eq!(enter_requests(&clone, "org/b/crates/c2"), 2);
+    let want = [
+        ORG_FILES,
+        &[
+            "org/b/.gitignore",
+            "org/b/LAYER.toml",
+            "org/b/b.txt",
+            "org/b/crates/README.md",
+            "org/b/crates/c1/LAYER.toml",
+            "org/b/crates/c1/lib.rs",
+            "org/b/crates/c2/LAYER.toml",
+            "org/b/crates/c2/lib.rs",
+        ],
+    ]
+    .concat();
+    assert_eq!(local_blobs(&clone), blobs_of(&clone, &want));
+
+    // A nested layer whose includes are local: one request.
+    let (_tmp, clone) = tree_clone();
+    assert_eq!(enter_requests(&clone, "org/b/crates/c1"), 1);
+    assert_eq!(enter_requests(&clone, "org/b/crates/c2"), 1);
+    assert_eq!(local_blobs(&clone), blobs_of(&clone, &want));
+    // Nothing is missing: no request.
+    assert_eq!(enter_requests(&clone, "org/b"), 0);
+}
+
+#[test]
+fn enter_of_the_top_layer_fetches_no_nested_layer_toml() {
+    let (_tmp, clone) = tree_clone();
+    assert_eq!(enter_requests(&clone, "org"), 1);
+    // The nested layers stay out, with their LAYER.toml.
+    assert_eq!(local_blobs(&clone), blobs_of(&clone, ORG_FILES));
 }
 
 #[test]

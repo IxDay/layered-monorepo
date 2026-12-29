@@ -250,22 +250,34 @@ impl Tree {
     }
 
     /// The layers in `start` and all layers they include (spec §1,
-    /// closure). Reads only the `LAYER.toml` of these layers, and fetches
-    /// the missing ones in one request per include level.
-    pub fn closure(&self, start: &[String]) -> Result<BTreeSet<String>> {
+    /// closure). Reads only the `LAYER.toml` of these layers. An include
+    /// level whose `LAYER.toml` is not local costs one request, which also
+    /// takes the blobs that the cone shows for the closure layers found so
+    /// far, except the layers of `local` (checked out already): the trees
+    /// are local, so these blobs are known before the `LAYER.toml` is
+    /// read (spec §3.5). `apply` fetches the rest in one request.
+    pub fn closure(&self, start: &[String], local: &BTreeSet<String>) -> Result<BTreeSet<String>> {
         let mut seen = BTreeSet::new();
         let mut level: Vec<String> = start
             .iter()
             .filter(|id| self.ids.contains(*id))
             .cloned()
             .collect();
+        // The layers whose blobs the next request takes along.
+        let mut todo = Vec::new();
         while !level.is_empty() {
             level.retain(|id| seen.insert(id.clone()));
             let oids: Vec<Oid> = level
                 .iter()
                 .map(|id| self.files[&format!("{}{LAYER_FILE}", prefix(id))].clone())
                 .collect();
-            self.git.prefetch(&oids)?;
+            todo.extend(level.iter().filter(|id| !local.contains(*id)).cloned());
+            if !self.git.missing(&oids)?.is_empty() {
+                let mut all = self.cone_blobs(&todo)?;
+                all.extend(oids.iter().cloned());
+                self.git.prefetch(&all.into_iter().collect::<Vec<_>>())?;
+                todo.clear();
+            }
             let mut blobs = self.git.cat_file()?;
             let mut next = Vec::new();
             for (id, oid) in level.iter().zip(&oids) {
@@ -280,6 +292,44 @@ impl Tree {
             level = next;
         }
         Ok(seen)
+    }
+
+    /// The blobs that the cone of a closure with `layers` shows for them:
+    /// the own files of each layer (its directory without its nested
+    /// layers), and the direct files of each directory above it. Reads
+    /// tree objects only.
+    fn cone_blobs(&self, layers: &[String]) -> Result<BTreeSet<Oid>> {
+        let mut cat = self.git.trees()?;
+        let spec = |d: &str| {
+            if d == ROOT {
+                self.tree.clone()
+            } else {
+                format!("{}:{d}", self.tree)
+            }
+        };
+        let mut out = BTreeSet::new();
+        let mut above = BTreeSet::new();
+        for l in layers {
+            above.extend(layer_candidates(l).into_iter().skip(1));
+            let mut todo = vec![l.clone()];
+            while let Some(d) = todo.pop() {
+                for e in cat.entries(&spec(&d))?.unwrap_or_default() {
+                    if e.is_blob() {
+                        out.insert(e.oid);
+                    } else if e.mode == "40000" {
+                        let child = format!("{}{}", prefix(&d), String::from_utf8_lossy(&e.name));
+                        if !self.ids.contains(&child) {
+                            todo.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        for d in above {
+            let entries = cat.entries(&spec(&d))?.unwrap_or_default();
+            out.extend(entries.into_iter().filter(|e| e.is_blob()).map(|e| e.oid));
+        }
+        Ok(out)
     }
 
     /// The cone of `set`. Reads the trees between a layer of `set` and
@@ -354,7 +404,7 @@ impl Tree {
         if !next.entered.contains(&layer) {
             next.entered.push(layer.clone());
         }
-        next.closure = self.closure(&next.entered)?;
+        next.closure = self.closure(&next.entered, &old.closure)?;
         let added = next.closure.difference(&old.closure).cloned().collect();
         self.switch(&old, &next)?;
         Ok(Change {
@@ -376,7 +426,7 @@ impl Tree {
         }
         let mut next = old.clone();
         next.entered.retain(|n| *n != layer);
-        next.closure = self.closure(&next.entered)?;
+        next.closure = self.closure(&next.entered, &old.closure)?;
         let (was, will) = (self.cone(&old.closure)?, self.cone(&next.closure)?);
         let changed: Vec<String> = self
             .git
@@ -410,7 +460,7 @@ impl Tree {
         }
         let old = State::read(&self.git)?.unwrap_or_default();
         let mut next = old.clone();
-        next.closure = self.closure(&next.entered)?;
+        next.closure = self.closure(&next.entered, &old.closure)?;
         self.switch(&old, &next)
     }
 }
