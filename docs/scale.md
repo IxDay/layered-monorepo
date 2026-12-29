@@ -590,3 +590,28 @@ The index adds 328 KB (5,001 layers) to the working-copy state. On
 DHHwasRight, the local blobs go from 53 / 331 / 342 to 52 / 263 / 275;
 the Git tree clone has 54 / 265 / 277 (it also checks out the direct
 files of the directories above a layer).
+
+Update, same day: pipelined enter (`docs/jj.md` §8.6.2, spec §3.5). Both
+clients fetch a missing `LAYER.toml` together with the files of the
+closure layers found so far. Release builds of `origin/main` (before)
+and of the change (after), median of 5 runs, alternating, on battery
+power, 1-minute load 3-5. Requests per step in brackets.
+
+| Step | jj before | jj after | Git before | Git after |
+|---|---|---|---|---|
+| leaf repo (jj: first check-out) | 0.41 s [2] | 0.32 s [1] | 0.32 s [2] | 0.30 s [1] |
+| middle repo | 0.27 s [1] | 0.26 s [1] | 0.24 s [1] | 0.24 s [1] |
+| crate | 0.35 s [1] | 0.45 s [2] | 0.34 s [2] | 0.37 s [2] |
+| leave the crate | 0.18 s [0] | 0.18 s [0] | 0.21 s [0] | 0.21 s [0] |
+| org layer, after the leave | 4.78 s [2] | 4.84 s [1] | 0.12 s [0] | 0.15 s [0] |
+| local blobs: leaf / middle / crate / org | 200 / 400 / 798 / 2,399 | 200 / 399 / 798 / 801 | 203 / 402 / 801 / 801 | same |
+
+- Before, the jj enter of the org layer fetched the `LAYER.toml` of
+  each nested layer (1,601 blobs). Now it fetches its 3 own files, and
+  jj has the blobs of Git.
+- The crate enter needs 2 requests in jj now, as in Git: the
+  `LAYER.toml` of c0 is local (same blob as `org/r3`), but its files
+  are not, and the walk knows c0 only after it reads the `LAYER.toml`
+  of c1. Before, jj had fetched that `LAYER.toml` early, with no bound.
+- The jj enter of the org layer takes 4.8 s: its view walks the 1M
+  paths below `org/`.

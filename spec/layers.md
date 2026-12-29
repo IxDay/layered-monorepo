@@ -118,7 +118,16 @@ Rules:
    - A layer ID with a newline is refused (E8). Glob characters (`*`,
      `?`, `[`, `\`) are escaped in the sparse patterns.
    - The clone fetches the `LAYER.toml` of each entered closure, and the
-     files that the cone shows.
+     files that the cone shows. It fetches no other blob: a nested
+     layer outside the closures keeps its `LAYER.toml` on the remote.
+   - Requests: the trees are local, so the files of a closure layer are
+     known before its `LAYER.toml` is read. A request for a missing
+     `LAYER.toml` also takes the files of the closure layers found so
+     far. An enter makes one request for each include level whose
+     `LAYER.toml` is not local, plus one if files are still missing
+     after the walk. So the enter of a leaf, or of a layer whose
+     includes are local, makes one request. An enter that needs no blob
+     makes none. A leave makes none.
    - **jj layer workspace** (decision 2026-12-29, `docs/jj.md` §8). `jj
      layer-enter`, `jj layer-leave` and `jj layer-ls` follow the rules
      above, with these differences. The disk shows the view (§4.3) of

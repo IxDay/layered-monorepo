@@ -1318,11 +1318,12 @@ jj's Git backend has no lazy fetch: a missing blob is
   `layer-file-show` build the view of another commit. Only if the Git
   repo has a promisor remote (`remote.*.promisor` or
   `extensions.partialClone`).
-- What: the `LAYER.toml` of each closure layer (one request per include
-  level), then in one request the metadata of the closure layers that
-  the model reads (`contrib.toml`, `.layer/tree/`) and the own files of
-  the closure layers. No metadata of a nested layer outside the closure
-  (§8.6). A check-out of another commit asks only for the paths that
+- What: the `LAYER.toml` of each closure layer, the metadata of the
+  closure layers that the model reads (`contrib.toml`, `.layer/tree/`)
+  and the own files of the closure layers. A request for a missing
+  `LAYER.toml` also takes the blobs of the closure layers found so far;
+  a last request takes the rest (§8.6.2). No metadata of a nested layer
+  outside the closure (§8.6). A check-out of another commit asks only for the paths that
   differ from the checked-out tree, unless the closure changed. `git
   cat-file --batch-check` (no lazy fetch) finds the missing ones;
   `Git::prefetch` fetches them (`git fetch --filter=blob:none --stdin`).
@@ -1474,3 +1475,69 @@ is the same before and after (SHA-256 of the 5,001 and 79 lines).
 - The layer index costs 328 KB for 5,001 layers (7.4 KB for 79), in
   the working-copy state. The enter times did not change beyond the
   noise of one run (0.25 s and 0.34-0.41 s for the two enters).
+
+#### 8.6.2 Pipelined enter
+
+The change above made the enter of `org/r3/crates/c1` slower (2
+requests instead of 1), because the `LAYER.toml` of the crate was no
+longer local. A first fix fetched the `LAYER.toml` of each nested layer
+in the closure directories with the view files. That has no bound: an
+enter of the org layer fetched each `LAYER.toml` of the repo (1,601
+blobs here, millions in a very large repo, in one request). It also
+made jj fetch other blobs than the Git tree clone. It is reverted.
+
+Now both clients follow one rule (spec §3.5). The trees are local in a
+`blob:none` clone, so the blobs of a closure layer are known from the
+trees before its `LAYER.toml` is read. The closure walk fetches a
+missing `LAYER.toml` together with the blobs of the closure layers that
+it found so far: in jj, the view blobs of these layers
+(`prefetch::layer_blobs`); in Git, the cone blobs (own files, and the
+direct files of each directory above), so that `git sparse-checkout
+reapply` has nothing left to fetch. An enter makes one request for each
+include level whose `LAYER.toml` is not local, plus one if blobs are
+still missing after the walk. No blob of a layer outside the closures.
+
+Requests per step, both clients (the tests count `git fetch` processes
+in Git's trace2 event log):
+
+| Step | 1M files, before | after | DHHwasRight, before | after |
+|---|---|---|---|---|
+| first check-out of the leaf repo (jj), enter (Git) | 2 | 1 | 2 | 1 |
+| enter of the middle repo | 1 | 1 | 2 | 1 |
+| enter of the crate (jj) | 1 | 2 | 1 | 1 |
+| enter of the crate (Git) | 2 | 2 | 2 | 1 |
+| leave of the crate | 0 | 0 | 0 | 0 |
+| enter of the org layer after the leave (jj) | 2 | 1 | 2 | 1 |
+
+Release builds of `origin/main` (before) and of this change (after),
+median of 5 runs, alternating before and after, on battery power,
+1-minute load 3-5. Each run is a new partial clone, and each `git
+fetch` writes a trace2 event log.
+
+| Step | 1M files, before | after | DHHwasRight, before | after |
+|---|---|---|---|---|
+| jj: first check-out of the leaf repo (`layer-add`, `new`) | 0.41 s | 0.32 s | 0.39 s | 0.31 s |
+| jj: enter of the middle repo | 0.27 s | 0.26 s | 0.39 s | 0.30 s |
+| jj: enter of the crate | 0.35 s | 0.45 s | 0.23 s | 0.24 s |
+| jj: leave of the crate | 0.18 s | 0.18 s | 0.15 s | 0.15 s |
+| jj: enter of the org layer | 4.78 s | 4.84 s | 0.32 s | 0.24 s |
+| Git: enter of the leaf repo | 0.32 s | 0.30 s | 0.29 s | 0.25 s |
+| Git: enter of the middle repo | 0.24 s | 0.24 s | 0.31 s | 0.28 s |
+| Git: enter of the crate | 0.34 s | 0.37 s | 0.30 s | 0.25 s |
+| jj local blobs: leaf / middle / crate / org | 200 / 400 / 798 / 2,399 | 200 / 399 / 798 / 801 | 52 / 330 / 341 / 352 | 52 / 263 / 275 / 277 |
+| Git local blobs: leaf / middle / crate / org | 203 / 402 / 801 / 801 | same | 54 / 265 / 277 / 277 | same |
+
+- jj now has the blobs of Git, less the direct files of the
+  directories above an entered layer (3 on the 1M-file repo, 2 on
+  DHHwasRight), which the jj view does not show. After the enter of the
+  org layer, which shows them, the counts are equal.
+- The enter of the org layer fetches 3 blobs in jj (its own files),
+  not 1,601. It takes 4.8 s before and after: the view walks the 1M
+  paths below `org/`.
+- The enter of `org/r3/crates/c1` on the 1M-file repo makes 2 requests:
+  the first takes the `LAYER.toml` and the files of c1. The `LAYER.toml`
+  of c0 (its include) has the same blob as the one of `org/r3`, so it is
+  local, but the files of c0 are not. They are known only after the
+  `LAYER.toml` of c1 is read. With no speculative fetch, 2 requests is
+  the minimum here, and the Git tree clone also makes 2 (before and
+  after). On DHHwasRight the crate includes nothing: 1 request.
