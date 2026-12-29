@@ -450,6 +450,31 @@ fn has_object(dir: &Path, oid: &str) -> bool {
 /// sparse patterns, so it reads no blob. A layer workspace `ws` of
 /// `platform` on `main@origin`.
 fn partial() -> Ws {
+    partial_of("platform").0
+}
+
+/// Run jj with Git's trace2 event log. Returns the number of `git fetch`
+/// processes that it started: one per request to the remote.
+fn requests(ws: &Ws, cwd: &Path, args: &[&str]) -> usize {
+    let log = ws.tmp.path().join("trace2.json");
+    let _ = fs::remove_file(&log);
+    let env = [("GIT_TRACE2_EVENT", log.display().to_string())];
+    let out = ws.jj_env(cwd, args, &env);
+    assert!(
+        out.status.success(),
+        "jj {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(r#""event":"cmd_name""#) && l.contains(r#""name":"fetch""#))
+        .count()
+}
+
+/// `partial` with a workspace of `layer`, and the number of fetch
+/// requests of its first check-out.
+fn partial_of(layer: &str) -> (Ws, usize) {
     let tmp = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixture = tmp.path().join("fixture");
@@ -482,9 +507,9 @@ fn partial() -> Ws {
     ws.ok(&mono, &["git", "init", "--colocate"]);
     ws.ok(&mono, &["sparse", "set", "--clear"]);
     ws.ok(&mono, &["new", "main@origin"]);
-    ws.ok(&mono, &["layer-add", "../ws", "platform"]);
-    ws.ok(&ws.dir(), &["new", "main@origin"]);
-    ws
+    let n = requests(&ws, &mono, &["layer-add", "../ws", layer])
+        + requests(&ws, &ws.dir(), &["new", "main@origin"]);
+    (ws, n)
 }
 
 #[test]
@@ -519,23 +544,15 @@ fn partial_clone_fetches_the_blobs_of_an_entered_layer() {
     assert!(!out.status.success());
     ws.view_log();
 
-    assert_eq!(ws.ok(&ws.dir(), &["layer-enter", "vault"]), "vault\n");
+    // One request takes the LAYER.toml of vault and its files; its
+    // include (core) is local.
+    assert_eq!(requests(&ws, &ws.dir(), &["layer-enter", "vault"]), 1);
+    assert!(entered(&ws).contains("vault"));
     // gix reads the new pack in the same process: the view and the
     // check-out of vault need its blobs.
     assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
     assert_eq!(ws.read("core/legacy.txt").unwrap(), "vault legacy");
     assert!(has_object(&mono, &blob("vault/keys.txt")));
-    // One request for the LAYER.toml of vault, one for the files.
-    let log = ws.view_log();
-    let fetches: Vec<&String> = log.iter().filter(|l| l.starts_with("prefetch:")).collect();
-    assert!(
-        fetches.iter().any(|l| l.ends_with(" 2 requests")),
-        "{log:?}"
-    );
-    assert!(
-        fetches.iter().all(|l| !l.contains(" 3 requests")),
-        "{log:?}"
-    );
     // Layers that are not entered stay out.
     assert!(!has_object(&mono, &blob("product/main.txt")));
     assert!(!has_object(&mono, &blob("platform/web/app.txt")));
@@ -551,6 +568,47 @@ fn partial_clone_fetches_the_blobs_of_an_entered_layer() {
         "log: json\nworkers: 4\nport: 8080"
     );
     assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+}
+
+#[test]
+fn partial_clone_fetches_a_layer_toml_with_the_files_of_its_layer() {
+    // A leaf (core): one request takes its LAYER.toml and its files.
+    let (ws, n) = partial_of("core");
+    assert_eq!(n, 1);
+    assert_eq!(ws.read("core/LICENSE").unwrap(), "core license");
+    drop(ws);
+
+    // An include level whose LAYER.toml is not local (platform/web):
+    // one more request. platform and core are local.
+    let ws = partial();
+    let mono = ws.mono();
+    let blob = |p: &str| {
+        git(
+            &ws.tmp.path().join("fixture"),
+            &["rev-parse", &format!("main:{p}")],
+        )
+    };
+    // The view of platform needs no metadata of a nested layer outside
+    // the closure.
+    for l in ["platform/web", "product", "vault"] {
+        assert!(!has_object(&mono, &blob(&format!("{l}/LAYER.toml"))), "{l}");
+    }
+    assert_eq!(requests(&ws, &ws.dir(), &["layer-enter", "product"]), 2);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+    assert_eq!(ws.read("platform/web/app.txt").unwrap(), "web app");
+    assert!(!has_object(&mono, &blob("vault/LAYER.toml")));
+    // A leave needs no blob.
+    assert_eq!(requests(&ws, &ws.dir(), &["layer-leave", "product"]), 0);
+
+    // A nested layer whose includes are local: one request.
+    let ws = partial();
+    assert_eq!(
+        requests(&ws, &ws.dir(), &["layer-enter", "platform/web"]),
+        1
+    );
+    assert_eq!(ws.read("platform/web/app.txt").unwrap(), "web app");
+    assert_eq!(requests(&ws, &ws.dir(), &["layer-enter", "product"]), 1);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
 }
 
 #[test]

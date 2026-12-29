@@ -3,11 +3,12 @@
 //! jj's Git backend has no lazy fetch: a missing blob is
 //! `BackendError::ObjectNotFound`, and gix has no promisor fetch. So
 //! before the working copy builds or checks out a view, it lists the blobs
-//! that the view needs from tree objects and fetches the missing ones in
-//! one request, as `layer::git::Git::prefetch` does for a Git tree clone
-//! (`git fetch --filter=blob:none --stdin`). The `LAYER.toml` files of the
-//! closure come first, one request per include level. gix finds the new
-//! pack without a reopen: on a miss, its object store looks for new packs.
+//! that the view needs from tree objects and fetches the missing ones
+//! with `layer::git::Git::prefetch`, as a Git tree clone does (`git fetch
+//! --filter=blob:none --stdin`). An include level whose `LAYER.toml` is
+//! not local costs one request, which also takes the blobs of the closure
+//! layers found so far. gix finds the new pack without a reopen: on a
+//! miss, its object store looks for new packs.
 //!
 //! Nothing happens in a repo without a promisor remote, or on another
 //! backend.
@@ -66,15 +67,81 @@ fn blob_ids(value: &Merge<Option<TreeValue>>, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Whether the directory `d` of `tree` has a `LAYER.toml` (cached).
+async fn is_layer_dir(
+    tree: &MergedTree,
+    cache: &mut HashMap<String, bool>,
+    d: &str,
+) -> Result<bool, BoxError> {
+    if let Some(b) = cache.get(d) {
+        return Ok(*b);
+    }
+    let file = format!("{}{LAYER_FILE}", prefix(d));
+    let found = match RepoPathBuf::from_internal_string(&file) {
+        Ok(p) => tree.path_value(&p).await?.is_present(),
+        Err(_) => false,
+    };
+    cache.insert(d.to_string(), found);
+    Ok(found)
+}
+
+/// Whether the view of `closure` reads the blob at `p`: the metadata of
+/// a closure layer (`view_reads`), or an own file of a closure layer (the
+/// owner is the deepest layer directory above the path).
+async fn needed(
+    tree: &MergedTree,
+    cache: &mut HashMap<String, bool>,
+    closure: &BTreeSet<String>,
+    p: &str,
+) -> Result<bool, BoxError> {
+    if view_reads(p, closure) {
+        return Ok(true);
+    }
+    for d in layer_candidates(p).into_iter().skip(1) {
+        if is_layer_dir(tree, cache, &d).await? {
+            let meta = format!("{}.layer/", prefix(&d));
+            return Ok(closure.contains(&d) && !p.starts_with(&meta));
+        }
+    }
+    Ok(false)
+}
+
+/// Add to `out` the blobs of the view that the layers `ids` bring: their
+/// metadata and their own files. Reads tree objects only.
+async fn layer_blobs(
+    tree: &MergedTree,
+    cache: &mut HashMap<String, bool>,
+    ids: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) -> Result<(), BoxError> {
+    let matcher = closure_matcher(ids)?;
+    let mut all = tree.entries_matching(&matcher);
+    while let Some((path, value)) = all.next().await {
+        let value = value?;
+        if needed(tree, cache, ids, path.as_internal_file_string()).await? {
+            blob_ids(&value, out);
+        }
+    }
+    Ok(())
+}
+
 /// Fetch the blobs that the view of `layer` (a layer ID or an entered
 /// set) in `tree` needs, if the repo is a partial clone: the metadata of
 /// the closure layers that the model reads (`view_reads`: `LAYER.toml`,
 /// `contrib.toml`, `.layer/tree/`), and the own files of the closure
 /// layers. No metadata of a nested layer outside the closure: the tree
-/// path tells that it is a layer, and the view needs no more. With
-/// `since`, a tree whose view blobs are all present, only the paths that
-/// differ from it (unless the closure differs). Returns the number of
-/// blobs it fetched.
+/// path tells that it is a layer, and the view needs no more.
+///
+/// The closure walk reads the `LAYER.toml` of each include level. The
+/// trees are local, so the blobs of a closure layer are known before its
+/// `LAYER.toml` is read. A request for a missing `LAYER.toml` also takes
+/// the blobs of the closure layers found so far (spec §3.5). So a check-out
+/// makes one request for each include level whose `LAYER.toml` is not
+/// local, plus one if other blobs are still missing after the walk.
+///
+/// With `since`, a tree whose view blobs are all present, only the paths
+/// that differ from it (unless the closure differs). Returns the number
+/// of blobs it fetched.
 pub(crate) async fn prefetch_view(
     tree: &MergedTree,
     layer: &str,
@@ -95,15 +162,18 @@ pub(crate) async fn prefetch_view(
         }
         Ok(())
     };
-    let mut asked = BTreeSet::new();
+    let mut cache = HashMap::new();
+    // The blobs already asked for, and the blobs for the next request.
+    let (mut asked, mut pending) = (BTreeSet::new(), BTreeSet::new());
 
     // The closure, one include level at a time (as `closure_ids` walks).
     let mut closure = BTreeSet::new();
     let mut level = entered_layers(layer);
     while !level.is_empty() {
         let mut files = Vec::new();
+        let mut new = BTreeSet::new();
         for id in level {
-            if closure.contains(&id) {
+            if closure.contains(&id) || new.contains(&id) {
                 continue;
             }
             let file = format!("{}{LAYER_FILE}", prefix(&id));
@@ -114,92 +184,59 @@ pub(crate) async fn prefetch_view(
                 continue;
             };
             match tree.path_value(&path).await?.into_resolved() {
-                Ok(Some(TreeValue::File { id: blob, .. })) => files.push((id, path, blob)),
-                Ok(None) => {}
+                Ok(Some(TreeValue::File { id: blob, .. })) => files.push((path, blob)),
+                Ok(None) => continue,
                 // A symlink or a conflict: `closure_ids` reads no include.
-                _ => {
-                    closure.insert(id);
-                }
+                _ => {}
             }
+            new.insert(id);
         }
-        let oids = files.iter().map(|(_, _, b)| b.hex()).collect();
-        fetch(&oids)?;
-        asked.extend(oids);
+        // Without `since`, all blobs of the new layers go in the next
+        // request.
+        if since.is_none() {
+            layer_blobs(tree, &mut cache, &new, &mut pending).await?;
+        }
+        closure.extend(new);
+        let oids: Vec<String> = files.iter().map(|(_, b)| b.hex()).collect();
+        let missing = git.missing(&oids).map_err(|e| e.to_string())?;
+        if !missing.is_empty() {
+            pending.extend(oids);
+            pending.retain(|o| !asked.contains(o));
+            fetch(&pending)?;
+            asked.append(&mut pending);
+        }
         let mut next = Vec::new();
-        for (id, path, blob) in files {
+        for (path, blob) in files {
             let cfg = LayerToml::parse(&read_blob(store, &path, &blob).await?).unwrap_or_default();
-            closure.insert(id);
             next.extend(cfg.include);
         }
         level = next;
     }
 
-    let mut oids = BTreeSet::new();
-    let mut is_layer: HashMap<String, bool> = HashMap::new();
-    let mut layer_dir = async |d: &str| -> Result<bool, BoxError> {
-        if let Some(b) = is_layer.get(d) {
-            return Ok(*b);
-        }
-        let file = format!("{}{LAYER_FILE}", prefix(d));
-        let found = match RepoPathBuf::from_internal_string(&file) {
-            Ok(p) => tree.path_value(&p).await?.is_present(),
-            Err(_) => false,
-        };
-        is_layer.insert(d.to_string(), found);
-        Ok(found)
-    };
-    let matcher = closure_matcher(&closure)?;
-    let mut entries = Vec::new();
-    let same_closure = match since {
-        Some(old) => {
-            closure_ids(old, layer).await.ok().map(|mut ids| {
-                ids.retain(|i| entered_of(i).is_none());
-                ids
-            }) == Some(closure.clone())
-        }
-        None => false,
-    };
-    match since.filter(|_| same_closure) {
-        Some(old) => {
+    if let Some(old) = since {
+        let same_closure = closure_ids(old, layer).await.ok().map(|mut ids| {
+            ids.retain(|i| entered_of(i).is_none());
+            ids
+        }) == Some(closure.clone());
+        if same_closure {
+            let matcher = closure_matcher(&closure)?;
             let mut diff = old.diff(tree, &matcher);
             while let Some(e) = diff.next().await {
-                entries.push((e.path, e.values?.after));
-            }
-        }
-        None => {
-            let mut all = tree.entries_matching(&matcher);
-            while let Some((path, value)) = all.next().await {
-                entries.push((path, value?));
-            }
-        }
-    }
-    for (path, value) in entries {
-        let p = path.as_internal_file_string();
-        // The metadata of the closure, and the own files of its layers.
-        let needed = if view_reads(p, &closure) {
-            true
-        } else {
-            // The owner: the deepest layer directory above the path.
-            let mut owner = None;
-            for d in layer_candidates(p).into_iter().skip(1) {
-                if layer_dir(&d).await? {
-                    owner = Some(d);
-                    break;
+                let after = e.values?.after;
+                let p = e.path.as_internal_file_string();
+                if needed(tree, &mut cache, &closure, p).await? {
+                    blob_ids(&after, &mut pending);
                 }
             }
-            owner.is_some_and(|o| {
-                closure.contains(&o) && !p.starts_with(&format!("{}.layer/", prefix(&o)))
-            })
-        };
-        if needed {
-            blob_ids(&value, &mut oids);
+        } else {
+            layer_blobs(tree, &mut cache, &closure, &mut pending).await?;
         }
     }
-    let oids: BTreeSet<String> = oids.difference(&asked).cloned().collect();
-    fetch(&oids)?;
+    pending.retain(|o| !asked.contains(o));
+    fetch(&pending)?;
     log_line(&format!(
         "prefetch: {} blobs, {fetched} missing, {requests} requests",
-        asked.len() + oids.len()
+        asked.len() + pending.len()
     ));
     Ok(fetched)
 }
