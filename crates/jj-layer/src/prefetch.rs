@@ -70,12 +70,11 @@ fn blob_ids(value: &Merge<Option<TreeValue>>, out: &mut BTreeSet<String>) {
 /// set) in `tree` needs, if the repo is a partial clone: the metadata of
 /// the closure layers that the model reads (`view_reads`: `LAYER.toml`,
 /// `contrib.toml`, `.layer/tree/`), and the own files of the closure
-/// layers. Also the `LAYER.toml` of each nested layer in the closure
-/// directories: the view does not read it, but an enter of that layer
-/// reads it first (one request per include level), and in this request
-/// it costs no extra round trip (docs/jj.md §8.6.1). With `since`, a tree
-/// whose view blobs are all present, only the paths that differ from it
-/// (unless the closure differs). Returns the number of blobs it fetched.
+/// layers. No metadata of a nested layer outside the closure: the tree
+/// path tells that it is a layer, and the view needs no more. With
+/// `since`, a tree whose view blobs are all present, only the paths that
+/// differ from it (unless the closure differs). Returns the number of
+/// blobs it fetched.
 pub(crate) async fn prefetch_view(
     tree: &MergedTree,
     layer: &str,
@@ -176,9 +175,8 @@ pub(crate) async fn prefetch_view(
     }
     for (path, value) in entries {
         let p = path.as_internal_file_string();
-        // The metadata of the closure, the own files of its layers, and the
-        // `LAYER.toml` of each nested layer (see the doc comment).
-        let needed = if view_reads(p, &closure) || layer_file_id(p).is_some() {
+        // The metadata of the closure, and the own files of its layers.
+        let needed = if view_reads(p, &closure) {
             true
         } else {
             // The owner: the deepest layer directory above the path.
