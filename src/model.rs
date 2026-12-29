@@ -370,38 +370,21 @@ impl Repo {
 
     /// Spec §3.2: a layer is read-only if any include path marks it so.
     pub fn writable(&self, id: &str) -> BTreeSet<String> {
-        let mut readonly = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![(id.to_string(), false)];
-        while let Some((cur, ro)) = stack.pop() {
-            if !seen.insert((cur.clone(), ro)) {
-                continue;
-            }
-            if ro {
-                readonly.insert(cur.clone());
-            }
-            if let Some(layer) = self.layers.get(&cur) {
-                for inc in layer
-                    .cfg
-                    .include
-                    .iter()
-                    .filter(|i| self.layers.contains_key(*i))
-                {
-                    stack.push((inc.clone(), ro || layer.cfg.readonly.contains(inc)));
-                }
-            }
-        }
-        self.closure(id)
-            .iter()
-            .filter(|l| !readonly.contains(*l))
-            .cloned()
-            .collect()
+        writable_from(&[id.to_string()], |l| self.layers.get(l).map(|x| &x.cfg))
     }
 
     fn validate_configs(&mut self) {
         let mut diags = Vec::new();
         for layer in self.layers.values() {
             let file = format!("{}{LAYER_FILE}", prefix(&layer.id));
+            if layer.id.contains(['\n', '\r']) {
+                diags.push(Diag::new(
+                    "E8",
+                    &layer.id,
+                    &file,
+                    "newline in a layer directory name: not supported",
+                ));
+            }
             for inc in &layer.cfg.include {
                 if !self.layers.contains_key(inc) {
                     diags.push(Diag::new(
@@ -974,7 +957,7 @@ pub fn sparse_patterns_for<'a>(
         if set.contains(lid) {
             rules.push((depth, sparse_rule(lid)));
         } else if set.iter().any(|c| c == ROOT || under(lid, c)) {
-            rules.push((depth, format!("!/{lid}/")));
+            rules.push((depth, format!("!/{}/", glob_escape(lid))));
         }
     }
     rules.sort();
@@ -986,8 +969,156 @@ pub fn sparse_rule(id: &str) -> String {
     if id == ROOT {
         "/*".into()
     } else {
-        format!("/{id}/")
+        format!("/{}/", glob_escape(id))
     }
+}
+
+/// A directory name as a literal in a sparse-checkout pattern: Git reads
+/// `\`, `*`, `?` and `[` as glob characters, in cone mode too. A newline
+/// cannot be in a pattern: `Repo::load` and the tree clone refuse such a
+/// layer with E8.
+pub fn glob_escape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Spec §3 rule 2 for the layers `starts` together: the layers of their
+/// closures that no include path from a start marks read-only. `cfg`
+/// gives the `LAYER.toml` of a layer, `None` if it is not a layer. A
+/// start is writable unless an include path marks it read-only.
+pub fn writable_from<'a>(
+    starts: &[String],
+    cfg: impl Fn(&str) -> Option<&'a LayerToml>,
+) -> BTreeSet<String> {
+    let mut closure = BTreeSet::new();
+    let mut readonly = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<(String, bool)> = starts
+        .iter()
+        .filter(|s| cfg(s).is_some())
+        .map(|s| (s.clone(), false))
+        .collect();
+    while let Some((cur, ro)) = stack.pop() {
+        if !seen.insert((cur.clone(), ro)) {
+            continue;
+        }
+        closure.insert(cur.clone());
+        if ro {
+            readonly.insert(cur.clone());
+        }
+        let Some(c) = cfg(&cur) else { continue };
+        for inc in c.include.iter().filter(|i| cfg(i).is_some()) {
+            stack.push((inc.clone(), ro || c.readonly.contains(inc)));
+        }
+    }
+    closure.difference(&readonly).cloned().collect()
+}
+
+/// A cone-mode sparse checkout (spec §3.5): `recursive` directories show
+/// all files below them; `parents` show only their direct files. `.` is
+/// the root.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Cone {
+    pub recursive: BTreeSet<String>,
+    pub parents: BTreeSet<String>,
+}
+
+impl Cone {
+    /// The sparse-checkout file, as `git sparse-checkout set --cone`
+    /// writes it. Git also accepts a parent with no recursive directory
+    /// below it, which `set` cannot write.
+    pub fn file(&self) -> String {
+        if self.recursive.contains(ROOT) {
+            return "/*\n".into();
+        }
+        let mut out = String::from("/*\n!/*/\n");
+        for d in self.parents.iter().filter(|d| *d != ROOT) {
+            let d = glob_escape(d);
+            out.push_str(&format!("/{d}/\n!/{d}/*/\n"));
+        }
+        for d in &self.recursive {
+            out.push_str(&format!("/{}/\n", glob_escape(d)));
+        }
+        out
+    }
+
+    /// The checkout has the file at repo path `path`.
+    pub fn shows(&self, path: &str) -> bool {
+        let parent = path.rsplit_once('/').map_or(ROOT, |(p, _)| p);
+        self.parents.contains(parent)
+            || parent == ROOT
+            || layer_candidates(path)
+                .iter()
+                .skip(1)
+                .any(|d| self.recursive.contains(d))
+    }
+}
+
+/// The cone that shows the own files and the `.layer/` directory of each
+/// layer in `set` (spec §3.1, §3.5). `ids` are all layer IDs of the tree.
+/// `subdirs` lists the subdirectory names of a directory of the tree.
+///
+/// A layer with no nested layer outside `set` is a recursive directory.
+/// Else it is a parent, and each subdirectory that holds no such nested
+/// layer is recursive; a subdirectory that holds one is split the same
+/// way. So `subdirs` runs only on the directories between a layer and a
+/// nested layer that is left out. Cone mode also shows the direct files
+/// of each directory above a shown directory: these belong to other
+/// layers, and the pre-commit hook refuses their edits (E9).
+pub fn cone_for(
+    ids: &BTreeSet<String>,
+    set: &BTreeSet<String>,
+    mut subdirs: impl FnMut(&str) -> Result<Vec<String>>,
+) -> Result<Cone> {
+    let mut holds = BTreeSet::new();
+    for e in ids.iter().filter(|i| !set.contains(*i)) {
+        holds.extend(layer_candidates(e).into_iter().skip(1));
+    }
+    let mut cone = Cone::default();
+    for l in set.iter().filter(|l| ids.contains(*l)) {
+        let mut todo = vec![l.clone()];
+        while let Some(d) = todo.pop() {
+            if !holds.contains(&d) {
+                cone.recursive.insert(d);
+                continue;
+            }
+            for c in subdirs(&d)? {
+                let child = format!("{}{c}", prefix(&d));
+                if !ids.contains(&child) {
+                    todo.push(child);
+                }
+            }
+            cone.parents.insert(d);
+        }
+    }
+    // A directory below a recursive one adds nothing; each shown directory
+    // needs its parents.
+    let below = |d: &str, rec: &BTreeSet<String>| {
+        layer_candidates(d).iter().skip(1).any(|a| rec.contains(a))
+    };
+    let rec = cone.recursive.clone();
+    cone.recursive.retain(|d| !below(d, &rec));
+    cone.parents.retain(|d| !rec.contains(d) && !below(d, &rec));
+    let shown: Vec<String> = cone
+        .recursive
+        .iter()
+        .chain(&cone.parents)
+        .cloned()
+        .collect();
+    for d in shown {
+        cone.parents
+            .extend(layer_candidates(&d).into_iter().skip(1));
+    }
+    if cone.recursive.contains(ROOT) {
+        cone.parents.clear();
+    }
+    Ok(cone)
 }
 
 /// The layer whose own files hold `path` (a repo path; `""` or `.` is the

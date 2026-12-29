@@ -169,6 +169,17 @@ impl Git {
         Ok(files)
     }
 
+    /// `layer_files` of `rev`, given `files`, the `layer_files` of `from`:
+    /// reads only the diff of the two trees.
+    pub fn layer_files_since(
+        &self,
+        files: &mut BTreeMap<String, Oid>,
+        from: &str,
+        rev: &str,
+    ) -> Result<()> {
+        self.apply_diff(files, Some(from), rev, &LAYER_GLOBS)
+    }
+
     /// The `LAYER.toml` and `.layer/` blobs of the tree at `rev`: all that
     /// `Repo::check` reads, except the targets of the contributions
     /// (`blobs_at`). With `from`, `files` holds them at commit `from`, and
@@ -643,43 +654,6 @@ impl Git {
         )
     }
 
-    /// The paths of `paths` that are blobs in the tree at `rev`, with their
-    /// blob IDs. Reads tree objects only, so a partial clone fetches nothing.
-    pub fn existing_files(&self, rev: &str, paths: &[String]) -> Result<BTreeMap<String, Oid>> {
-        if paths.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", rev, "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let out = self
-            .cmd()
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env_remove("GIT_GLOB_PATHSPECS")
-            .env_remove("GIT_NOGLOB_PATHSPECS")
-            .env_remove("GIT_ICASE_PATHSPECS")
-            .args(&args)
-            .output()
-            .context("run git ls-tree")?;
-        if !out.status.success() {
-            bail!(
-                "git ls-tree {rev}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        // `<mode> <type> <oid>` TAB `<path>` NUL.
-        Ok(out
-            .stdout
-            .split(|b| *b == 0)
-            .filter_map(|e| {
-                let e = String::from_utf8_lossy(e);
-                let (meta, path) = e.split_once('\t')?;
-                let mut parts = meta.split(' ');
-                let (_, kind, oid) = (parts.next(), parts.next()?, parts.next()?);
-                (kind == "blob").then(|| (path.to_string(), oid.to_string()))
-            })
-            .collect())
-    }
-
     /// `ancestor` is an ancestor of (or equal to) `commit`.
     pub fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
         let st = self
@@ -730,8 +704,21 @@ impl Git {
     }
 
     pub fn cat_file(&self) -> Result<CatFile> {
-        let mut child = self
-            .cmd()
+        self.cat_file_with(false)
+    }
+
+    /// A `cat-file --batch` that never fetches from a promisor remote: a
+    /// missing object is `None`. For tree reads in a partial clone.
+    pub fn trees(&self) -> Result<CatFile> {
+        self.cat_file_with(true)
+    }
+
+    fn cat_file_with(&self, no_fetch: bool) -> Result<CatFile> {
+        let mut cmd = self.cmd();
+        if no_fetch {
+            cmd.env("GIT_NO_LAZY_FETCH", "1");
+        }
+        let mut child = cmd
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -744,6 +731,50 @@ impl Git {
             stdin,
             stdout,
         })
+    }
+
+    /// `blobs_at` from tree objects only: reads the tree of the directory
+    /// of each path, never a blob. `blobs_at` asks `cat-file --batch-check`
+    /// for the type of each blob, so a partial clone fetches each missing
+    /// one, one request per blob.
+    pub fn tree_blobs(
+        &self,
+        rev: &str,
+        paths: impl IntoIterator<Item = String>,
+    ) -> Result<BTreeMap<String, Oid>> {
+        let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for p in paths {
+            let (dir, _) = p.rsplit_once('/').unwrap_or(("", &p));
+            by_dir.entry(dir.to_string()).or_default().push(p.clone());
+        }
+        let mut out = BTreeMap::new();
+        if by_dir.is_empty() {
+            return Ok(out);
+        }
+        let tree = self
+            .tree_at(rev, ".")
+            .with_context(|| format!("no tree at {rev}"))?;
+        let mut cat = self.trees()?;
+        for (dir, paths) in by_dir {
+            let spec = if dir.is_empty() {
+                tree.clone()
+            } else {
+                format!("{tree}:{dir}")
+            };
+            let Some(entries) = cat.entries(&spec)? else {
+                continue;
+            };
+            for p in paths {
+                let name = p.rsplit('/').next().unwrap_or(&p);
+                if let Some(e) = entries
+                    .iter()
+                    .find(|e| e.name == name.as_bytes() && e.is_blob())
+                {
+                    out.insert(p, e.oid.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -760,6 +791,87 @@ pub struct CatFile {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+}
+
+/// An entry of a tree object.
+pub struct TreeEntry {
+    pub mode: String,
+    pub name: Vec<u8>,
+    pub oid: Oid,
+}
+
+impl TreeEntry {
+    /// A file or a symlink, as `ls-tree` shows a blob.
+    pub fn is_blob(&self) -> bool {
+        self.mode.starts_with("100") || self.mode == "120000"
+    }
+}
+
+impl CatFile {
+    /// The entries of the tree `spec` (for example `<tree>:<dir>`). None
+    /// if there is no such tree (missing, or not a tree).
+    pub fn entries(&mut self, spec: &str) -> Result<Option<Vec<TreeEntry>>> {
+        if spec.contains('\n') {
+            bail!("newline in object name {spec:?}");
+        }
+        writeln!(self.stdin, "{spec}")?;
+        self.stdin.flush()?;
+        let mut header = String::new();
+        self.stdout.read_line(&mut header)?;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        let [oid, kind, size] = parts[..] else {
+            // `<spec> missing` or `<spec> ambiguous`.
+            return Ok(None);
+        };
+        let size: usize = size.parse().context("bad cat-file header")?;
+        let mut buf = vec![0; size + 1];
+        self.stdout.read_exact(&mut buf)?;
+        buf.pop();
+        if kind != "tree" {
+            return Ok(None);
+        }
+        // Entries: `<mode> <name>` NUL, then the raw object ID.
+        let hash = oid.len() / 2;
+        let mut out = Vec::new();
+        let mut rest = &buf[..];
+        while !rest.is_empty() {
+            let nul = rest
+                .iter()
+                .position(|b| *b == 0)
+                .context("bad tree object")?;
+            let sp = rest[..nul]
+                .iter()
+                .position(|b| *b == b' ')
+                .context("bad tree entry")?;
+            let raw = rest
+                .get(nul + 1..nul + 1 + hash)
+                .context("bad tree object")?;
+            out.push(TreeEntry {
+                mode: String::from_utf8_lossy(&rest[..sp]).into_owned(),
+                name: rest[sp + 1..nul].to_vec(),
+                oid: raw.iter().map(|b| format!("{b:02x}")).collect(),
+            });
+            rest = &rest[nul + 1 + hash..];
+        }
+        Ok(Some(out))
+    }
+
+    /// The names of the subdirectories of the tree `spec`. None if there
+    /// is no such tree.
+    pub fn subdirs(&mut self, spec: &str) -> Result<Option<Vec<String>>> {
+        let Some(entries) = self.entries(spec)? else {
+            return Ok(None);
+        };
+        entries
+            .into_iter()
+            .filter(|e| e.mode == "40000")
+            .map(|e| {
+                String::from_utf8(e.name)
+                    .with_context(|| format!("non-UTF-8 directory name in {spec}"))
+            })
+            .collect::<Result<_>>()
+            .map(Some)
+    }
 }
 
 impl Blobs for CatFile {

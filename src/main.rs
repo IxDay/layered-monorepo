@@ -73,9 +73,17 @@ enum Cmd {
     /// to its closure and record it for the hooks. Refused with local
     /// changes outside the new closure, and in a Josh clone.
     Switch { layer: String },
-    /// Make a tree clone (spec §3.5): a partial clone with no file checked
-    /// out and the empty directory of each layer.
-    Clone { url: String, dir: PathBuf },
+    /// Make a tree clone (spec §3.5): a partial clone in cone mode, the
+    /// files at the top checked out, and the directory of each layer with
+    /// a marker file. Installs the pre-commit hook (E9) and the hooks that
+    /// follow HEAD moves.
+    Clone {
+        url: String,
+        dir: PathBuf,
+        /// Do not set `core.fsmonitor` (Git's file system monitor daemon).
+        #[arg(long)]
+        no_fsmonitor: bool,
+    },
     /// In a tree clone: check out the own files of the layer that holds
     /// <path> and of the layers it includes. Nested layers stay empty.
     /// Prints the layers that came in.
@@ -162,6 +170,14 @@ enum Cmd {
 enum HookCmd {
     /// Refuse commits that change files that are not writable (E9).
     PreCommit,
+    /// Tree clone, after HEAD moved (post-checkout, post-merge and
+    /// post-rewrite hooks): update the layer index, the closures, the
+    /// sparse checkout and the empty layer directories.
+    PostCheckout {
+        /// The arguments of the post-checkout hook. The third one is 0
+        /// for a checkout of files: nothing to do.
+        args: Vec<String>,
+    },
     /// Server side: refuse pushes that add `layer check` errors, or change
     /// a protected path without its owner (E10). Spec §8.
     PreReceive,
@@ -416,24 +432,49 @@ fn run(cli: Cli) -> Result<ExitCode> {
             diff(&git, &revs, flags, &paths)
         }
         Cmd::Switch { layer } => switch(&git, &cli.rev, &layer),
-        Cmd::Clone { url, dir } => {
-            Git::new(".").run(&[
-                "clone",
-                "-q",
-                "--filter=blob:none",
-                "--no-checkout",
-                &url,
-                dir.to_str().context("non-UTF-8 directory")?,
-            ])?;
-            let n = tree::init(&Git::new(&dir))?;
-            eprintln!("layer: tree clone in {}, {n} layers", dir.display());
-            Ok(ExitCode::SUCCESS)
+        Cmd::Clone {
+            url,
+            dir,
+            no_fsmonitor,
+        } => {
+            let created = !dir.exists();
+            let made = Git::new(".")
+                .run(&[
+                    "clone",
+                    "-q",
+                    "--filter=blob:none",
+                    "--no-checkout",
+                    "--",
+                    &url,
+                    dir.to_str().context("non-UTF-8 directory")?,
+                ])
+                .and_then(|_| {
+                    let git = Git::new(&dir);
+                    let fsmonitor = !no_fsmonitor && tree::fsmonitor_supported(&git);
+                    tree::init(&git, fsmonitor)
+                });
+            match made {
+                Ok(n) => {
+                    eprintln!("layer: tree clone in {}, {n} layers", dir.display());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    // Remove a half-made clone, only if this command made
+                    // its directory.
+                    if created && dir.exists() {
+                        fs::remove_dir_all(&dir)
+                            .with_context(|| format!("remove {}", dir.display()))?;
+                    }
+                    Err(e)
+                }
+            }
         }
         Cmd::Enter { path, if_stub } => {
-            if if_stub && tree::stub_layer(&git, &path)?.is_none() {
+            // A cd hook: silent unless the layer of the path is a stub.
+            if if_stub && tree::stub_layer(&git, &path).is_none() {
                 return Ok(ExitCode::SUCCESS);
             }
-            let t = tree_at(&git)?;
+            let (_lock, t) = tree_at(&git)?;
             let rp = tree_path(&git, &path)?;
             let change = t.enter(&rp)?;
             for l in &change.layers {
@@ -445,7 +486,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Leave { path } => {
-            let t = tree_at(&git)?;
+            let (_lock, t) = tree_at(&git)?;
             let rp = tree_path(&git, &path)?;
             for l in t.leave(&rp)?.layers {
                 println!("{l}");
@@ -517,6 +558,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             hook: HookCmd::PreCommit,
         } => pre_commit(&git, &cli.rev),
         Cmd::Hook {
+            hook: HookCmd::PostCheckout { args },
+        } => {
+            if args.get(2).is_none_or(|flag| flag != "0") {
+                tree::post_checkout(&git)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Hook {
             hook: HookCmd::PreReceive,
         } => pre_receive(&git),
         Cmd::Hook {
@@ -526,11 +575,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 /// The layers of a tree clone at HEAD. Refused in another checkout.
-fn tree_at(git: &Git) -> Result<Tree> {
+/// With the lock of the worktree held.
+fn tree_at(git: &Git) -> Result<(tree::Lock, Tree)> {
     if !tree::is_tree(git) {
         bail!("not a tree clone: make one with `layer clone <url> <dir>`");
     }
-    Tree::load(git, "HEAD")
+    let lock = tree::Lock::take(git)?;
+    Ok((lock, Tree::load(git)?))
 }
 
 /// The repo path of a path argument (relative to the current directory).
@@ -744,8 +795,47 @@ impl<'a> Rules<'a> {
     }
 }
 
+/// The pre-commit hook in a tree clone (spec §3.5): the writable layers
+/// are the entered ones and their closures minus the read-only layers.
+/// Reads only the `LAYER.toml` files of the closure and tree objects.
+fn tree_pre_commit(git: &Git, rev: &str, state: &tree::State) -> Result<ExitCode> {
+    if git.run(&["rev-parse", "--verify", "-q", rev]).is_err() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let writable = tree::writable(git, rev, &state.entered)?;
+    let staged = git.staged_paths()?;
+    let owners = tree::owners(git, rev, &staged)?;
+    const SHOWN: usize = 20;
+    let mut refused = 0;
+    for (path, owner) in staged.iter().zip(&owners) {
+        if owner.as_ref().is_some_and(|o| writable.contains(o)) {
+            continue;
+        }
+        if refused < SHOWN {
+            let owner = owner.as_deref().unwrap_or("no layer");
+            let why = if state.closure.contains(owner) {
+                "read-only: an include marks it so (spec §3 rule 2)"
+            } else {
+                "not entered: run `layer enter` on its directory first"
+            };
+            eprintln!("E9\t{owner}\t{path}\tnot writable in this tree clone ({why})");
+        }
+        refused += 1;
+    }
+    if refused > SHOWN {
+        eprintln!("E9\t\t\t{} more paths not shown", refused - SHOWN);
+    }
+    Ok(exit(refused > 0))
+}
+
 fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     let Ok(text) = fs::read_to_string(git.git_path("layer")?) else {
+        // No current layer: a tree clone, or no layer checkout.
+        if tree::is_tree(git)
+            && let Some(state) = tree::State::read(git)?
+        {
+            return tree_pre_commit(git, rev, &state);
+        }
         return Ok(ExitCode::SUCCESS);
     };
     let layer = text.trim();

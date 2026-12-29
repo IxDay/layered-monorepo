@@ -2638,51 +2638,67 @@ fn pre_receive_hidden_dir_replaced_by_a_gitlink_is_refused() {
 
 /// A 3-level tree of layers (spec §3.5), like an org of repos with crates:
 /// `org` (root of the tree), `org/a` (leaf), `org/b` (middle, with
-/// `crates/c1` and `crates/c2`; c2 includes c1). Returns the temp dir and a
-/// tree clone of it made with `layer clone` over file://.
-fn tree_clone() -> (tempfile::TempDir, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
-    let src = tmp.path().join("src");
-    let files = [
-        ("org/LAYER.toml", ""),
-        ("org/README.md", "org\n"),
-        ("org/a/LAYER.toml", ""),
-        ("org/a/a.txt", "a\n"),
-        ("org/b/LAYER.toml", ""),
-        ("org/b/.gitignore", "*.log\n"),
-        ("org/b/b.txt", "b\n"),
-        ("org/b/crates/README.md", "crates of b\n"),
-        ("org/b/crates/c1/LAYER.toml", ""),
-        ("org/b/crates/c1/lib.rs", "// c1\n"),
-        (
-            "org/b/crates/c2/LAYER.toml",
-            "include = [\"org/b/crates/c1\"]\n",
-        ),
-        ("org/b/crates/c2/lib.rs", "// c2\n"),
-    ];
+/// `crates/c1` and `crates/c2`; c2 includes c1 read-only).
+const TREE: &[(&str, &str)] = &[
+    ("org/LAYER.toml", ""),
+    ("org/README.md", "org\n"),
+    ("org/a/LAYER.toml", ""),
+    ("org/a/a.txt", "a\n"),
+    ("org/b/LAYER.toml", ""),
+    ("org/b/.gitignore", "*.log\n"),
+    ("org/b/b.txt", "b\n"),
+    ("org/b/crates/README.md", "crates of b\n"),
+    ("org/b/crates/c1/LAYER.toml", ""),
+    ("org/b/crates/c1/lib.rs", "// c1\n"),
+    (
+        "org/b/crates/c2/LAYER.toml",
+        "include = [\"org/b/crates/c1\"]\nreadonly = [\"org/b/crates/c1\"]\n",
+    ),
+    ("org/b/crates/c2/lib.rs", "// c2\n"),
+];
+
+const ID: [&str; 6] = [
+    "-c",
+    "user.name=t",
+    "-c",
+    "user.email=t@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+];
+
+/// Write `files` in `dir` and commit them.
+fn commit_files(dir: &Path, files: &[(&str, &str)], msg: &str) {
     for (path, text) in files {
-        let p = src.join(path);
+        let p = dir.join(path);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
     }
+    assert!(git(dir, &["add", "-A"]).status.success());
+    let out = git(dir, &[&ID[..], &["commit", "-qm", msg]].concat());
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// A source repo with `files`, and a tree clone of it made with `layer
+/// clone` over file://. Returns the temp dir, the source and the clone.
+fn tree_clone_of(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
     assert!(git(&src, &["init", "-q", "-b", "main"]).status.success());
-    assert!(git(&src, &["add", "-A"]).status.success());
-    let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
-    let commit = [
-        &id[..],
-        &["-c", "commit.gpgsign=false", "commit", "-qm", "tree"],
-    ]
-    .concat();
-    assert!(git(&src, &commit).status.success());
+    commit_files(&src, files, "tree");
     git(&src, &["config", "uploadpack.allowFilter", "true"]);
     let clone = tmp.path().join("clone");
     let url = format!("file://{}", src.display());
-    let out = Command::new(BIN)
-        .args(["clone", &url])
-        .arg(&clone)
-        .output()
-        .unwrap();
+    let out = layer(
+        tmp.path(),
+        &["clone", "--no-fsmonitor", &url, clone.to_str().unwrap()],
+    );
     assert!(out.status.success(), "{}", stderr(&out));
+    (tmp, src, clone)
+}
+
+fn tree_clone() -> (tempfile::TempDir, PathBuf) {
+    let (tmp, _src, clone) = tree_clone_of(TREE);
     (tmp, clone)
 }
 
@@ -2726,10 +2742,36 @@ fn entries(dir: &Path) -> Vec<String> {
     out
 }
 
+const STUB: &str = "LAYER_NOT_ENTERED";
+
+/// The directory of a layer that is not checked out: only the marker.
+fn assert_stub(dir: &Path) {
+    assert_eq!(entries(dir), [STUB], "{}", dir.display());
+}
+
 fn assert_clean(repo: &Path) {
     let st = git(repo, &["status", "--porcelain", "--untracked-files=all"]);
-    assert!(st.status.success());
+    assert!(st.status.success(), "{}", stderr(&st));
     assert_eq!(stdout(&st), "", "git status is not clean");
+}
+
+/// The `entered` lines of the tree clone state of a worktree.
+fn entered(repo: &Path) -> Vec<String> {
+    let path = stdout(&git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "layer-entered",
+        ],
+    ));
+    fs::read_to_string(path.trim())
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("entered "))
+        .map(str::to_string)
+        .collect()
 }
 
 /// `layer enter --if-stub` in `dir`, as the cd hook calls it.
@@ -2741,91 +2783,125 @@ fn hook(dir: &Path) -> Output {
         .unwrap()
 }
 
+fn enter(repo: &Path, path: &str) -> Output {
+    let out = layer(repo, &["enter", repo.join(path).to_str().unwrap()]);
+    assert!(out.status.success(), "enter {path}: {}", stderr(&out));
+    out
+}
+
 /// `.gitignore` files of the directories above a layer directory: `git
 /// status` reads them, so the clone fetches them.
 const ABOVE: &[&str] = &["org/b/.gitignore"];
+/// Cone mode shows the direct files of each directory above a shown one.
+const ORG_FILES: &[&str] = &["org/LAYER.toml", "org/README.md"];
 
 #[test]
 fn tree_clone_has_the_empty_directory_of_each_layer() {
     let (_tmp, clone) = tree_clone();
     assert_eq!(entries(&clone), [".git", "org"]);
-    assert_eq!(entries(&clone.join("org")), ["a", "b"]);
-    assert_eq!(entries(&clone.join("org/b")), ["crates"]);
+    assert_eq!(entries(&clone.join("org")), [STUB, "a", "b"]);
+    assert_eq!(entries(&clone.join("org/b")), [STUB, "crates"]);
     assert_eq!(entries(&clone.join("org/b/crates")), ["c1", "c2"]);
     for d in ["org/a", "org/b/crates/c1", "org/b/crates/c2"] {
-        assert!(entries(&clone.join(d)).is_empty(), "{d}");
+        assert_stub(&clone.join(d));
     }
+    let text = fs::read_to_string(clone.join("org/a").join(STUB)).unwrap();
+    assert!(text.contains("layer enter"), "{text}");
     assert_eq!(local_blobs(&clone), blobs_of(&clone, ABOVE));
     assert_clean(&clone);
+    // The markers are ignored: `git add -A` stages nothing.
+    assert!(git(&clone, &["add", "-A"]).status.success());
+    assert_eq!(
+        stdout(&git(&clone, &["diff", "--cached", "--name-only"])),
+        ""
+    );
     assert_eq!(
         stdout(&git(&clone, &["ls-files", "--cached", "-t"]))
             .matches("H ")
             .count(),
         0
     );
+    // Cone mode, sparse index, and the settings of a large repo.
+    let get = |k: &str| {
+        stdout(&git(&clone, &["config", "--get", k]))
+            .trim()
+            .to_string()
+    };
+    assert_eq!(get("core.sparseCheckoutCone"), "true");
+    // No sparse index: Git 2.56 breaks with directories inside a sparse
+    // directory entry (`tree::init`).
+    assert_eq!(get("index.sparse"), "false");
+    assert_eq!(get("sparse.expectFilesOutsideOfPatterns"), "true");
+    assert_eq!(get("extensions.worktreeConfig"), "true");
+    assert_eq!(get("core.untrackedCache"), "true");
+    assert_eq!(get("index.version"), "4");
+    assert_eq!(get("maintenance.strategy"), "incremental");
+    assert_eq!(get("core.fsmonitor"), "", "--no-fsmonitor");
+    let sparse = stdout(&git(&clone, &["ls-files", "--sparse"]));
+    assert!(!sparse.lines().any(|l| l.ends_with('/')), "{sparse}");
+    for h in ["pre-commit", "post-checkout", "post-merge", "post-rewrite"] {
+        assert!(clone.join(".git/hooks").join(h).exists(), "{h}");
+    }
 }
 
 #[test]
 fn enter_a_leaf_fetches_only_its_blobs() {
     let (_tmp, clone) = tree_clone();
-    let out = layer(&clone, &["enter", clone.join("org/a").to_str().unwrap()]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    let out = enter(&clone, "org/a");
     assert_eq!(stdout(&out), "org/a\n");
     assert_eq!(entries(&clone.join("org/a")), ["LAYER.toml", "a.txt"]);
+    // The direct files of org come with cone mode; org stays a stub.
     assert_eq!(
         entries(&clone.join("org")),
-        ["a", "b"],
-        "no own file of org"
+        ["LAYER.toml", STUB, "README.md", "a", "b"]
     );
-    let want = [ABOVE, &["org/a/LAYER.toml", "org/a/a.txt"]].concat();
+    let want = [ABOVE, ORG_FILES, &["org/a/LAYER.toml", "org/a/a.txt"]].concat();
     assert_eq!(local_blobs(&clone), blobs_of(&clone, &want));
     assert_clean(&clone);
-    let cfg = git(&clone, &["config", "--get-all", "layer.entered"]);
-    assert_eq!(stdout(&cfg), "org/a\n");
+    assert_eq!(entered(&clone), ["org/a"]);
 }
 
 #[test]
 fn enter_a_middle_layer_keeps_its_sub_layers_empty() {
     let (_tmp, clone) = tree_clone();
     // A path below the layer directory that is not on disk yet.
-    let out = layer(
-        &clone,
-        &["enter", clone.join("org/b/b.txt").to_str().unwrap()],
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
+    let out = enter(&clone, "org/b/b.txt");
     assert_eq!(stdout(&out), "org/b\n");
     assert_eq!(
         entries(&clone.join("org/b")),
         [".gitignore", "LAYER.toml", "b.txt", "crates"]
     );
+    // crates/ has no subdirectory but the nested layers: a parent
+    // directory of the cone, so its own file comes.
     assert_eq!(
         entries(&clone.join("org/b/crates")),
         ["README.md", "c1", "c2"]
     );
-    assert!(entries(&clone.join("org/b/crates/c1")).is_empty());
+    assert_stub(&clone.join("org/b/crates/c1"));
     let want = [
-        "org/b/.gitignore",
-        "org/b/LAYER.toml",
-        "org/b/b.txt",
-        "org/b/crates/README.md",
-    ];
+        ORG_FILES,
+        &[
+            "org/b/.gitignore",
+            "org/b/LAYER.toml",
+            "org/b/b.txt",
+            "org/b/crates/README.md",
+        ],
+    ]
+    .concat();
     assert_eq!(local_blobs(&clone), blobs_of(&clone, &want));
     assert_clean(&clone);
+    let sparse = fs::read_to_string(clone.join(".git/info/sparse-checkout")).unwrap();
+    assert_eq!(
+        sparse,
+        "/*\n!/*/\n/org/\n!/org/*/\n/org/b/\n!/org/b/*/\n/org/b/crates/\n!/org/b/crates/*/\n"
+    );
 }
 
 #[test]
 fn enter_a_sub_layer_brings_its_closure() {
     let (_tmp, clone) = tree_clone();
-    assert!(
-        layer(&clone, &["enter", clone.join("org/b").to_str().unwrap()])
-            .status
-            .success()
-    );
-    let out = layer(
-        &clone,
-        &["enter", clone.join("org/b/crates/c2").to_str().unwrap()],
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
+    enter(&clone, "org/b");
+    let out = enter(&clone, "org/b/crates/c2");
     assert_eq!(stdout(&out), "org/b/crates/c1\norg/b/crates/c2\n");
     assert_eq!(
         entries(&clone.join("org/b/crates/c1")),
@@ -2835,9 +2911,10 @@ fn enter_a_sub_layer_brings_its_closure() {
         entries(&clone.join("org/b/crates/c2")),
         ["LAYER.toml", "lib.rs"]
     );
-    assert!(entries(&clone.join("org/a")).is_empty());
+    assert_stub(&clone.join("org/a"));
+    // No nested layer of org/b is left out: one recursive directory.
     let sparse = fs::read_to_string(clone.join(".git/info/sparse-checkout")).unwrap();
-    assert_eq!(sparse, "/org/b/\n/org/b/crates/c1/\n/org/b/crates/c2/\n");
+    assert_eq!(sparse, "/*\n!/*/\n/org/\n!/org/*/\n/org/b/\n");
     assert_clean(&clone);
     // Enter again: nothing changes.
     let out = layer(
@@ -2870,24 +2947,44 @@ fn enter_hook_is_a_silent_no_op_unless_the_layer_is_a_stub() {
     let before = local_blobs(&clone);
     assert!(quiet(&hook(&clone.join("org/b/crates/c1"))));
     assert_eq!(local_blobs(&clone), before);
-    let cfg = git(&clone, &["config", "--get-all", "layer.entered"]);
-    assert_eq!(stdout(&cfg), "org/a\norg/b/crates/c2\n");
+    assert_eq!(entered(&clone), ["org/a", "org/b/crates/c2"]);
+}
+
+#[test]
+fn enter_hook_is_silent_on_errors() {
+    let (tmp, clone) = tree_clone();
+    let quiet = |o: &Output| o.status.success() && o.stdout.is_empty() && o.stderr.is_empty();
+    // A path that is not UTF-8 (it need not exist).
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::ffi::OsStr::from_bytes(b"org/a/\xff");
+        let out = Command::new(BIN)
+            .args(["enter", "--if-stub"])
+            .arg(bad)
+            .current_dir(&clone)
+            .output()
+            .unwrap();
+        assert!(quiet(&out), "{}", stderr(&out));
+    }
+    // An unborn HEAD in a repo with a state file.
+    let empty = tmp.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    assert!(git(&empty, &["init", "-q"]).status.success());
+    fs::write(empty.join(".git/layer-entered"), "").unwrap();
+    assert!(quiet(&hook(&empty)));
+    // A worktree with no state yet.
+    fs::remove_file(clone.join(".git/layer-entered")).unwrap();
+    assert!(quiet(&hook(&clone.join("org/a"))));
+    assert!(!clone.join("org/a/a.txt").exists());
 }
 
 #[test]
 fn leave_removes_the_files_and_keeps_the_directory() {
     let (_tmp, clone) = tree_clone();
     let c2 = clone.join("org/b/crates/c2");
-    assert!(
-        layer(&clone, &["enter", c2.to_str().unwrap()])
-            .status
-            .success()
-    );
-    assert!(
-        layer(&clone, &["enter", clone.join("org/a").to_str().unwrap()])
-            .status
-            .success()
-    );
+    enter(&clone, "org/b/crates/c2");
+    enter(&clone, "org/a");
 
     // c1 is entered only through c2: leave refuses it.
     let out = layer(
@@ -2908,16 +3005,277 @@ fn leave_removes_the_files_and_keeps_the_directory() {
     );
     assert!(c2.join("lib.rs").exists());
     fs::remove_file(clone.join("org/b/crates/c1/new.rs")).unwrap();
+    // A change in a file of a directory above (cone mode) that leaves too.
+    fs::write(clone.join("org/b/b.txt"), "changed\n").unwrap();
+    let out = layer(&clone, &["leave", c2.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("org/b/b.txt"), "{}", stderr(&out));
+    assert!(
+        git(&clone, &["checkout", "--", "org/b/b.txt"])
+            .status
+            .success()
+    );
 
     let out = layer(&clone, &["leave", c2.to_str().unwrap()]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "org/b/crates/c1\norg/b/crates/c2\n");
-    assert!(entries(&c2).is_empty());
-    assert!(entries(&clone.join("org/b/crates/c1")).is_empty());
+    assert_stub(&c2);
+    assert_stub(&clone.join("org/b/crates/c1"));
+    assert_eq!(entries(&clone.join("org/b")), [STUB, "crates"]);
     assert!(clone.join("org/a/a.txt").exists());
     assert_clean(&clone);
-    let cfg = git(&clone, &["config", "--get-all", "layer.entered"]);
-    assert_eq!(stdout(&cfg), "org/a\n");
+    assert_eq!(entered(&clone), ["org/a"]);
+}
+
+#[test]
+fn marker_file_leaves_and_comes_back() {
+    let (_tmp, clone) = tree_clone();
+    let b = clone.join("org/b");
+    let check = git(&clone, &["check-ignore", "-q", "org/b/LAYER_NOT_ENTERED"]);
+    assert!(check.status.success(), "the marker is ignored");
+    enter(&clone, "org/b");
+    assert!(!b.join(STUB).exists());
+    assert_stub(&b.join("crates/c1"));
+    // The markers of the nested stubs are no local change for `leave`.
+    let out = layer(&clone, &["leave", b.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(entries(&b), [STUB, "crates"]);
+    assert_eq!(entries(&b.join("crates")), ["c1", "c2"]);
+    assert_stub(&b.join("crates/c1"));
+    assert_clean(&clone);
+    // Only the real untracked file shows.
+    fs::write(b.join("crates/c1/x"), "x").unwrap();
+    let st = stdout(&git(
+        &clone,
+        &["status", "--porcelain", "--untracked-files=all"],
+    ));
+    assert_eq!(st, "?? org/b/crates/c1/x\n");
+}
+
+#[test]
+fn enter_keeps_an_untracked_file_in_the_way() {
+    let (_tmp, clone) = tree_clone();
+    // An untracked file in the way of a file of the layer: Git keeps it,
+    // says so, and shows it as a change.
+    fs::write(clone.join("org/a/a.txt"), "mine\n").unwrap();
+    let out = enter(&clone, "org/a");
+    assert!(stderr(&out).contains("org/a/a.txt"), "{}", stderr(&out));
+    assert_eq!(entered(&clone), ["org/a"]);
+    assert_eq!(
+        fs::read_to_string(clone.join("org/a/a.txt")).unwrap(),
+        "mine\n"
+    );
+    let st = git(&clone, &["status", "--porcelain"]);
+    assert_eq!(stdout(&st), " M org/a/a.txt\n");
+}
+
+#[test]
+fn pre_commit_refuses_e9_in_a_tree_clone() {
+    let (_tmp, clone) = tree_clone();
+    enter(&clone, "org/b/crates/c2");
+    let commit = |paths: &[&str]| {
+        for p in paths {
+            fs::write(clone.join(p), "edit\n").unwrap();
+            let out = git(&clone, &["add", "--sparse", p]);
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
+        let out = git(&clone, &[&ID[..], &["commit", "-qm", "edit"]].concat());
+        if !out.status.success() {
+            assert!(git(&clone, &["reset", "-q", "--hard"]).status.success());
+            assert!(
+                git(&clone, &["clean", "-qfd", "--", "org/a"])
+                    .status
+                    .success()
+            );
+        }
+        out
+    };
+    // The entered layer: writable.
+    let out = commit(&["org/b/crates/c2/lib.rs"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // c1 came in only through c2, which includes it read-only.
+    let out = commit(&["org/b/crates/c1/lib.rs"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("E9\torg/b/crates/c1\torg/b/crates/c1/lib.rs"),
+        "{err}"
+    );
+    assert!(err.contains("read-only"), "{err}");
+    // A direct file of a directory above (cone mode), and a new file in a
+    // layer that is not entered.
+    let out = commit(&["org/README.md", "org/a/new.txt"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("E9\torg\torg/README.md"), "{err}");
+    assert!(err.contains("E9\torg/a\torg/a/new.txt"), "{err}");
+    assert!(err.contains("not entered"), "{err}");
+    // Enter c1 yourself: now writable.
+    enter(&clone, "org/b/crates/c1");
+    let out = commit(&["org/b/crates/c1/lib.rs"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn worktrees_have_their_own_entered_layers() {
+    let (tmp, clone) = tree_clone();
+    enter(&clone, "org/a");
+    let wt = tmp.path().join("wt");
+    let out = git(
+        &clone,
+        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    // The post-checkout hook starts the new worktree with no layer.
+    assert_stub(&wt.join("org/a"));
+    assert_stub(&wt.join("org/b/crates/c1"));
+    assert_clean(&wt);
+    enter(&wt, "org/b/crates/c1");
+    assert!(wt.join("org/b/crates/c1/lib.rs").exists());
+    assert!(!wt.join("org/a/a.txt").exists());
+    assert_eq!(entered(&wt), ["org/b/crates/c1"]);
+    // The first worktree did not change.
+    assert_eq!(entered(&clone), ["org/a"]);
+    assert!(clone.join("org/a/a.txt").exists());
+    assert_stub(&clone.join("org/b/crates/c1"));
+    assert_clean(&clone);
+    assert_clean(&wt);
+}
+
+#[test]
+fn concurrent_enters_keep_both_layers() {
+    let (_tmp, clone) = tree_clone();
+    let spawn = |p: &str| {
+        Command::new(BIN)
+            .arg("--repo")
+            .arg(&clone)
+            .args(["enter", clone.join(p).to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    for _ in 0..3 {
+        let (a, b) = (spawn("org/a"), spawn("org/b/crates/c2"));
+        for c in [a, b] {
+            let out = c.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
+        assert_eq!(entered(&clone).len(), 2, "{:?}", entered(&clone));
+        assert!(clone.join("org/a/a.txt").exists());
+        assert!(clone.join("org/b/crates/c2/lib.rs").exists());
+        assert_clean(&clone);
+        for p in ["org/a", "org/b/crates/c2"] {
+            let out = layer(&clone, &["leave", clone.join(p).to_str().unwrap()]);
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
+    }
+}
+
+#[test]
+fn glob_characters_in_a_layer_name_are_literal() {
+    let files = [
+        ("org/LAYER.toml", ""),
+        ("org/we*rd/LAYER.toml", ""),
+        ("org/we*rd/f.txt", "f\n"),
+        ("org/weXrd/LAYER.toml", ""),
+        ("org/weXrd/g.txt", "g\n"),
+        ("org/q[1]/LAYER.toml", ""),
+        ("org/q1/LAYER.toml", ""),
+    ];
+    let (_tmp, _src, clone) = tree_clone_of(&files);
+    enter(&clone, "org/we*rd");
+    enter(&clone, "org/q[1]");
+    assert!(clone.join("org/we*rd/f.txt").exists());
+    assert_stub(&clone.join("org/weXrd"));
+    assert_stub(&clone.join("org/q1"));
+    let sparse = fs::read_to_string(clone.join(".git/info/sparse-checkout")).unwrap();
+    assert!(sparse.contains("/org/we\\*rd/\n"), "{sparse}");
+    assert!(sparse.contains("/org/q\\[1]/\n"), "{sparse}");
+    assert_clean(&clone);
+}
+
+#[test]
+fn pull_refreshes_the_closure_and_the_skeleton() {
+    let (_tmp, src, clone) = tree_clone_of(TREE);
+    enter(&clone, "org/a");
+    // Upstream: org/a now includes c1, and a new layer org/new.
+    let next = [
+        ("org/a/LAYER.toml", "include = [\"org/b/crates/c1\"]\n"),
+        ("org/new/LAYER.toml", ""),
+        ("org/new/n.txt", "n\n"),
+    ];
+    commit_files(&src, &next, "include c1, add org/new");
+    let out = git(&clone, &["pull", "-q", "--ff-only"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(clone.join("org/b/crates/c1/lib.rs").exists(), "c1 came in");
+    assert_stub(&clone.join("org/new"));
+    assert_stub(&clone.join("org/b/crates/c2"));
+    assert_clean(&clone);
+    // A checkout of the old commit takes c1 out again.
+    let out = git(&clone, &["checkout", "-q", "HEAD~1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_stub(&clone.join("org/b/crates/c1"));
+    assert!(clone.join("org/a/a.txt").exists());
+    assert_clean(&clone);
+}
+
+#[test]
+fn clone_sets_fsmonitor_when_git_has_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    assert!(git(&src, &["init", "-q", "-b", "main"]).status.success());
+    commit_files(&src, &[("a/LAYER.toml", "")], "tree");
+    git(&src, &["config", "uploadpack.allowFilter", "true"]);
+    let clone = tmp.path().join("clone");
+    let url = format!("file://{}", src.display());
+    let out = layer(tmp.path(), &["clone", &url, clone.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let build = stdout(&git(tmp.path(), &["version", "--build-options"]));
+    let want = if build.contains("fsmonitor--daemon") {
+        "true\n"
+    } else {
+        ""
+    };
+    assert_eq!(
+        stdout(&git(&clone, &["config", "--get", "core.fsmonitor"])),
+        want
+    );
+    // Stop the daemon before the temp dir goes.
+    git(&clone, &["fsmonitor--daemon", "stop"]);
+}
+
+#[test]
+fn clone_removes_the_directory_it_made_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("clone");
+    // Not a repo: git clone fails. A URL that starts with `-` is a URL.
+    let out = layer(
+        tmp.path(),
+        &["clone", "--no-fsmonitor", "-nope", dir.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!dir.exists());
+    // A repo with no commit: `layer clone` fails after `git clone`.
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    assert!(git(&src, &["init", "-q"]).status.success());
+    let url = format!("file://{}", src.display());
+    let out = layer(
+        tmp.path(),
+        &["clone", "--no-fsmonitor", &url, dir.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(!dir.exists(), "the half-made clone is gone");
+    // A directory that was there before stays.
+    fs::create_dir_all(&dir).unwrap();
+    let out = layer(
+        tmp.path(),
+        &["clone", "--no-fsmonitor", &url, dir.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(dir.exists());
 }
 
 #[test]

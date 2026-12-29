@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use layer::explicit::{self, Op};
 use layer::model::{
-    Blobs, Repo, check_paths, containing_layer, is_reserved, layer_candidates, layer_file_id,
-    sparse_patterns_for,
+    Blobs, Cone, LayerToml, Repo, check_paths, cone_for, containing_layer, glob_escape,
+    is_reserved, layer_candidates, layer_file_id, sparse_patterns_for, sparse_rule, writable_from,
 };
 use layer::rebase;
 
@@ -992,4 +992,232 @@ fn tree_sparse_patterns_for_entered_layers() {
             "!/org/b/crates/c2/"
         ]
     );
+}
+
+/// The subdirectories of a fake tree, given its directories.
+fn subdirs_of<'a>(dirs: &'a [&'a str]) -> impl Fn(&str) -> Vec<String> + 'a {
+    move |d: &str| {
+        let pre = if d == "." {
+            String::new()
+        } else {
+            format!("{d}/")
+        };
+        dirs.iter()
+            .filter_map(|x| x.strip_prefix(&pre))
+            .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+            .map(|rest| rest.to_string())
+            .collect()
+    }
+}
+
+const DIRS: &[&str] = &[
+    "org",
+    "org/a",
+    "org/tools",
+    "org/b",
+    "org/b/src",
+    "org/b/src/x",
+    "org/b/.layer",
+    "org/b/crates",
+    "org/b/crates/c1",
+    "org/b/crates/c1/src",
+    "org/b/crates/c2",
+];
+
+fn cone(set: &[&str]) -> (Cone, Vec<String>) {
+    let ids = names(&[
+        "org",
+        "org/a",
+        "org/b",
+        "org/b/crates/c1",
+        "org/b/crates/c2",
+    ]);
+    let sub = subdirs_of(DIRS);
+    let mut asked = Vec::new();
+    let c = cone_for(&ids, &names(set), |d| {
+        asked.push(d.to_string());
+        Ok(sub(d))
+    })
+    .unwrap();
+    asked.sort();
+    (c, asked)
+}
+
+/// Spec §3.5, cone mode: a nested layer outside the set is left out by
+/// listing its sibling directories; the directories on the way are
+/// parents (their direct files only).
+#[test]
+fn tree_cone_lists_siblings_of_excluded_layers() {
+    let (c, asked) = cone(&[]);
+    assert_eq!(c, Cone::default());
+    assert!(asked.is_empty());
+    assert_eq!(c.file(), "/*\n!/*/\n");
+
+    let (c, asked) = cone(&["org/a"]);
+    assert_eq!(c.recursive, names(&["org/a"]));
+    assert_eq!(c.parents, names(&[".", "org"]));
+    assert!(asked.is_empty(), "no tree read for a leaf: {asked:?}");
+    assert_eq!(c.file(), "/*\n!/*/\n/org/\n!/org/*/\n/org/a/\n");
+
+    let (c, asked) = cone(&["org/b"]);
+    assert_eq!(c.recursive, names(&["org/b/.layer", "org/b/src"]));
+    assert_eq!(c.parents, names(&[".", "org", "org/b", "org/b/crates"]));
+    assert_eq!(
+        asked,
+        ["org/b", "org/b/crates"],
+        "only the way to c1 and c2"
+    );
+    assert_eq!(
+        c.file(),
+        "/*\n!/*/\n/org/\n!/org/*/\n/org/b/\n!/org/b/*/\n/org/b/crates/\n!/org/b/crates/*/\n\
+         /org/b/.layer/\n/org/b/src/\n"
+    );
+    assert!(c.shows("org/b/b.txt"));
+    assert!(c.shows("org/b/crates/README.md"));
+    assert!(c.shows("org/b/src/x/y.rs"));
+    assert!(
+        c.shows("org/README.md"),
+        "a direct file of a directory above"
+    );
+    assert!(c.shows("top.txt"), "the top directory always shows");
+    assert!(!c.shows("org/b/crates/c1/lib.rs"));
+    assert!(!c.shows("org/a/a.txt"));
+    assert!(!c.shows("org/tools/t.sh"));
+
+    let (c, _) = cone(&["org/b", "org/b/crates/c1", "org/b/crates/c2"]);
+    assert_eq!(c.recursive, names(&["org/b"]));
+    assert_eq!(c.parents, names(&[".", "org"]));
+
+    let (c, _) = cone(&["org/b/crates/c2"]);
+    assert_eq!(c.recursive, names(&["org/b/crates/c2"]));
+    assert_eq!(c.parents, names(&[".", "org", "org/b", "org/b/crates"]));
+
+    // org: each nested layer is out, its other directory is in.
+    let (c, asked) = cone(&["org"]);
+    assert_eq!(c.recursive, names(&["org/tools"]));
+    assert_eq!(c.parents, names(&[".", "org"]));
+    assert_eq!(asked, ["org"]);
+}
+
+#[test]
+fn tree_cone_of_the_root_layer() {
+    let ids = names(&[".", "a"]);
+    let sub = subdirs_of(&["a", "b", "b/c"]);
+    let c = cone_for(&ids, &names(&["."]), |d| Ok(sub(d))).unwrap();
+    assert_eq!(c.recursive, names(&["b"]));
+    assert_eq!(c.parents, names(&["."]));
+    assert_eq!(c.file(), "/*\n!/*/\n/b/\n");
+    let c = cone_for(&ids, &names(&[".", "a"]), |d| Ok(sub(d))).unwrap();
+    assert_eq!(c.file(), "/*\n");
+    assert!(c.shows("a/x/y"));
+}
+
+/// Glob characters in a layer name are literal in the patterns of both
+/// modes; a newline is E8.
+#[test]
+fn tree_patterns_escape_glob_characters() {
+    assert_eq!(glob_escape(r"a*b?[c]\d"), r"a\*b\?\[c]\\d");
+    assert_eq!(sparse_rule("x*"), r"/x\*/");
+    let ids = names(&["o", "o/a*"]);
+    assert_eq!(
+        sparse_patterns_for(&ids, &names(&["o"])),
+        ["/o/", r"!/o/a\*/"]
+    );
+    let c = cone_for(&ids, &names(&["o/a*"]), |_| Ok(Vec::new())).unwrap();
+    assert_eq!(c.file(), "/*\n!/*/\n/o/\n!/o/*/\n/o/a\\*/\n");
+    let r = repo(&[("a\nb/LAYER.toml", ""), ("ok/LAYER.toml", "")]);
+    assert!(
+        r.diags
+            .iter()
+            .any(|d| d.code == "E8" && d.layer == "a\nb" && d.msg.contains("newline")),
+        "{:?}",
+        r.diags
+    );
+}
+
+/// Spec §3.5: in a tree clone, the entered layers together follow spec §3
+/// rule 2: a layer that one include path marks read-only is read-only.
+#[test]
+fn tree_writable_from_entered_layers() {
+    let cfg = |text: &str| LayerToml::parse(text.as_bytes()).unwrap();
+    let cfgs: BTreeMap<String, LayerToml> = [
+        ("c1", cfg("")),
+        ("c2", cfg("include = [\"c1\"]\nreadonly = [\"c1\"]\n")),
+        ("e", cfg("include = [\"c1\"]\n")),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let w = |starts: &[&str]| {
+        let starts: Vec<String> = starts.iter().map(|s| s.to_string()).collect();
+        writable_from(&starts, |l| cfgs.get(l))
+    };
+    assert_eq!(w(&["c2"]), names(&["c2"]));
+    assert_eq!(w(&["e"]), names(&["c1", "e"]));
+    assert_eq!(
+        w(&["c2", "e"]),
+        names(&["c2", "e"]),
+        "most restrictive wins"
+    );
+    assert_eq!(w(&["nope"]), names(&[]));
+}
+
+/// `Repo::writable` before it used `writable_from` (Phase 1 E9 rules).
+fn old_writable(r: &Repo, id: &str) -> std::collections::BTreeSet<String> {
+    let mut readonly = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![(id.to_string(), false)];
+    while let Some((cur, ro)) = stack.pop() {
+        if !seen.insert((cur.clone(), ro)) {
+            continue;
+        }
+        if ro {
+            readonly.insert(cur.clone());
+        }
+        if let Some(layer) = r.layers.get(&cur) {
+            for inc in layer
+                .cfg
+                .include
+                .iter()
+                .filter(|i| r.layers.contains_key(*i))
+            {
+                stack.push((inc.clone(), ro || layer.cfg.readonly.contains(inc)));
+            }
+        }
+    }
+    r.closure(id)
+        .iter()
+        .filter(|l| !readonly.contains(*l))
+        .cloned()
+        .collect()
+}
+
+/// The Phase 1 writable set did not change, on edge cases: a diamond with
+/// one read-only path, a cycle back to the start through a read-only
+/// include (E8), a self include, an unknown include, the root layer, and
+/// an unknown layer.
+#[test]
+fn writable_is_unchanged_for_phase_1() {
+    let r = repo(&[
+        ("LAYER.toml", "include = [\"a\"]\nreadonly = [\"a\"]\n"),
+        (
+            "a/LAYER.toml",
+            "include = [\"b\", \"c\"]\nreadonly = [\"b\"]\n",
+        ),
+        ("b/LAYER.toml", ""),
+        ("c/LAYER.toml", "include = [\"b\"]\n"),
+        ("d/LAYER.toml", "include = [\"e\"]\n"),
+        ("e/LAYER.toml", "include = [\"d\"]\nreadonly = [\"d\"]\n"),
+        (
+            "f/LAYER.toml",
+            "include = [\"f\", \"nope\"]\nreadonly = [\"nope\"]\n",
+        ),
+        ("a/x/LAYER.toml", "include = [\"a\"]\n"),
+    ]);
+    for id in [".", "a", "b", "c", "d", "e", "f", "a/x", "nope"] {
+        assert_eq!(r.writable(id), old_writable(&r, id), "{id}");
+    }
+    assert_eq!(r.writable("a"), names(&["a", "c"]));
+    // e marks d read-only, and the read-only mark goes on to e again.
+    assert_eq!(r.writable("d"), names(&[]), "read-only through the cycle");
 }

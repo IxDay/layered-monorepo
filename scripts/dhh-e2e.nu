@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # End-to-end test of the tree clone (spec §3.5) on the DHHwasRight fixture
 # (scripts/dhh-fixture.nu): a partial clone over file:// that shows the
-# empty directory of each layer, then `layer enter` of a repo (leaf), of
+# directory of each layer with only a marker file, then `layer enter` of a repo (leaf), of
 # brocanth (middle) and of one brocanth crate (third level). Each step
 # checks the files on disk and the local blobs, and prints the time.
 # Offline when the fetch cache has all pins.
@@ -48,6 +48,17 @@ def check [ok: bool, msg: string] {
   if not $ok { error make {msg: $"check failed: ($msg)"} }
 }
 
+# The directories above a path, from the top ("" is the top directory).
+def ancestors [path: string] {
+  let parts = $path | path split | drop 1
+  [""] | append (0..<($parts | length) | each {|i| $parts | first ($i + 1) | path join })
+}
+
+# The directory of a layer that is not checked out: only the marker.
+def is-stub [dir: path] {
+  (ls -a $dir | get name | each {|n| $n | path basename }) == ["LAYER_NOT_ENTERED"]
+}
+
 def main [
   --work: path    # Work folder. Default: .work.noindex/dhh at the repo top
   --bin: path     # The layer binary. Default: $CARGO_TARGET_DIR/release/layer, else target/release/layer
@@ -71,10 +82,11 @@ def main [
   let pins_count = $pins.repos | columns | length
   let crates = $files | where {|f| $f.path =~ $'^($org)/brocanth/crates/[^/]+/LAYER.toml$' } | get layer
   let crate = $crates | first
-  # `git status` reads the .gitignore of each directory above a layer
-  # directory, so the clone fetches these blobs too (spec §3.5).
+  # `git status` reads the .gitignore of each layer directory (it holds the
+  # marker) and of each directory above one, so the clone fetches these
+  # blobs too (spec §3.5).
   let layer_dirs = $files | where {|f| $f.path | str ends-with "/LAYER.toml" } | get layer
-  let above = $layer_dirs | each {|d| $d | path split | drop 1 | reduce --fold [] {|p, acc| $acc | append ($acc | last 1 | append $p | path join) } } | flatten | uniq
+  let above = $layer_dirs | each {|d| ancestors $"($d)/x" } | flatten | uniq
   let ignores = $files | where {|f| ($f.path | path basename) == ".gitignore" and ($f.path | path dirname) in $above } | get oid
 
   mut steps = []
@@ -90,7 +102,7 @@ def main [
   for a in $actions {
     let t0 = date now
     if $a.name == "clone" {
-      ^$bin clone $"file://($mono)" $clone
+      ^$bin clone --no-fsmonitor $"file://($mono)" $clone
     } else if ($a.name | str starts-with "hook") {
       let out = do { cd ($clone | path join $a.layer); ^$bin enter --if-stub | complete }
       check ($out.exit_code == 0 and $out.stdout == "" and $out.stderr == "") $"hook no-op: ($out)"
@@ -103,19 +115,22 @@ def main [
     let secs = ((date now) - $t0) / 1sec
     if $a.name == "clone" {
       touch ($clone | path join .git dhh-e2e)
-      # The skeleton: the directory of each repo and each crate, empty.
+      # The skeleton: the directory of each repo and each crate, with only
+      # the marker.
       let repo_dirs = ls -a ($clone | path join $org) | where type == dir | length
       let crate_dirs = ls ($clone | path join $org brocanth crates) | where type == dir
-      let empty = $crate_dirs | where {|d| (ls -a $d.name | length) == 0 } | length
+      let empty = $crate_dirs | where {|d| is-stub $d.name } | length
       check ($repo_dirs == ($pins_count)) $"($repo_dirs) repo directories, want ($pins_count)"
       check (($crate_dirs | length) == ($crates | length)) $"($crate_dirs | length) crate directories"
       check ($empty == ($crates | length)) $"($empty) empty crate directories"
-      print $"skeleton: ($repo_dirs) repo directories, ($crate_dirs | length) crate directories, all empty"
+      print $"skeleton: ($repo_dirs) repo directories, ($crate_dirs | length) crate directories, each with only the marker"
     }
 
-    # The files of the entered layers, and nothing else: on disk and in
-    # the object store (plus the .gitignore blobs above layer directories).
-    let want = $files | where {|f| $f.layer in $entered }
+    # The files of the entered layers and the direct files of the
+    # directories above them (cone mode), and nothing else: on disk and in
+    # the object store (plus the .gitignore blobs of the skeleton).
+    let parents = [""] | append ($entered | each {|l| ancestors $l } | flatten) | uniq
+    let want = $files | where {|f| $f.layer in $entered or ($f.path | path dirname) in $parents }
     let want_blobs = $want | get oid | append $ignores | uniq | sort
     let blobs = local-blobs $clone
     let n = present $clone
@@ -127,21 +142,21 @@ def main [
 
   # Middle layer: its own files yes, the other crates no.
   let crate_dirs = ls ($clone | path join $org brocanth crates) | where type == dir
-  let empty = $crate_dirs | where {|d| (ls -a $d.name | length) == 0 } | length
+  let empty = $crate_dirs | where {|d| is-stub $d.name } | length
   check ($empty == ($crates | length) - 1) $"($empty) empty crate directories"
   check (($clone | path join $org brocanth Cargo.toml | path exists)) "brocanth/Cargo.toml is checked out"
-  check (not ($clone | path join $org README.md | path exists)) "the org layer is not entered"
+  check (($clone | path join $org LAYER_NOT_ENTERED | path exists)) "the org layer is not entered"
 
   # Leave the crate: its files go, its directory stays.
   let t0 = date now
   let out = ^$bin --repo $clone leave ($clone | path join $crate) | complete
   let secs = ((date now) - $t0) / 1sec
   check ($out.exit_code == 0 and ($out.stdout | str trim) == $crate) $"leave: ($out)"
-  check ((ls -a ($clone | path join $crate) | length) == 0) "the crate directory is empty after leave"
+  check (is-stub ($clone | path join $crate)) "the crate directory has only the marker after leave"
   check ((git-in $clone status --porcelain | str trim) == "") "git status is clean after leave"
   $steps = ($steps | append {step: "leave the crate", seconds: ($secs | math round --precision 3), files: (present $clone), blobs: (local-blobs $clone | length)})
 
   print $"tree: ($files | length) files, (($crates | length) + $pins_count + 1) layers \(1 org, ($pins_count) repos, ($crates | length) crates); crate: ($crate)"
-  print $"blobs above layer directories \(.gitignore): ($ignores | uniq | length)"
+  print $".gitignore blobs of the skeleton: ($ignores | uniq | length)"
   print ($steps | table --index false)
 }
