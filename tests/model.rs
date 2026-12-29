@@ -247,15 +247,23 @@ fn closure_fileset_cuts_nested_layers() {
         ("a/b/c/LAYER.toml", ""),
         ("x/LAYER.toml", "include = [\".\"]"),
     ]);
+    // A layer below a nested layer is not named: the nested layer cuts it.
     assert_eq!(
         r.closure_fileset("a"),
-        "(root:\"a\" ~ (root:\"a/b\" | root:\"a/b/c\")) | root:\"a/b/c\""
+        "(root:\"a\" ~ (root:\"a/b\")) | root:\"a/b/c\""
     );
     assert_eq!(
         r.closure_fileset("x"),
-        "(all() ~ (root:\"a\" | root:\"a/b\" | root:\"a/b/c\" | root:\"x\")) | root:\"x\""
+        "(all() ~ (root:\"a\" | root:\"x\")) | root:\"x\""
     );
     assert_eq!(r.closure_fileset("nope"), "none()");
+    // The same fileset without the layers below the top nested layers.
+    let pruned = repo(&[
+        ("LAYER.toml", ""),
+        ("a/LAYER.toml", ""),
+        ("x/LAYER.toml", "include = [\".\"]"),
+    ]);
+    assert_eq!(pruned.closure_fileset("x"), r.closure_fileset("x"));
 }
 
 #[test]

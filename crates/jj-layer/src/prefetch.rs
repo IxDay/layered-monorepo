@@ -28,7 +28,10 @@ use layer::model::{
     LAYER_FILE, LayerToml, entered_layers, entered_of, layer_candidates, layer_file_id, prefix,
 };
 
-use crate::wc::{BoxError, closure_ids, closure_matcher, log_line, read_blob, view_reads};
+use crate::wc::{
+    BoxError, all_closure_entries, closure_entries, closure_ids, closure_matcher, log_line,
+    read_blob, verify, view_reads,
+};
 
 /// The Git directory behind the store, if the backend is Git.
 pub(crate) fn git_dir(store: &Store) -> Option<PathBuf> {
@@ -107,21 +110,37 @@ async fn needed(
 }
 
 /// Add to `out` the blobs of the view that the layers `ids` bring: their
-/// metadata and their own files. Reads tree objects only.
+/// metadata and their own files. Reads tree objects only, and none below
+/// a nested layer outside `ids` (`closure_entries`).
 async fn layer_blobs(
     tree: &MergedTree,
     cache: &mut HashMap<String, bool>,
     ids: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
 ) -> Result<(), BoxError> {
-    let matcher = closure_matcher(ids)?;
-    let mut all = tree.entries_matching(&matcher);
-    while let Some((path, value)) = all.next().await {
-        let value = value?;
+    let mut found = BTreeSet::new();
+    for (path, value) in closure_entries(tree, ids).await? {
         if needed(tree, cache, ids, path.as_internal_file_string()).await? {
-            blob_ids(&value, out);
+            blob_ids(&value, &mut found);
         }
     }
+    if verify() {
+        let mut all = BTreeSet::new();
+        for (path, value) in all_closure_entries(tree, ids).await? {
+            if needed(tree, cache, ids, path.as_internal_file_string()).await? {
+                blob_ids(&value, &mut all);
+            }
+        }
+        if all != found {
+            return Err(format!(
+                "JJ_LAYER_VERIFY_VIEW: the pruned walk needs other blobs than a walk of all of \
+                 the closure directories: {:?}",
+                all.symmetric_difference(&found).collect::<Vec<_>>()
+            )
+            .into());
+        }
+    }
+    out.append(&mut found);
     Ok(())
 }
 

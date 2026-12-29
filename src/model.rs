@@ -977,7 +977,11 @@ impl Repo {
 
     /// jj fileset of the own files, `.layer/` and `LAYER.toml` of each layer
     /// in the closure of `id` (spec §3.1): each layer directory minus its
-    /// nested layers. A nested layer of the closure is its own term.
+    /// nested layers. A nested layer of the closure is its own term. A
+    /// layer below a nested layer is not named: the nested layer cuts it
+    /// out. So the fileset is the same when `files` has only the top
+    /// nested layers of the closure layers (a pruned walk, docs/jj.md
+    /// §8.6.3).
     pub fn closure_fileset(&self, id: &str) -> String {
         let mut terms = Vec::new();
         for lid in self.closure(id) {
@@ -986,10 +990,17 @@ impl Repo {
             } else {
                 quote(lid)
             };
+            let below = |n: &String| n != lid && (lid == ROOT || under(n, lid));
             let nested: Vec<String> = self
                 .layers
                 .keys()
-                .filter(|n| *n != lid && (lid == ROOT || under(n, lid)))
+                .filter(|n| below(n))
+                .filter(|n| {
+                    !layer_candidates(n)
+                        .iter()
+                        .skip(1)
+                        .any(|a| below(a) && self.layers.contains_key(a))
+                })
                 .map(|n| quote(n))
                 .collect();
             if nested.is_empty() {
