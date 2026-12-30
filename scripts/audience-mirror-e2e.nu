@@ -2,8 +2,9 @@
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
 # loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
 # killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
-# (GC1), a public push that breaks only a hidden layer (N1) and a
-# throughput run (T1, `--bench`). Tools: `mise install`
+# (GC1), a public push that breaks only a hidden layer (N1), review
+# topics with approvals and merges (RV1-RV12, docs/secret-layers.md §10),
+# revocation (A1-A2) and a throughput run (T1, `--bench`). Tools: `mise install`
 # (josh-filter), `cargo build --release` (layer, example git-http).
 #
 # Upstream: a bare fixture repo on disk with `layer hook pre-receive` and
@@ -99,7 +100,7 @@ def main [
   --port: int = 8901 # git-http port for the mirrors
   --bin: path # Directory with layer and examples/git-http. Default: target/release
   --loop: int = 30 # Pushes in the loop case
-  --only: string # Case groups to run, comma separated: G,L,C,K,B,GC,N,A (default: all)
+  --only: string # Case groups to run, comma separated: G,L,C,K,B,GC,N,R,A (default: all)
   --bench: int = 0 # T1: pushes to two branches in parallel (0: skip)
 ] {
   let root = $env.FILE_PWD | path dirname
@@ -152,15 +153,15 @@ def main [
   for m in [$pub $vlt] {
     print $"  ($m | path basename): (^git -C $m for-each-ref '--format=%(refname:short)' | lines | str join ', ')"
   }
-  "user\towners\nalice\t@platform-team\ncarol\t@core-team\nbob\t@vault-team\n" | save --force ($state | path join users.tsv)
+  "user\towners\nalice\t@platform-team\ncarol\t@core-team\nbob\t@vault-team\ndave\t@platform-team,@core-team\nvic\t@vault-team\n" | save --force ($state | path join users.tsv)
   let auth = $work | path join auth.txt
-  "alice /public.git\ncarol /public.git\nbob /vault.git\n" | save $auth
+  "alice /public.git\ncarol /public.git\nbob /vault.git\ndave /public.git\nvic /vault.git\n" | save $auth
 
   let job = job spawn { try { ^git-http $mirrors $port --auth $auth o+e> ($work | path join git-http.log) } }
   let base = $"127.0.0.1:($port)"
   let res = try {
     wait-for $"http://bob:x@($base)/vault.git"
-    let groups = if $only == null { [G L C K B GC N A] } else { $only | split row "," | str trim }
+    let groups = if $only == null { [G L C K B GC N R A] } else { $only | split row "," | str trim }
     cases $work $base $mono $state $pub $vlt $loop $groups $bench
   } catch {|e|
     stop $job $work
@@ -203,7 +204,8 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   if B in $groups { $results = $results | append (branch-cases $work $mono $state $pub $vlt $clone $rd) }
   if GC in $groups { $results = $results | append (gc-case $work $base $mono $state $pub $vlt) }
   if N in $groups { $results = $results | append (notify-case $mono $state $pub $vlt $cc $rd) }
-  if A in $groups { $results = $results | append (final-cases $mono $state $pub $vlt $clone $cc $rd) }
+  if R in $groups { $results = $results | append (review-cases $work $base $mono $state $pub $vlt $clone $cc $rd) }
+  if A in $groups { $results = $results | append (final-cases $mono $state $pub $vlt $clone $cc $rd ("R" in $groups)) }
   $results
 }
 
@@ -668,7 +670,234 @@ def notify-case [mono: path, state: path, pub: path, vlt: path, cc: path, rd: pa
   [{id: "N1 hidden breakage", result: (verdict ($carol_ok and $notified and $broken and $mirror_ok and $fixed))}]
 }
 
-def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path] {
+# Review refs of a repo (topics and approvals).
+def review-refs [repo: path] {
+  ^git -C $repo for-each-ref '--format=%(refname)' refs/review/ refs/review-approvals/ | lines
+}
+
+# The creator record of a topic in the mirror state, or "".
+def creator-of [state: path, audience: string, topic: string] {
+  let enc = {|n| $n | str replace --all "%" "%25" | str replace --all "/" "%2F" }
+  let f = $state | path join review (do $enc $audience) (do $enc $topic)
+  ^readlink $f | complete | get stdout | str trim
+}
+
+def approval-ref [topic: string, user: string] {
+  $"($topic | str replace 'refs/review/' 'refs/review-approvals/')/($user)"
+}
+
+# Fetch the tip of a topic in `dir` and push it as the approval of `user`.
+def approve [dir: path, url: string, topic: string, user: string] {
+  ^git -C $dir fetch -q $url $topic
+  let r = ^git -C $dir push $url $"FETCH_HEAD:(approval-ref $topic $user)" | complete
+  print $"  approve by ($user): exit ($r.exit_code)"
+  print-lines "  approve: " ($r.stderr | lines | where ($it =~ 'mirror:|rejected') | str join "\n")
+  $r
+}
+
+# Merge a topic: `git push -o review=merge <url> :<topic>`.
+def merge-topic [dir: path, url: string, topic: string] {
+  let t0 = date now
+  let r = ^git -C $dir push -o review=merge $url $":($topic)" | complete
+  let ms = ((date now) - $t0) / 1ms | math round
+  print $"  merge: exit ($r.exit_code) in ($ms) ms"
+  print-lines "  merge: " ($r.stderr | lines | where ($it =~ 'mirror:|upstream:|rejected|->') | str join "\n")
+  $r
+}
+
+def last-ci [state: path] {
+  let f = $state | path join review ci.tsv
+  if ($f | path exists) { open --raw $f | lines | last | split row "\t" | last } else { "" }
+}
+
+# RV1-RV12 (group R, docs/secret-layers.md §10, option a2): review topics
+# on the audience mirror, approvals by owners, the merge through the
+# push-back with trusted CI, and the isolation of review refs. Users: alice
+# (@platform-team), dave (@platform-team, @core-team) and carol
+# (@core-team) on the public mirror; bob and vic (@vault-team) on vault.
+def review-cases [work: path, base: string, mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path] {
+  let alice = $"http://alice:x@($base)/public.git"
+  let dave = $"http://dave:x@($base)/public.git"
+  let bob = $"http://bob:x@($base)/vault.git"
+  let vic = $"http://vic:x@($base)/vault.git"
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let t1 = "refs/review/layer/platform/main/r1"
+  let dd = $work | path join dave
+  ^git clone -q -b layer/platform/main $dave $dd
+  mut results = []
+
+  title "RV1 alice pushes a review topic: the mirror stores it, nothing goes upstream"
+  cd $clone
+  ^git switch -q layer/platform/main
+  ^git pull -q --ff-only
+  let up = git-out -C $mono rev-parse main
+  let lref = git-out -C $pub rev-parse layer/platform/main
+  let vrefs = ^git -C $vlt for-each-ref | complete | get stdout
+  write platform/review.txt 'r1'
+  let r = push $t1 "platform: review r1"
+  let tip = git-out rev-parse HEAD
+  let stored = (git-out -C $pub rev-parse $t1) == $tip
+  let same = (git-out -C $mono rev-parse main) == $up and (git-out -C $pub rev-parse layer/platform/main) == $lref and (^git -C $vlt for-each-ref | complete | get stdout) == $vrefs
+  let who = creator-of $state public $t1
+  print $"  stored: ($stored); upstream, layer ref and vault mirror unchanged: ($same); creator record: ($who)"
+  $results = $results | append {id: "RV1 topic stored", result: (verdict ($r.exit_code == 0 and $stored and $same and $who == alice))}
+
+  title "RV2 alice pushes a topic for a layer that her audience cannot read"
+  let r = ^git push origin HEAD:refs/review/layer/vault/main/r2 | complete
+  print-lines "  " ($r.stderr | lines | where ($it =~ 'mirror:') | str join "\n")
+  let ok = $r.exit_code != 0 and ($r.stderr =~ "not a review ref of this mirror") and (review-refs $pub | where ($it =~ vault) | is-empty)
+  $results = $results | append {id: "RV2 wrong layer", result: (verdict $ok)}
+
+  title "RV3 alice pushes a topic that does not descend from the layer ref"
+  ^git switch -q -c r3 HEAD~2
+  write platform/r3.txt 'r3'
+  let r = push refs/review/layer/platform/main/r3 "platform: r3 old base"
+  ^git switch -q layer/platform/main
+  ^git branch -qD r3
+  let ok = $r.exit_code != 0 and ($r.out =~ "must descend") and (review-refs $pub | where ($it =~ '/r3$') | is-empty) and (creator-of $state public refs/review/layer/platform/main/r3) == ""
+  $results = $results | append {id: "RV3 not a descendant", result: (verdict $ok)}
+
+  title "RV4 dave moves and deletes alice's topic"
+  cd $dd
+  ^git fetch -q origin $t1
+  ^git switch -q --detach FETCH_HEAD
+  write platform/review.txt 'dave'
+  let r1 = push $t1 "platform: dave moves r1"
+  let r2 = ^git push origin $":($t1)" | complete
+  print-lines "  delete: " ($r2.stderr | lines | where ($it =~ 'mirror:') | str join "\n")
+  ^git switch -q layer/platform/main
+  let ok = $r1.exit_code != 0 and ($r1.out =~ "only the user who created") and $r2.exit_code != 0 and ($r2.stderr =~ "only the user who created") and (git-out -C $pub rev-parse $t1) == $tip
+  $results = $results | append {id: "RV4 other user moves", result: (verdict $ok)}
+
+  title "RV5 approvals by a non-owner, under another name, and by the author"
+  let c1 = approve $cc $"http://carol:x@($base)/public.git" $t1 carol
+  let c2 = approve $cc $"http://carol:x@($base)/public.git" $t1 dave
+  let c3 = approve $clone $alice $t1 alice
+  let ok = $c1.exit_code != 0 and ($c1.stderr =~ "only an owner of layer platform") and $c2.exit_code != 0 and ($c2.stderr =~ "your own user name") and $c3.exit_code != 0 and ($c3.stderr =~ "author of a topic cannot approve") and (review-refs $pub | where ($it starts-with refs/review-approvals/) | is-empty)
+  $results = $results | append {id: "RV5 non-owner approval", result: (verdict $ok)}
+
+  title "RV6 dave (owner) approves; a new push to the topic drops the approval"
+  let a1 = approve $dd $dave $t1 dave
+  let at_tip = (git-out -C $pub rev-parse (approval-ref $t1 dave)) == $tip
+  cd $clone
+  write platform/review.txt 'r1 v2'
+  let r = push $t1 "platform: review r1 v2"
+  let tip = git-out rev-parse HEAD
+  let gone = review-refs $pub | where ($it starts-with refs/review-approvals/) | is-empty
+  let list = ^nu $script review list --state $state --audience public | complete
+  print $list.stdout
+  print $"  approval at the tip: ($at_tip); approval gone after the new push: ($gone)"
+  $results = $results | append {id: "RV6 approval invalidated", result: (verdict ($a1.exit_code == 0 and $at_tip and $r.exit_code == 0 and $gone and $list.exit_code == 0))}
+
+  title "RV7 alice merges without an approval"
+  let m = merge-topic $clone $alice $t1
+  let ok = $m.exit_code != 0 and ($m.stderr =~ "no approval by an owner") and (git-out -C $mono rev-parse main) == $up and (git-out -C $pub rev-parse $t1) == $tip
+  $results = $results | append {id: "RV7 merge, no approval", result: (verdict $ok)}
+
+  title "RV8 dave approves the new tip; alice merges: trusted CI passes, the push-back lands (M1)"
+  let a2 = approve $dd $dave $t1 dave
+  let m = merge-topic $clone $alice $t1
+  let subjects = ^git -C $mono log --format=%s -n 2 main | lines
+  let landed = $subjects == ["platform: review r1 v2" "platform: review r1"]
+  let no_rewrite = (git-out -C $pub rev-parse layer/platform/main) == $tip
+  let vault_has = (git-out -C $vlt show layer/platform/main:platform/review.txt) == "r1 v2"
+  let tips = tips-ok $state [$pub $vlt]
+  let cleaned = (review-refs $pub | is-empty) and (creator-of $state public $t1) == ""
+  let ci = last-ci $state
+  print $"  landed: ($landed); public ref = alice's commit: ($no_rewrite); vault mirror has it: ($vault_has); tips ok: ($tips); topic and approval gone: ($cleaned); CI: ($ci)"
+  let ok = $a2.exit_code == 0 and $m.exit_code == 0 and $landed and $no_rewrite and $vault_has and $tips and $cleaned and $ci == pass and not (lock-left $state)
+  $results = $results | append {id: "RV8 merge, CI pass, M1", result: (verdict $ok)}
+
+  title "RV9 a topic that edits sealed core/LICENSE: approved, merge refused by trusted CI"
+  let t9 = "refs/review/layer/platform/main/r9"
+  ^git fetch -q origin
+  ^git reset -q --hard origin/layer/platform/main
+  write core/LICENSE 'license by alice r9'
+  let r = push --no-verify $t9 "platform: r9 edit sealed"
+  let a9 = approve $dd $dave $t9 dave
+  let up = git-out -C $mono rev-parse main
+  let m = merge-topic $clone $alice $t9
+  let refused = $m.exit_code != 0 and ($m.stderr =~ "trusted CI failed") and ($m.stderr =~ "E10") and not ($m.stderr =~ "upstream:")
+  let same = (git-out -C $mono rev-parse main) == $up and (git-out -C $pub rev-parse $t9) == (git-out rev-parse HEAD)
+  let ci = last-ci $state
+  let d = ^git push origin $":($t9)" | complete
+  let cleaned = (review-refs $pub | is-empty) and (creator-of $state public $t9) == ""
+  ^git reset -q --hard origin/layer/platform/main
+  print $"  refused by CI: ($refused); nothing pushed: ($same); CI: ($ci); alice deletes the topic: exit ($d.exit_code), refs and record gone: ($cleaned)"
+  let ok = $r.exit_code == 0 and $a9.exit_code == 0 and $refused and $same and ($ci starts-with fail) and $d.exit_code == 0 and $cleaned
+  $results = $results | append {id: "RV9 merge, CI fails", result: (verdict $ok)}
+
+  title "RV10 carol's core topic breaks only the hidden vault layer: bob cannot see it, CI passes, vault owners get a record"
+  let vault_id = {LAYER_READERS: "@vault-team", LAYER_OWNERS: "@vault-team"}
+  cd $rd
+  ^git pull -q --ff-only
+  write core/r10.txt 'r10'
+  let blob = git-out hash-object core/r10.txt
+  mkdir vault/.layer/tree/core
+  write vault/.layer/tree/core/r10.txt 'vault r10'
+  $"(open --raw vault/.layer/contrib.toml | str trim)\n\n[[override]]\npath = \"core/r10.txt\"\nfrom = \"core\"\nbase = \"($blob)\"\n" | save --force vault/.layer/contrib.toml
+  ^git add -A
+  ^git commit -qm "vault: override core/r10.txt"
+  let r0 = with-env $vault_id { ^git push -q origin HEAD:main | complete }
+  let t10 = "refs/review/layer/core/main/r10"
+  cd $cc
+  ^git pull -q --ff-only
+  ^git rm -q core/r10.txt
+  let r = push $t10 "core: drop r10"
+  let br = $work | path join bob-r
+  ^git clone -q -b layer/vault/main $bob $br
+  let bob_sees = ^git -C $br ls-remote $bob 'refs/review/*' | str trim
+  let ba = ^git -C $br push $bob $"HEAD:(approval-ref $t10 bob)" | complete
+  print-lines "  bob approves in vault.git: " ($ba.stderr | lines | where ($it =~ 'mirror:') | str join "\n")
+  let a10 = approve $dd $dave $t10 dave
+  let before = notify-records $mono "@vault-team" | length
+  let notify_file = $state | path join review ci-notify.tsv
+  let ci_before = if ($notify_file | path exists) { open --raw $notify_file | lines | length } else { 0 }
+  let m = merge-topic $cc $"http://carol:x@($base)/public.git" $t10
+  let named = $m.stderr =~ 'vault|hidden|E4|W2'
+  let landed = (git-out -C $mono log -1 --format=%s main) == "core: drop r10"
+  let ci_rec = if ($notify_file | path exists) { open --raw $notify_file | lines | skip $ci_before } else { [] }
+  let up_rec = notify-records $mono "@vault-team" | skip $before
+  let tips = tips-ok $state [$pub $vlt]
+  print $"  reader setup: exit ($r0.exit_code); bob sees review refs: ($bob_sees | is-not-empty); bob's approval refused: ($ba.exit_code != 0)"
+  print $"  merge output names the hidden layer: ($named); landed: ($landed); CI: (last-ci $state); CI notify records: ($ci_rec | length); upstream notify records: ($up_rec | length); tips ok: ($tips)"
+  let hidden_ok = ($ci_rec | is-not-empty) and ($ci_rec | all {|l| ($l | split row "\t" | get 5) == vault }) and ($up_rec | is-not-empty)
+  let ok = $r0.exit_code == 0 and $r.exit_code == 0 and ($bob_sees | is-empty) and $ba.exit_code != 0 and $a10.exit_code == 0 and $m.exit_code == 0 and not $named and $landed and (last-ci $state) == pass and $hidden_ok and $tips
+  $results = $results | append {id: "RV10 hidden layer", result: (verdict $ok)}
+  # The reader puts the file back: the vault view is whole again.
+  cd $rd
+  ^git pull -q --ff-only
+  write core/r10.txt 'r10'
+  ^git add -A
+  ^git commit -qm "core: r10 back"
+  let fix = with-env $vault_id { ^git push -q origin HEAD:main | complete }
+  if $fix.exit_code != 0 { error make {msg: "RV10: cannot restore core/r10.txt"} }
+
+  title "RV11 bob pushes a vault topic, vic approves it (left open for A1)"
+  let t11 = "refs/review/layer/vault/main/r11"
+  cd $br
+  ^git pull -q --ff-only
+  write vault/keys.txt 'r11 keys'
+  let r = push $t11 "vault: r11"
+  let a11 = approve $br $vic $t11 vic
+  let ok = $r.exit_code == 0 and $a11.exit_code == 0 and (review-refs $vlt | length) == 2
+  $results = $results | append {id: "RV11 vault topic", result: (verdict $ok)}
+
+  title "RV12 review refs stay in their own mirror: not upstream, not in the builder, not in the other audience"
+  let up_refs = review-refs $mono
+  let b_refs = review-refs ($state | path join builder.git)
+  let pub_refs = review-refs $pub
+  let vlt_refs = review-refs $vlt
+  print $"  upstream: ($up_refs | length); builder: ($b_refs | length); public: ($pub_refs | str join ', '); vault: ($vlt_refs | str join ', ')"
+  let ok = ($up_refs | is-empty) and ($b_refs | is-empty) and ($pub_refs | where ($it =~ 'layer/vault/') | is-empty) and ($vlt_refs | all {|r| $r =~ 'layer/vault/main/r11' })
+  $results = $results | append {id: "RV12 isolation", result: (verdict $ok)}
+  # The deleted topic r9 leaves readable, unreachable objects; gc removes
+  # them, so later store checks stay strict.
+  ^nu $script gc --state $state | ignore
+  $results
+}
+
+def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path, reviewed: bool] {
   mut results = []
   title "G1' again: whole stores after all pushes"
   let h = hidden $mono
@@ -693,12 +922,19 @@ def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc:
 
   title "A1 revocation: the vault audience loses @vault-team"
   let script = $env.FILE_PWD | path join audience-mirror.nu
+  # RV11 left a vault topic and its approval: they go with the layer.
+  let rv = review-refs $vlt
   ^nu $script build vault --readers "" --upstream $mono --state $state --out $vlt | ignore
   let refs = ^git -C $vlt for-each-ref '--format=%(refname:short)' | lines
   let s = store $vlt $h
+  let left = review-refs $vlt
+  let records = $state | path join review vault
+  let rec_left = ($records | path exists) and (ls -a $records | is-not-empty)
   print $"  vault.git refs: ($refs | str join ', ')"
+  print $"  review refs before: ($rv | length), after: ($left | length); creator records left: ($rec_left)"
   print ($s | table --width 160)
-  $results = $results | append {id: "A1 revocation", result: (verdict ((clean $s) and not ("layer/vault/main" in $refs)))}
+  let rok = ($left | is-empty) and not $rec_left and (not $reviewed or ($rv | length) >= 2)
+  $results = $results | append {id: "A1 revocation", result: (verdict ((clean $s) and not ("layer/vault/main" in $refs) and $rok))}
 
   title "A2 a push to main closes a layer: its refs on release/a2 go in the same push"
   let product = {LAYER_READERS: "@product-team", LAYER_OWNERS: "@product-team"}

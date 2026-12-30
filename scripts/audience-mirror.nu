@@ -11,6 +11,14 @@
 # branch with `josh-filter --reverse` (the mirror's pre-receive hook,
 # `push-back`).
 #
+# Review refs (docs/secret-layers.md §10, option a2), in one mirror only:
+#   refs/review/layer/<layer id>/<branch>/<topic>   a topic; its creator
+#     (REMOTE_USER) alone moves or deletes it. No push-back, no refresh.
+#   refs/review-approvals/layer/<layer id>/<branch>/<topic>/<user>  an
+#     approval by an owner of the layer, valid at the commit it names.
+#   `git push -o review=merge origin :<topic>` merges the topic: approval
+#     check, push-back with trusted CI (`layer hook ci`), refresh, delete.
+#
 # State directory (trusted, never served), one per upstream:
 #   builder.git   copy of the mirrored upstream branches, the josh cache,
 #                 and `refs/filtered/<layer id>/heads/<branch>`
@@ -30,6 +38,9 @@
 #                 with one file per waiting request (`request-refresh`)
 #   inflight/     mirror refs whose push-back is between the upstream push
 #                 and the ref update of its receive-pack: refresh skips them
+#   review/       `<audience>/<topic ref>`: symlink to the topic creator;
+#                 `ci.tsv` (trusted CI runs) and `ci-notify.tsv` (errors in
+#                 hidden layers, spec §8 rule 10)
 #
 # Tools on PATH: git, josh-filter (mise), layer (`mise run release`).
 
@@ -45,6 +56,9 @@ const LOCK_TIMEOUT = 600
 # An inflight marker older than this (seconds) is ignored: its push died
 # between the hook and the ref update. Env AUDIENCE_MIRROR_INFLIGHT_TIMEOUT.
 const INFLIGHT_TIMEOUT = 120
+const REVIEW = "refs/review/"
+const APPROVALS = "refs/review-approvals/"
+const MERGE_OPTION = "review=merge"
 
 def builder [state: path] { $state | path join builder.git }
 
@@ -636,10 +650,15 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
       print -e $"mirror: refresh: ($failed | length) ref\(s\) of ($a.name) changed by a push meanwhile; left as is"
     }
   }
+  # Review refs of a layer ref of this branch that the mirror no longer has
+  # go before the gc, else they keep its objects (§10.5 rule 2).
+  let have = mirror-refs $a.mirror | get ref
+  let stale = review-refs $a.mirror | where {|r| $r.lref not-in $have and (ref-branch $r.lref $known) == $branch }
+  review-drop $state $a.name $a.mirror $stale
   # A ref of a deleted branch needs no gc: its objects were readable. A
   # gone ref of a branch that stays (a layer left the allowlist) does: its
   # objects must leave the store too.
-  if $exists and ($gone | is-not-empty) {
+  if $exists and (($gone | is-not-empty) or ($stale | is-not-empty)) {
     ^git -C $a.mirror reflog expire --expire=now --all
     ^git -C $a.mirror gc -q --prune=now
   }
@@ -720,8 +739,10 @@ def "main build" [
     ^git init -q --bare $out
     touch ($out | path join $MARK)
   }
+  # `git push -o review=merge` (review refs) needs push options.
+  ^git -C $out config receive.advertisePushOptions true
   let script = $env.CURRENT_FILE
-  for h in [[name, cmd]; [pre-receive $"pre-receive '($state)' '($audience)'"] [post-receive $"mirror-post-receive '($state)'"]] {
+  for h in [[name, cmd]; [pre-receive $"pre-receive '($state)' '($audience)'"] [post-receive $"mirror-post-receive '($state)' '($audience)'"]] {
     $"#!/bin/sh\nexec '($nu.current-exe)' --stdin '($script)' ($h.cmd)\n" | save --force ($out | path join hooks $h.name)
     chmod +x ($out | path join hooks $h.name)
   }
@@ -808,21 +829,31 @@ def "main post-receive" [state: path] {
 # their inflight markers and refresh the upstream branch of each (the
 # branch from the marker; without one, the branch that ends the ref; else
 # all branches). The client waits for it, so all mirrors have the commit
-# when its push returns (M1).
-def "main mirror-post-receive" [state: path] {
+# when its push returns (M1). A review ref needs no refresh, except a
+# merged topic (its inflight marker). Then a deleted topic loses its
+# approvals and its creator record, and a moved topic its approvals of
+# other commits.
+def "main mirror-post-receive" [state: path, audience?: string] {
   let input = $in
   if ($env.LAYER_MIRROR_REFRESH? | is-not-empty) { return }
   let mirror = $env.PWD
   hide-env --ignore-errors ...$QUARANTINE
-  let refs = $input | lines | where ($it | is-not-empty) | each { split row " " | get 2 }
-  let marked = $refs | each {|r| {ref: $r, branch: (inflight-branch $state $mirror $r)} }
-  for r in $refs { inflight-remove $state $mirror $r }
-  let known = if ($marked | any {|m| $m.branch == null }) { upstream-branches (config $state) } else { [] }
-  let bs = $marked | each {|m| if $m.branch != null { $m.branch } else { ref-branch $m.ref $known | default "" } }
-  if ($bs | any {|br| $br == "" }) {
-    request-refresh $state
-  } else {
-    for br in ($bs | uniq) { request-refresh $state $br }
+  let cmds = $input | lines | where ($it | is-not-empty) | each { split row " " } | each {|p| {new: $p.1, ref: $p.2} }
+  let marked = $cmds | each {|c| {ref: $c.ref, branch: (inflight-branch $state $mirror $c.ref)} }
+  for c in $cmds { inflight-remove $state $mirror $c.ref }
+  let marked = $marked | where {|m| $m.branch != null or not (is-review $m.ref) }
+  if ($marked | is-not-empty) {
+    let known = if ($marked | any {|m| $m.branch == null }) { upstream-branches (config $state) } else { [] }
+    let bs = $marked | each {|m| if $m.branch != null { $m.branch } else { ref-branch $m.ref $known | default "" } }
+    if ($bs | any {|br| $br == "" }) {
+      request-refresh $state
+    } else {
+      for br in ($bs | uniq) { request-refresh $state $br }
+    }
+  }
+  for c in ($cmds | where ($it.ref | str starts-with $REVIEW)) {
+    review-drop $state $audience $mirror (approvals $mirror $c.ref | where oid != $c.new)
+    if $c.new == $ZERO and $audience != null { rm -f (creator-file $state $audience $c.ref) }
   }
 }
 
@@ -837,18 +868,28 @@ def "main pre-receive" [state: path, audience: string] {
   hide-env --ignore-errors ...$QUARANTINE
   # The mirror's own auth: git-http (or the host) sets REMOTE_USER.
   let user = $env.REMOTE_USER? | default ""
+  let n = $env.GIT_PUSH_OPTION_COUNT? | default "0" | into int
+  let opts = if $n == 0 { [] } else { 0..($n - 1) | each {|i| $env | get -o $"GIT_PUSH_OPTION_($i)" | default "" } }
   let cmds = $input | lines | where ($it | is-not-empty) | each { split row " " }
   mut errors = []
   mut refresh = []
+  mut claims = []
   for p in $cmds {
-    let r = push-back $state $audience $mirror $user $quarantine $p.0 $p.1 $p.2
+    let r = if (is-review $p.2) {
+      review-cmd $state $audience $mirror $user $quarantine $opts $p.0 $p.1 $p.2
+    } else {
+      push-back $state $audience $mirror $user $quarantine $p.0 $p.1 $p.2
+    }
     $errors = $errors ++ $r.errors
     if $r.refresh { $refresh = $refresh | append $r.branch }
+    if ($r.claim? | is-not-empty) { $claims = $claims | append $r.claim }
   }
   for e in $errors { print -e $"mirror: ($e)" }
   if ($errors | is-not-empty) {
     # Git sets no ref and runs no post-receive. A ref of this push that
-    # reached the upstream comes from the refresh of its branch.
+    # reached the upstream comes from the refresh of its branch. A topic
+    # that this push created does not exist: its creator record goes.
+    for c in $claims { rm -f $c }
     for p in $cmds { inflight-remove $state $mirror $p.2 }
     for br in ($refresh | uniq) { request-refresh $state $br }
     exit 1
@@ -883,7 +924,11 @@ def upstream-branches [cfg: record] {
 # holds the lock of its branch only, and works on private builder refs
 # (`refs/pushback/<branch>/`). The refresh runs later, outside the lock
 # (`mirror-post-receive`).
-def push-back [state: path, audience: string, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string] {
+#
+# A review merge passes `--mark` (the topic ref: the ref that this push's
+# receive-pack sets, so the inflight marker and the post-receive refresh
+# go with it) and `--ci` (trusted CI on the upstream candidate).
+def push-back [state: path, audience: string, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string, --mark: string, --ci: closure] {
   if $new == $ZERO {
     return {errors: [$"($ref): delete refused: a mirror ref cannot delete an upstream branch, which holds other layers too"], refresh: false}
   }
@@ -911,7 +956,7 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
     let tw = date now
     let r = with-lock (branch-lock $state $c.branch) {
       let t0 = date now
-      let r = push-back-branch $state $cfg $a $mirror $user $old $new $ref $c.branch $c.id [{stage: copy, t: $tc} {stage: wait, t: $tw}]
+      let r = push-back-branch $state $cfg $a $mirror $user $old $new $ref ($mark | default $ref) $ci $c.branch $c.id [{stage: copy, t: $tc} {stage: wait, t: $tw}]
       trace $state $c.branch $t0
       $r
     }
@@ -931,7 +976,9 @@ def not-a-layer-ref [ref: string] {
 # Idempotent, keyed by the pushed commit: if a killed push-back already
 # moved the upstream, the filtered tip is the pushed commit (or an
 # ancestor of a new push), and the push-back only refreshes the mirrors.
-def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: string, old: string, new: string, ref: string, branch: string, id: string, ts: list] {
+# `mark`: the ref of the inflight marker. `ci`: null, or a closure that
+# gets the upstream tip and the candidate and returns refusal messages.
+def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: string, old: string, new: string, ref: string, mark: string, ci: any, branch: string, id: string, ts: list] {
   let b = builder $state
   mut ts = $ts | append {stage: fetch, t: (date now)}
   let w = $"refs/pushback/(enc $branch)"
@@ -955,7 +1002,7 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
   let tip = git-out -C $b rev-parse $row.src
   if $tip == $new {
     print -e $"mirror: ($ref): the upstream already has this commit \(an earlier push-back stopped before the end\)"
-    inflight-add $state $mirror $ref $branch
+    inflight-add $state $mirror $mark $branch
     return {errors: [], refresh: false}
   }
   $ts = $ts | append {stage: check, t: (date now)}
@@ -971,6 +1018,7 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
   }
   ^git -C $b update-ref $row.src $new
   $ts = $ts | append {stage: reverse, t: (date now)}
+  let up_tip = git-out -C $b rev-parse $base
   let r = josh $state --reverse --check-roundtrip $row.filter $row.input --update $row.src
   # josh-filter prints "Roundtrip failed" and exits 0 when the reverse
   # does not map back to the pushed commit: a change outside the filter.
@@ -982,17 +1030,23 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
     }
     return {errors: [$"($ref): ($why)"], refresh: false}
   }
+  # The reverse filter wrote the upstream candidate to `base`.
+  if $ci != null {
+    $ts = $ts | append {stage: ci, t: (date now)}
+    let errs = do $ci $up_tip (git-out -C $b rev-parse $base)
+    if ($errs | is-not-empty) { return {errors: $errs, refresh: false} }
+  }
   let users = open ($state | path join users.tsv)
   let owners = $users | where user == $user | get owners.0? | default ""
   let env_id = {LAYER_READERS: $a.readers, LAYER_OWNERS: $owners, LAYER_MIRROR_PUSHBACK: "1"}
   # From here a refresh can see the new upstream tip: it must leave the
   # mirror ref to this push's receive-pack.
-  inflight-add $state $mirror $ref $branch
+  inflight-add $state $mirror $mark $branch
   $ts = $ts | append {stage: upstream, t: (date now)}
   let p = with-env $env_id { ^git -C $b push $cfg.upstream $"($base):refs/heads/($branch)" | complete }
   $p.stderr | lines | where ($it | str starts-with "remote:") | each { print -e ($in | str replace "remote: " "upstream: ") } | ignore
   if $p.exit_code != 0 {
-    inflight-remove $state $mirror $ref
+    inflight-remove $state $mirror $mark
     return {errors: [$"($ref): the upstream refused the push"], refresh: false}
   }
   timing-line $"push-back ($branch)" ($ts | append {stage: end, t: (date now)})
@@ -1000,6 +1054,225 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
   {errors: [], refresh: false}
 }
 
+def is-review [ref: string] { ($ref | str starts-with $REVIEW) or ($ref | str starts-with $APPROVALS) }
+
+# {lref, topic} of a topic ref `refs/review/layer/<id>/<branch>/<topic>`
+# (lref: the layer ref `refs/heads/layer/<id>/<branch>`), or null.
+def parse-topic [ref: string] {
+  if not ($ref | str starts-with $"($REVIEW)layer/") { return null }
+  let parts = $ref | str substring ($REVIEW | str length).. | split row "/"
+  let topic = $parts | last
+  if ($parts | length) < 4 or $topic !~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' { return null }
+  {lref: $"refs/heads/($parts | drop 1 | str join '/')", topic: $topic}
+}
+
+# {lref, topic, topic_ref, user} of an approval ref
+# `refs/review-approvals/layer/<id>/<branch>/<topic>/<user>`, or null.
+def parse-approval [ref: string] {
+  if not ($ref | str starts-with $"($APPROVALS)layer/") { return null }
+  let parts = $ref | str substring ($APPROVALS | str length).. | split row "/"
+  let topic_ref = $"($REVIEW)($parts | drop 1 | str join '/')"
+  let t = parse-topic $topic_ref
+  if ($parts | length) < 5 or $t == null { return null }
+  $t | insert topic_ref $topic_ref | insert user ($parts | last)
+}
+
+# Object ID of a ref, or null.
+def ref-oid [repo: path, ref: string] {
+  let r = ^git -C $repo rev-parse -q --verify $ref | complete
+  if $r.exit_code == 0 { $r.stdout | str trim } else { null }
+}
+
+# The approval refs of a topic as {ref, oid, user}.
+def approvals [mirror: path, topic: string] {
+  let prefix = $"($APPROVALS)($topic | str substring ($REVIEW | str length)..)/"
+  ^git -C $mirror for-each-ref '--format=%(refname) %(objectname)' $prefix | lines | parse "{ref} {oid}"
+  | where {|r| not ($r.ref | str substring ($prefix | str length).. | str contains "/") }
+  | insert user {|r| $r.ref | split row "/" | last }
+}
+
+# All review refs of a mirror as {ref, oid, lref}.
+def review-refs [mirror: path] {
+  ^git -C $mirror for-each-ref '--format=%(refname) %(objectname)' $REVIEW $APPROVALS | lines | parse "{ref} {oid}" | each {|r|
+    let p = if ($r.ref | str starts-with $REVIEW) { parse-topic $r.ref } else { parse-approval $r.ref }
+    $r | insert lref ($p.lref? | default "")
+  }
+}
+
+# Delete review refs ({ref, oid}) from a mirror, each only at its value;
+# a deleted topic loses its creator record.
+def review-drop [state: path, audience: any, mirror: path, refs: list] {
+  for r in $refs {
+    let d = ^git -C $mirror update-ref -d $r.ref $r.oid | complete
+    if $d.exit_code != 0 { print -e $"mirror: review: ($r.ref) not deleted: ($d.stderr | str trim)" }
+    if $audience != null and ($r.ref | str starts-with $REVIEW) { rm -f (creator-file $state $audience $r.ref) }
+  }
+}
+
+# The creator record of a topic: a symlink whose target is the user. The
+# state is trusted and never served, so no user can forge it; the commit
+# metadata of the topic could be forged.
+def creator-file [state: path, audience: string, topic: string] {
+  $state | path join review (enc $audience) (enc $topic)
+}
+
+def creator [state: path, audience: string, topic: string] { read-lock (creator-file $state $audience $topic) }
+
+# The owner names (E10) of a mirror user, as `users.tsv` maps them.
+def user-owners [state: path, user: string] {
+  open ($state | path join users.tsv) | where user == $user | get owners.0? | default ""
+}
+
+# Owner names of layer `id` at builder rev `rev`: the `owners` of its
+# LAYER.toml and of each layer whose directory holds it, up to the root
+# (as `Repo::resolved_owners`). From the builder, never from a pushed
+# commit.
+def layer-owners [state: path, id: string, rev: string] {
+  let parts = $id | split row "/"
+  let dirs = 1..($parts | length) | each {|i| $parts | first $i | str join "/" } | append "." | uniq
+  $dirs | each {|d|
+    let file = if $d == "." { "LAYER.toml" } else { $"($d)/LAYER.toml" }
+    let r = ^git -C (builder $state) show $"($rev):($file)" | complete
+    if $r.exit_code != 0 { [] } else { try { $r.stdout | from toml | get -o owners | default [] } catch { [] } }
+  } | flatten | uniq
+}
+
+# Does mirror user `user` own layer `id` on `branch` (upstream copy in the
+# builder)?
+def owns [state: path, user: string, id: string, branch: string] {
+  let need = layer-owners $state $id $"refs/heads/($branch)"
+  user-owners $state $user | split row -r '[,\s]+' | compact --empty | any {|o| $o in $need }
+}
+
+# {id, branch} of a layer ref, from the branches in the builder, or null.
+def layer-branch [state: path, lref: string] {
+  let br = ref-branch $lref (branches $state)
+  if $br == null { null } else { {id: (ref-id $lref $br), branch: $br} }
+}
+
+def refuse [ref: string, why: string] { {errors: [$"($ref): ($why)"], refresh: false} }
+
+def accept [] { {errors: [], refresh: false} }
+
+# One pushed review ref (topic or approval). It reads only the mirror and
+# the state: no upstream contact, except for a merge.
+def review-cmd [state: path, audience: string, mirror: path, user: string, quarantine: record, opts: list, old: string, new: string, ref: string] {
+  let a = config $state | get audiences | where name == $audience | first
+  if $user == "" { return (refuse $ref "a review ref needs an authenticated user") }
+  if ($ref | str starts-with $APPROVALS) { return (review-approve $state $a $mirror $user $new $ref) }
+  let t = parse-topic $ref
+  if $t == null { return (refuse $ref "not a review ref: use refs/review/layer/<layer id>/<branch>/<topic>; a topic has letters, digits, '.', '_' and '-'") }
+  let base = ref-oid $mirror $t.lref
+  if $base == null { return (refuse $ref "not a review ref of this mirror (the audience must read the layer on that branch)") }
+  let owner = creator $state $a.name $ref
+  if $new == $ZERO {
+    if $MERGE_OPTION in $opts { return (review-merge $state $a $mirror $user $quarantine $old $ref $t $owner) }
+    if $owner != $user { return (refuse $ref "only the user who created the topic can delete it") }
+    return (accept)
+  }
+  let exists = (ref-oid $mirror $ref) != null
+  if $exists and $owner != $user { return (refuse $ref "only the user who created the topic can move it") }
+  if not $exists and $owner != null and $owner != $user { return (refuse $ref "the topic name is in use; choose another") }
+  let d = with-env $quarantine { ^git -C $mirror merge-base --is-ancestor $base $new | complete }
+  if $d.exit_code != 0 { return (refuse $ref $"the topic must descend from ($t.lref | str replace 'refs/heads/' ''); fetch and rebase") }
+  if $exists or $owner == $user { return (accept) }
+  # Create the record atomically: of two pushes that create the topic, one
+  # wins here.
+  let file = creator-file $state $a.name $ref
+  mkdir ($file | path dirname)
+  if not (try-lock $file $user) and (creator $state $a.name $ref) != $user {
+    return (refuse $ref "the topic name is in use; choose another")
+  }
+  accept | insert claim $file
+}
+
+# An approval: only by the user that ends the ref, an owner of the layer
+# who is not the author, at the current tip of the topic. A user deletes
+# only an own approval.
+def review-approve [state: path, a: record, mirror: path, user: string, new: string, ref: string] {
+  let t = parse-approval $ref
+  if $t == null { return (refuse $ref "not an approval ref: use refs/review-approvals/layer/<layer id>/<branch>/<topic>/<user>") }
+  if $t.user != $user { return (refuse $ref "an approval ref must end with your own user name") }
+  if $new == $ZERO { return (accept) }
+  let tip = ref-oid $mirror $t.topic_ref
+  if $tip == null { return (refuse $ref "no such topic in this mirror") }
+  if (creator $state $a.name $t.topic_ref) == $user { return (refuse $ref "the author of a topic cannot approve it") }
+  if $new != $tip { return (refuse $ref "approve the current tip of the topic; fetch it again") }
+  let lb = layer-branch $state $t.lref
+  if $lb == null or not (owns $state $user $lb.id $lb.branch) {
+    return (refuse $ref $"only an owner of layer ($lb.id? | default '?') can approve")
+  }
+  accept
+}
+
+# Merge a topic (`git push -o review=merge origin :<topic>`), by its author
+# or an owner of the layer. It needs an approval at the topic tip by an
+# owner who is not the author. Then the push-back of the tip to the layer
+# ref, with the author's identity, and trusted CI on the upstream candidate
+# before the upstream push. Git deletes the topic; the post-receive
+# refreshes the branch (M1) and deletes the approvals.
+def review-merge [state: path, a: record, mirror: path, user: string, quarantine: record, old: string, ref: string, t: record, owner: any] {
+  if (ref-oid $mirror $ref) != $old { return (refuse $ref "the topic moved; fetch it again") }
+  if $owner == null { return (refuse $ref "the topic has no creator record") }
+  let lb = layer-branch $state $t.lref
+  if $lb == null { return (refuse $ref "the branch of the topic is not mirrored") }
+  if $user != $owner and not (owns $state $user $lb.id $lb.branch) {
+    return (refuse $ref $"only the author or an owner of layer ($lb.id) can merge")
+  }
+  let ok = approvals $mirror $ref | where {|p| $p.oid == $old and $p.user != $owner and (owns $state $p.user $lb.id $lb.branch) }
+  if ($ok | is-empty) {
+    return (refuse $ref $"no approval by an owner of layer ($lb.id) at commit ($old | str substring 0..11)")
+  }
+  let ci = {|up, cand| review-ci $state $a $ref $owner $up $cand }
+  let layer_old = ref-oid $mirror $t.lref | default $ZERO
+  push-back $state $a.name $mirror $owner $quarantine $layer_old $old $t.lref --mark $ref --ci $ci
+}
+
+# Trusted CI on the upstream candidate (§10): `layer hook ci` in the
+# builder with the author's identity. Errors that the candidate adds in a
+# layer that the audience cannot read do not fail it; they go to
+# `review/ci-notify.tsv` (spec §8 rule 10). Each run adds a line to
+# `review/ci.tsv`. The output drops the commit column: it holds upstream
+# commit IDs. Returns the refusal messages.
+def review-ci [state: path, a: record, topic: string, author: string, up: string, cand: string] {
+  let dir = $state | path join review
+  mkdir $dir
+  let r = ^layer --repo (builder $state) hook ci --base $up --head $cand --author-readers $a.readers --author-owners (user-owners $state $author) --notify-out ($dir | path join ci-notify.tsv) | complete
+  let result = if $r.exit_code == 0 { "pass" } else { $"fail \(exit ($r.exit_code)\)" }
+  let at = date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ"
+  $"($at)\t($a.name)\t($topic)\t($author)\t($cand)\t($result)\n" | save --append ($dir | path join ci.tsv)
+  if $r.exit_code == 0 { return [] }
+  let out = $r.stdout | lines | where ($it | is-not-empty) | each {|l|
+    let c = $l | split row "\t"
+    if ($c | length) == 5 { $c | drop nth 3 | str join "\t" } else { $l }
+  }
+  [$"($topic): trusted CI failed; nothing was pushed"] ++ ($out | each {|l| $"ci: ($l)" })
+}
+
+# The review topics of one audience mirror: creator, tip, approvals at the
+# tip (valid) and at other commits (stale), and the last trusted CI result.
+def "main review list" [
+  --state: path # State directory
+  --audience: string # Audience name
+] {
+  let state = $state | path expand
+  let a = config $state | get audiences | where name == $audience | first
+  let log = $state | path join review ci.tsv
+  let ci = if ($log | path exists) { open --raw $log | lines | split column "\t" time audience topic author head result } else { [] }
+  ^git -C $a.mirror for-each-ref '--format=%(refname) %(objectname)' $REVIEW | lines | parse "{ref} {oid}" | each {|t|
+    let ps = approvals $a.mirror $t.ref
+    let last = $ci | where audience == $a.name and topic == $t.ref | last 1
+    {
+      topic: ($t.ref | str substring ($REVIEW | str length)..)
+      creator: (creator $state $a.name $t.ref)
+      tip: ($t.oid | str substring 0..11)
+      approved_by: ($ps | where oid == $t.oid | get user)
+      stale: ($ps | where oid != $t.oid | get user)
+      ci: ($last | get -o 0.result)
+    }
+  }
+}
+
 def main [] {
-  print "usage: nu scripts/audience-mirror.nu build|refresh|gc --help"
+  print "usage: nu scripts/audience-mirror.nu build|refresh|gc|review list --help"
 }
