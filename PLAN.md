@@ -273,7 +273,8 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
   - One PostgreSQL instance with no replication, no backup and no TLS.
     Production needs a managed or replicated PostgreSQL with backups,
     point-in-time recovery and `sslmode=verify-full`. A failover can
-    take longer than the 10 s retry budget (§5 question 11).
+    take longer than the 10 s retry budget (§5 question 11: deferred
+    until jj-server has production users).
   - Test size: one kind node, a repo of 2,117 files, 2 writing clients,
     about 11k database rows (SQLite mode: a 1.4 MB file). SeaweedFS
     keeps its data in an `emptyDir`.
@@ -283,28 +284,50 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
 ## 5. Open questions
 
 1. ~~Model A or model B?~~ Answered: both, A first (§2, spec §4.1).
-2. Remap: partly answered. Remap works as an opt-in per client in Josh
-   and jj (spec §4.6). Real paths stay the default. Open: is remap the
-   better default? A Phase 1 plain Git checkout cannot remap.
-3. Secret layers: partly answered. The design and prototype are done
+2. ~~Remap~~ Decided 2026-12-30: real paths stay the default. Remap
+   stays an opt-in per client in Josh and jj (spec §4.6). Reason: a
+   Phase 1 checkout and a tree clone cannot remap, and `jj layer-enter`
+   refuses in a remapped view.
+3. Secret layers: mostly decided. The design and prototype are done
    (`docs/secret-layers.md`). Decided 2026-12-28: hide file names and
    the existence of a secret layer, with one mirror per audience (the
    built design). Reason: content-only hiding (option c) needs read
    ACLs on a server, and no such server exists. The gate stays
-   documented as the alternative. Open: refuse or accept a public push
-   that breaks a hidden layer; close the host to restricted users; the
-   commit message leak (§9 questions 2-4 there).
+   documented as the alternative. Decided 2026-12-30 (§9 questions 2-4
+   there):
+   - A public push that breaks a hidden layer is accepted. The owners
+     of the hidden layer get a notice (being built). Reason: a refusal
+     tells the pusher that a hidden layer depends on the path, and W1
+     already accepts a public change to a file that S overrides.
+   - The monorepo upstream is closed to restricted users. It is a
+     self-hosted bare repo with a pre-receive hook, not GitHub. Reason:
+     the mirror push-back gives `LAYER_READERS` to a local `git push` as
+     environment variables, and only a local transport takes them to
+     the upstream hook. Restricted users lose host pull requests and CI
+     statuses.
+   - The commit message leak is accepted, with the message rule and a
+     pre-commit and pre-receive warning (being built). Reason: a split
+     commit breaks atomicity. The author and the date leak too.
+   Open: a review path for the pushes of restricted users.
 4. ~~Target scale~~ Decided 2026-12-28: like the 1M test repo, about
    1M files, views of about 400k files, a few agents. Reason: at this
    scale the current work is enough, so Phase 4 needs no VFS (stage 3
    of `docs/phase4.md` §3 is not triggered).
-5. Git compatibility: partly answered. Phases 1-2 work with plain `git`
-   and any host. `layer hook ci` covers hosts without a pre-receive hook
-   (GitHub). jj stays an optional client. Open: must plain Git stay the
-   main path?
-6. Developer machines: partly answered. Layer workspaces may live
-   anywhere: `jj layer-add` sets the watchman root (`docs/phase4.md` §4).
-   Open: may a machine run a daemon (watchman, a VFS)? Windows in scope?
+5. ~~Git compatibility~~ Decided 2026-12-30: plain Git stays the main
+   path. jj stays an optional client. Reason: questions 14 and 10 force
+   it. Plain Git users work in Josh clones (question 14), and jj-server
+   credentials go only to principals who may read every layer
+   (question 10). Phases 1-2 work with plain `git` and any host.
+   `layer hook ci` covers hosts without a pre-receive hook (GitHub),
+   but not for secret layers: S3 does not run in CI (spec §8 rule 8),
+   and `hook ci` prints hidden layers and paths with no redaction. So
+   the upstream of a repo with secret layers must be self-hosted
+   (question 3).
+6. ~~Developer machines~~ Decided 2026-12-30: a file-watch daemon
+   (fsmonitor, watchman) is allowed, not required. No VFS (question 4).
+   Windows is out of scope. Reason: `jj-layer` uses `std::os::unix`, and
+   CI runs on Ubuntu. Layer workspaces may live anywhere: `jj layer-add`
+   sets the watchman root (`docs/phase4.md` §4).
 7. ~~`jj layer-log -- .` in a remapped workspace~~ Answered (decided
    2026-12-28): the view root is the whole view in each command that
    takes view paths (spec §4.6 rule 7, `docs/jj.md` §5 item 8).
@@ -330,9 +353,15 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     Tested 2026-12-28 in kind: TokenReview, allowlist, break-glass token, TLS proxy (`docs/s3.md` §8, "TokenReview and TLS").
 11. ~~High availability~~ Answered (decided 2026-12-28): jj-server on
     PostgreSQL with 2+ replicas; tested in kind with 0 failed client
-    commands during kills and rollouts (`docs/s3.md` §9). Open for
-    production: a managed or replicated PostgreSQL with backups and TLS,
-    and its failover time against the 10 s client retry budget.
+    commands during kills and rollouts (`docs/s3.md` §9). Production
+    database: deferred (decided 2026-12-30) until jj-server has
+    production users. Reason: no user needs it now. Direction for then:
+    a dedicated managed PostgreSQL (or physical replication with
+    point-in-time recovery), `sslmode=verify-full`, one measured
+    failover, and `JJ_LAYER_SERVER_RETRY_SECS` above that failover
+    time. When the pool of jj-server waits too long for a connection,
+    it returns `ResourceExhausted`. Work to make the client retry it is
+    in progress.
 12. Client retry after a rollout: partly answered. `jj-layer-server`
     retries reads and content-addressed writes
     (`crates/jj-layer-server/src/retry.rs`, `docs/s3.md` §8, "Client
