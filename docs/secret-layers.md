@@ -272,7 +272,7 @@ needs no new filter code.
 | Secret S overrides, fills a slot of, or adds a drop-in to public P | Yes | The contribution is an own file of S (`S/.layer/tree/...`, spec §4.1), so it is secret. Public views do not apply it: only views of layers above S do, and they are secret by R1. |
 | `sealed` path of P | Same as today | The server sees all, so E2 works. |
 | P changes a file that S overrides | Allowed | S becomes stale (W1). The author of P cannot see it. CI with full access must report W1 to the owners of S. |
-| P deletes a file that S overrides | Yes (decided 2026-12-30, §9 question 2) | The override of S becomes E4 at the new commit. The push is accepted, and the owners of S get a notice (being built). Today spec §8 S1 refuses the push, for a reason the pusher cannot see. |
+| P deletes a file that S overrides | Yes (decided 2026-12-30, §9 question 2) | The override of S becomes E4 at the new commit. The push is accepted, and the owners of S get a record in the notify log (spec §8 rule 10, `layer notify list`). The pusher sees nothing of it. |
 | Drop-in name clash (E6) between S and a public layer Q | Only in views above both, which are secret | The error is about S; report it with redaction (§6.3). |
 
 ### 6.3 Push-back from a restricted client
@@ -293,11 +293,13 @@ the layers the pusher may not read, at the old tip and at the new tip.
    This covers root commits and force pushes, as spec §8 S2 does.
 3. **Redacted messages.** An error at a path in H prints "error in a
    hidden layer" with the error code, and no path, layer ID or message.
-   The full text goes to the server log and to the owners of the layer.
+   The full text goes to the server log and to the owners of the layer:
+   for a hidden S1 error, the notify log (`layer notify list`, spec §8
+   rule 10).
 4. **No new errors (S1).** A public change can make a hidden layer fail
    (case "P deletes a file that S overrides"). Decided 2026-12-30
    (§9 question 2): accept the push, and notify the owners of the
-   hidden layer (being built). Reason: a refusal, even with a redacted
+   hidden layer (built: spec §8 rule 10). Reason: a refusal, even with a redacted
    message (rule 3), tells the pusher that a hidden layer depends on
    the path. W1 already accepts "P changes a file that S overrides".
 5. **Identity.** The gate gives the hook the pusher's readable layers, as
@@ -336,7 +338,7 @@ crafted merge.
 3. Accept the cross-layer message leak, with a rule: a commit that touches
    a secret layer and a public layer must have a message that is fine for
    all readers. Decided 2026-12-30 (§9 question 3), with a pre-commit
-   and pre-receive warning (being built). The author and the date of
+   and pre-receive warning (W2, spec §8 rule 11). The author and the date of
    such a commit leak too.
 4. Keep option b (variant 2) as the fallback if §7.3 says no-go.
 5. Revisit option c (real IDs) only with Phase 4, if a custom server is
@@ -491,8 +493,10 @@ Open issues (the conditions of the go):
 6. **S3 limits.** A non-fast-forward push (and a new branch from an old
    commit, as for S2 in `docs/josh.md` §8.2) by a restricted user is
    refused when a hidden layer changed since. An octopus merge whose
-   parents differ in a hidden layer is refused. The full text of a
-   redacted error is not logged on the server yet (§6.3 rule 3).
+   parents differ in a hidden layer is refused. A new S1 error in a
+   hidden layer is accepted and goes to the notify log (spec §8 rule
+   10). The full text of a redacted E10 or E12 is not logged on the
+   server yet (§6.3 rule 3).
 7. **Cost of `--check-wants`.** Each fetch makes one extra advertisement
    request to josh-proxy. Not measured on the large repos.
 8. Not tested: the `jj-layer` crate tests with the new fixture layer
@@ -820,6 +824,7 @@ about 57 from other jobs; counts from run 1):
 | B3 | PASS | A push to `layer/platform/release/9.9` (no upstream branch): `not a layer ref of this mirror`. A delete of `layer/platform/release/1.0`: `delete refused`. Nothing moves. |
 | B4 | PASS | The upstream deletes both branches: the post-receive refresh deletes every `release/` ref of both mirrors. No gc (9 unreachable, readable objects stay in `public.git`; 0 hidden). |
 | GC1 | PASS | `gc`: `public.git` 404 loose objects (9 unreachable) to 0 loose, 395 in 1 pack; `vault.git` 432 to 0 loose, 419 packed; refs unchanged. After gc: 0 hidden, 0 unreachable, and a fresh clone over HTTP works and is clean. |
+| N1 | PASS | Added 2026-12-30 (spec §8 rule 10). carol pushes, through the public mirror, the delete of a core file that only a vault override uses. The upstream accepts it; her output names nothing. Readers of vault get 2 records (E4, E8) in `layer notify list`; others get none. `layer view vault` fails, but the vault mirror refreshes and a new build of it succeeds. Putting the file back lands and adds no record. |
 
 L1 push time: run 1 median 3.3 s (min 2.0 s, max 9.7 s), as before the
 change; run 2 median 7.4 s (min 2.8 s, max 57 s), under load from other jobs.
@@ -1362,15 +1367,16 @@ lower than §8.7 because the load was lower.
    c needs read ACLs on a server, and no such server exists.
 2. A public push that breaks a hidden layer (§6.3 rule 4): refuse with a
    redacted message, or accept and notify the owners of S? Decided
-   2026-12-30: accept, and notify the owners of S (being built). A
+   2026-12-30: accept, and notify the owners of S (built: spec §8 rule
+   10, `layer notify`). A
    refusal tells the pusher that a hidden layer depends on the path,
    against the decision to hide existence (question 1). W1 already
    accepts "P changes a file that S overrides" (§6.2).
 3. Is the cross-layer message leak acceptable with a message rule, or must
    a commit that touches a secret layer be split (which breaks
    atomicity)? Decided 2026-12-30: accept the leak, with the message
-   rule (§7.1 item 3) and a pre-commit and pre-receive warning (being
-   built). The author and the date leak too.
+   rule (§7.1 item 3) and a pre-commit and pre-receive warning (W2,
+   spec §8 rule 11). The author and the date leak too.
 4. Can the monorepo host be closed to restricted users, with all daily
    access through the mirror of their audience (§8)? A hosted service
    may make this hard. Decided 2026-12-30: close it. The upstream is a

@@ -296,7 +296,8 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
    documented as the alternative. Decided 2026-12-30 (§9 questions 2-4
    there):
    - A public push that breaks a hidden layer is accepted. The owners
-     of the hidden layer get a notice (being built). Reason: a refusal
+     of the hidden layer get a record in the notify log (spec §8 rule
+     10, `layer notify`). Reason: a refusal
      tells the pusher that a hidden layer depends on the path, and W1
      already accepts a public change to a file that S overrides.
    - The monorepo upstream is closed to restricted users. It is a
@@ -306,7 +307,7 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
      the upstream hook. Restricted users lose host pull requests and CI
      statuses.
    - The commit message leak is accepted, with the message rule and a
-     pre-commit and pre-receive warning (being built). Reason: a split
+     pre-commit and pre-receive warning (W2, spec §8 rule 11). Reason: a split
      commit breaks atomicity. The author and the date leak too.
    Open: a review path for the pushes of restricted users.
 4. ~~Target scale~~ Decided 2026-12-28: like the 1M test repo, about
@@ -319,8 +320,9 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
    credentials go only to principals who may read every layer
    (question 10). Phases 1-2 work with plain `git` and any host.
    `layer hook ci` covers hosts without a pre-receive hook (GitHub),
-   but not for secret layers: S3 does not run in CI (spec §8 rule 8),
-   and `hook ci` prints hidden layers and paths with no redaction. So
+   but not for secret layers: S3 does not run in CI (spec §8 rule 8).
+   `hook ci` redacts hidden layers and applies rule 10 with
+   `--author-readers`, but S3 stays a server rule. So
    the upstream of a repo with secret layers must be self-hosted
    (question 3).
 6. ~~Developer machines~~ Decided 2026-12-30: a file-watch daemon
