@@ -1075,7 +1075,8 @@ small write-back of a snapshot.
 Left: the full closure read of `jj layer-override` and `jj
 layer-whiteout` to plan (300 MB at 1M), and a full build for changes of
 `include`, `slots`, `dropins` and `sealed` (O(closure), about 1.5 s CPU
-more than an edit at 1M).
+more than an edit at 1M). Update 2026-12-30: these changes now patch the
+view (§8.6.5).
 
 ### 7.7 Watchman, 2026-12-26
 
@@ -1683,3 +1684,103 @@ run is a new partial clone.
 - The view tree ID, the files in the workspace (800 and 279), the local
   blobs (801 and 277 after the org enter) and the `jj layer-ls` output
   (SHA-256) are the same before and after.
+
+#### 8.6.5 Incremental view after an `include` or `sealed` change
+
+A commit that changed the `include` of a closure layer, or its
+`slots`, `dropins` or `sealed` entries, built the full view (§7.6). The
+full build walks each closure directory. Now `patch_view` patches the
+view in these cases too (`wc.rs`: `ClosureMoves`, `closure_targets`,
+`prefix_targets`).
+
+The model resolves a path from its owner, the valid contributions to
+it and their order (spec §4.2, §4.3). The patch compares the include
+graph of the old and the new closure (the `LAYER.toml` files of the
+closure only) and re-resolves the paths where one of these can change:
+
+- A layer that enters the closure: its own files and its contributions,
+  from the pruned walk of this layer only (`closure_entries`) and its
+  `contrib.toml` records. A layer that leaves: the same, in the old
+  tree. Its metadata is local there; the metadata of an entered layer
+  in the old tree is not read.
+- A layer X in both closures whose own closure changed by the layers D:
+  its contributions at a path that a layer of D owns (E1 changes) or
+  contributes to (the order of X and that layer changes). Its other
+  contributions keep their owner, their validity and their winner.
+- A changed `slots`, `dropins` or `sealed` entry of a closure layer: the
+  contributions of the closure layers at or below the entry (their
+  `.layer/tree/` subtrees and their `contrib.toml` records). An entry
+  that is no valid path matches nothing.
+- An `include` change that does not change any closure (for example an
+  include of a layer that is in the closure already) re-resolves no
+  path.
+
+Still a full build, because the change has no bound that the patch
+can find cheaply:
+
+- An added or removed `LAYER.toml`: it changes the owner of each path
+  below it. The diff now also covers the directories of the layers that
+  leave, so it sees such a file there too.
+- A closure change in a remapped view: the map puts each included layer
+  at its layer ID, so a closure change moves paths (`Remap::new`).
+- A tree without the layer (old or new), a conflict, a metadata file
+  that is not a file, more than `PATCH_LIMIT` paths (an entered layer
+  with more own files than the limit), and a path that does not map.
+
+The prefetch of a check-out (`prefetch::prefetch_view`) also walked the
+whole new closure when the closure changed. It now diffs the layers of
+both closures and walks only the layers that enter.
+
+Bug fixed on the way: in a partial clone, an edit of an `include` in
+the workspace failed (`Object ... not found`): the snapshot read the
+`LAYER.toml` of the new layer, and the view needs its files, but only a
+check-out fetched them. A snapshot whose new commit changes a
+`LAYER.toml` now runs the same prefetch first.
+
+`JJ_LAYER_VIEW_LOG` gets a `view patch: <n> paths` line per incremental
+update. The tests assert it: an include added and removed (6 paths on
+the fixture), all includes removed and undone, an include of a layer
+whose override changes the view (vault over `core/legacy.txt`), an
+include that a lower layer adds, a sealed path added and removed (3
+paths), an include change with file edits, an include change of an
+entered layer, a check-out in a partial clone that walks only the
+entered layer (`closure walk: vault`, before: all closure
+directories), and the fallbacks (remapped view, new `LAYER.toml`).
+`JJ_LAYER_VERIFY_VIEW=1` compares each patch with the full build in all
+tests, also in the random sequences, which change `include`, `slots`,
+`dropins` and `sealed`.
+
+`scripts/jj-tree.nu --include <layer> <other>` (used by `tree-scale.nu
+--jj` and `dhh-e2e.nu --jj`) now ends with two commits made in the
+default workspace: the entered leaf repo includes another layer, then a
+`sealed` path of it on top. The layer workspace checks out each, then
+`main@origin`, which undoes both. Release builds of `origin/main`
+(before) and of this change (after), 10 runs each: 5 pairs before then
+after, 5 pairs after then before. Median, mains power, 1-minute load
+6.3-8.7 (a pair that rose above 10 is left out and run again), no sleep
+during a run. Each run is a new partial clone.
+
+| Step | 1M files, before | after | DHHwasRight, before | after |
+|---|---|---|---|---|
+| check-out: the leaf repo includes another layer | 0.31 s, full | 0.28 s, 201 paths | 0.11 s, full | 0.10 s, 13 paths |
+| check-out: a `sealed` path of the leaf repo | 0.12 s, full | 0.10 s, 1 path | 0.11 s, full | 0.10 s, 1 path |
+| check-out of `main@origin` (both undone) | 0.14 s, full | 0.11 s, 201 paths | 0.10 s, full | 0.09 s, 13 paths |
+| other steps (enters, leave, `layer-ls`, `status`) | same | within ±0.02 s | same | within ±0.02 s |
+
+- The full build of these views is already small after §8.6.3-8.6.4
+  (the org layer is entered, so the build walks 3,040 trees of `org/`),
+  so the patch saves 0.02-0.03 s here. The patch reads only the entered
+  layer and the paths that the change touches, so the saving grows with
+  the closure: the 385k-file view of §7.6 built the full view (about
+  1.5 s CPU at 1M) for each such change.
+- With `JJ_LAYER_VERIFY_VIEW=1`, one run on each repo: each patch
+  equals the full build. The files in the workspace (800 and 279), the
+  local blobs (798 and 275) and the `jj layer-ls` output (SHA-256) are
+  the same before and after.
+- The Git tree clone has no such full rebuild. Its post-checkout hook
+  recomputes the closures from the `LAYER.toml` files of the closures,
+  computes the cone from the trees between each closure layer and its
+  nested layers, and rewrites the sparse-checkout file only if it
+  differs; `git sparse-checkout reapply` with the sparse index then
+  touches only the entries that change. It has no view resolution, so
+  `sealed` changes nothing there. No change.
