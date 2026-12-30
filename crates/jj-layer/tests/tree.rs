@@ -625,6 +625,26 @@ fn partial_clone_include_change_walks_only_the_new_layer() {
     assert_eq!(ws.read("core/legacy.txt").unwrap(), "vault legacy");
     assert!(!has_object(&mono, &blob("product/main.txt")));
     assert_eq!(ws.read("platform/server.txt").unwrap(), "platform server");
+
+    // The same include change as an edit in the workspace: the snapshot
+    // fetches the blobs of the new layer before it shows them.
+    let ws = partial();
+    assert!(!has_object(&ws.mono(), &blob("vault/keys.txt")));
+    ws.view_log();
+    ws.write("platform/LAYER.toml", toml.trim_end());
+    assert_eq!(ws.summary(), ["M platform/LAYER.toml"]);
+    let (log, patch) = ws.view_and_patch_log();
+    assert_eq!(
+        log,
+        [
+            "write-back incremental",
+            "prefetch: 6 blobs, 4 missing, 2 requests",
+            "view incremental"
+        ]
+    );
+    assert_eq!(patch, ["view patch: 6 paths"]);
+    assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+    assert_eq!(ws.read("core/legacy.txt").unwrap(), "vault legacy");
 }
 
 #[test]

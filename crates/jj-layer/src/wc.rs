@@ -2943,6 +2943,19 @@ impl LockedWorkingCopy for LockedLayerWorkingCopy {
         let new_view = if same(&mapped.tree, &self.wc.repo_tree) {
             view
         } else {
+            // An edit of an `include` brings layers whose blobs, also their
+            // `LAYER.toml`, a partial clone does not have yet.
+            let mut diff = self.wc.repo_tree.diff(&mapped.tree, &EverythingMatcher);
+            let mut layer_file = false;
+            while let Some(entry) = diff.next().await {
+                entry.values.map_err(|e| snap_err(e.into()))?;
+                layer_file |= layer_file_id(entry.path.as_internal_file_string()).is_some();
+            }
+            if layer_file {
+                prefetch::prefetch_view(&mapped.tree, &layer, Some(&self.wc.repo_tree))
+                    .await
+                    .map_err(snap_err)?;
+            }
             let old_view = self.wc.exact_view();
             next_view(
                 &self.wc.repo_tree,

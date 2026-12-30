@@ -56,27 +56,32 @@ def set-field [ws: path, layer: string, field: string, value: list<string>] {
   open --raw $file | from toml | upsert $field $value | to toml | save -f $file
 }
 
-# Metadata changes in the workspace `ws`, each timed with the next jj
-# command: `layer` (entered) includes `other`, then a commit, then a
-# `sealed` path of `layer`, then a check-out of `main@origin`, which
-# undoes both. `JJ_LAYER_VIEW_LOG` tells how each view update ran.
-def metadata-steps [jj: path, ws: path, work: path, layer: string, other: string] {
+# Two commits made in the default workspace `repo` (sparse: `layer`
+# only): `layer` includes `other`, then a `sealed` path of `layer` on
+# top. The layer workspace `ws` checks out each, then `main@origin`,
+# which undoes both. Each check-out is timed. `JJ_LAYER_VIEW_LOG` tells
+# how each view update ran.
+def metadata-steps [jj: path, repo: path, ws: path, work: path, layer: string, other: string] {
+  timed $repo "sparse" { ^$jj sparse set --add $layer } | ignore
+  let include = open --raw ($repo | path join $layer LAYER.toml) | from toml | get -o include | default []
+  set-field $repo $layer include ($include | append $other)
+  timed $repo "commit" { ^$jj commit -m include } | ignore
+  set-field $repo $layer sealed [$"($layer)/src"]
+  timed $repo "commit" { ^$jj commit -m sealed } | ignore
+  let id = {|rev| (timed $repo "log" { ^$jj log --no-graph -r $rev -T commit_id }).out | str trim }
+  let include_commit = do $id "@--"
+  let sealed_commit = do $id "@-"
   let log = $work | path join view.log
   $env.JJ_LAYER_VIEW_LOG = $log
   mut rows = []
-  let include = open --raw ($ws | path join $layer LAYER.toml) | from toml | get -o include | default []
-  set-field $ws $layer include ($include | append $other)
-  let r = timed $ws "status" { ^$jj status }
+  let r = timed $ws "new" { ^$jj new $include_commit }
   check ($ws | path join $other | path exists) $"($other) is on disk after the include"
-  $rows = ($rows | append {step: $"jj status after ($layer) includes ($other)", secs: $r.secs, view: (view-log $log)})
-  timed $ws "commit" { ^$jj commit -m include } | ignore
-  view-log $log | ignore
-  set-field $ws $layer sealed [$"($layer)/src"]
-  let r = timed $ws "status" { ^$jj status }
-  $rows = ($rows | append {step: $"jj status after a sealed path of ($layer)", secs: $r.secs, view: (view-log $log)})
+  $rows = ($rows | append {step: $"jj new: ($layer) includes ($other)", secs: $r.secs, view: (view-log $log)})
+  let r = timed $ws "new" { ^$jj new $sealed_commit }
+  $rows = ($rows | append {step: $"jj new: a sealed path of ($layer)", secs: $r.secs, view: (view-log $log)})
   let r = timed $ws "new" { ^$jj new main@origin }
   check (not ($ws | path join $other | path exists)) $"($other) is gone after the check-out"
-  $rows = ($rows | append {step: "jj new main@origin (include and sealed path undone)", secs: $r.secs, view: (view-log $log)})
+  $rows = ($rows | append {step: "jj new main@origin (both undone)", secs: $r.secs, view: (view-log $log)})
   $rows
 }
 
@@ -169,7 +174,7 @@ export def steps [
     $rows = ($rows | append {step: $"jj status \(warm, ($top) entered)", secs: $r.secs})
   }
   if $include != null {
-    $rows = ($rows | append (metadata-steps $jj $ws $work $include.0 $include.1))
+    $rows = ($rows | append (metadata-steps $jj $repo $ws $work $include.0 $include.1))
   }
   rm -r $work
   {rows: $rows, files: $files, state_bytes: $state, tree_state_bytes: $tree_state, blobs: $blobs, ls_sha256: $ls_sha256}
