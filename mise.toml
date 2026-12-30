@@ -84,7 +84,7 @@ depends = ["release"]
 run = "nu scripts/josh-proxy-e2e.nu"
 
 [tasks.audience-mirror-e2e]
-description = "Mirror per audience, cases G1'-G6', C, K, B, GC, T (docs/secret-layers.md §8): [work] [--port N] [--loop N] [--only G,L,C,K,B,GC,A] [--bench N]"
+description = "Mirror per audience, cases G1'-G6', C, K, B, GC, N, T (docs/secret-layers.md §8): [work] [--port N] [--loop N] [--only G,L,C,K,B,GC,N,A] [--bench N]"
 depends = ["release"]
 run = "nu scripts/audience-mirror-e2e.nu"
 

@@ -2,7 +2,8 @@
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
 # loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
 # killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
-# (GC1) and a throughput run (T1, `--bench`). Tools: `mise install`
+# (GC1), a public push that breaks only a hidden layer (N1) and a
+# throughput run (T1, `--bench`). Tools: `mise install`
 # (josh-filter), `cargo build --release` (layer, example git-http).
 #
 # Upstream: a bare fixture repo on disk with `layer hook pre-receive` and
@@ -98,7 +99,7 @@ def main [
   --port: int = 8901 # git-http port for the mirrors
   --bin: path # Directory with layer and examples/git-http. Default: target/release
   --loop: int = 30 # Pushes in the loop case
-  --only: string # Case groups to run, comma separated: G,L,C,K,B,GC,A (default: all)
+  --only: string # Case groups to run, comma separated: G,L,C,K,B,GC,N,A (default: all)
   --bench: int = 0 # T1: pushes to two branches in parallel (0: skip)
 ] {
   let root = $env.FILE_PWD | path dirname
@@ -159,7 +160,7 @@ def main [
   let base = $"127.0.0.1:($port)"
   let res = try {
     wait-for $"http://bob:x@($base)/vault.git"
-    let groups = if $only == null { [G L C K B GC A] } else { $only | split row "," | str trim }
+    let groups = if $only == null { [G L C K B GC N A] } else { $only | split row "," | str trim }
     cases $work $base $mono $state $pub $vlt $loop $groups $bench
   } catch {|e|
     stop $job $work
@@ -201,6 +202,7 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   }
   if B in $groups { $results = $results | append (branch-cases $work $mono $state $pub $vlt $clone $rd) }
   if GC in $groups { $results = $results | append (gc-case $work $base $mono $state $pub $vlt) }
+  if N in $groups { $results = $results | append (notify-case $mono $state $pub $vlt $cc $rd) }
   if A in $groups { $results = $results | append (final-cases $mono $state $pub $vlt $clone $cc $rd) }
   $results
 }
@@ -607,6 +609,63 @@ def bench-case [work: path, alice: string, mono: path, state: path, pub: path, v
   with-env $reader { ^git push -q origin :release/t1 }
   let ok = ($rows | all {|r| $r.fails == 0 and $r.landed == $k }) and (tips-ok $state [$pub $vlt])
   {id: $"T1 ($k * 2) pushes", result: $"(verdict $ok) \(($wall | math round --precision 1) s\)"}
+}
+
+# Records of `layer notify list` on the upstream for these reader names.
+def notify-records [mono: path, readers: string] {
+  with-env {LAYER_READERS: $readers} { ^layer --repo $mono notify list } | lines
+}
+
+# N1 (spec §8 rule 10): carol (core, public mirror) deletes a core file
+# that only vault overrides. The upstream accepts it and tells carol
+# nothing; the owners of vault get a record. The vault view is broken,
+# but the vault mirror still refreshes and builds.
+def notify-case [mono: path, state: path, pub: path, vlt: path, cc: path, rd: path] {
+  title "N1 carol breaks only the hidden vault layer through the public mirror"
+  let vault = {LAYER_READERS: "@vault-team", LAYER_OWNERS: "@vault-team"}
+  cd $rd
+  ^git pull -q --ff-only
+  write core/n1.txt 'n1'
+  let blob = git-out hash-object core/n1.txt
+  mkdir vault/.layer/tree/core
+  write vault/.layer/tree/core/n1.txt 'vault n1'
+  $"(open --raw vault/.layer/contrib.toml | str trim)\n\n[[override]]\npath = \"core/n1.txt\"\nfrom = \"core\"\nbase = \"($blob)\"\n" | save --force vault/.layer/contrib.toml
+  ^git add -A
+  ^git commit -qm "vault: override core/n1.txt"
+  let r0 = with-env $vault { ^git push -q origin HEAD:main | complete }
+  let before = notify-records $mono "@vault-team" | length
+
+  cd $cc
+  ^git pull -q --ff-only
+  ^git rm -q core/n1.txt
+  let r = push layer/core/main "core: drop n1"
+  let named = $r.out =~ 'vault|hidden|E4|E8|W2'
+  let landed = (git-out -C $mono log -1 --format=%s main) == "core: drop n1"
+  let records = notify-records $mono "@vault-team" | skip $before
+  let others = notify-records $mono ""
+  let check = ^layer --repo $mono check | complete
+  let view = ^layer --repo $mono view vault | complete
+  print $"  reader setup push: exit ($r0.exit_code); carol: exit ($r.exit_code), lands: ($landed), output names the hidden layer: ($named)"
+  print-lines "  vault records: " ($records | str join "\n")
+  print $"  records for a non-reader: ($others | length); check exit ($check.exit_code); view vault exit ($view.exit_code)"
+  let carol_ok = $r0.exit_code == 0 and $r.exit_code == 0 and $landed and not $named
+  let notified = ($records | length) > 0 and ($records | all {|l| ($l | split row "\t" | get 5) == "vault" }) and ($others | is-empty)
+  let broken = $check.stdout =~ "E4\tvault\tcore/n1.txt" and $view.exit_code != 0
+
+  # The vault mirror has the new commit, and a build of it still succeeds.
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let b = ^nu $script build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt | complete
+  let vtip = git-out -C $vlt log -1 --format=%s layer/vault/main
+  let gone = (^git -C $vlt cat-file -e layer/vault/main:core/n1.txt | complete).exit_code != 0
+  print $"  vault build: exit ($b.exit_code); vault mirror tip: '($vtip)', core/n1.txt gone: ($gone); tips ok: (tips-ok $state [$pub $vlt])"
+  let mirror_ok = $b.exit_code == 0 and $vtip == "core: drop n1" and $gone and (tips-ok $state [$pub $vlt])
+
+  # carol puts the file back: the fix lands and adds no record.
+  write core/n1.txt 'n1'
+  let f = push layer/core/main "core: n1 back"
+  let fixed = $f.exit_code == 0 and (notify-records $mono "@vault-team" | length) == ($before + ($records | length))
+  print $"  fix: exit ($f.exit_code), no new record: ($fixed)"
+  [{id: "N1 hidden breakage", result: (verdict ($carol_ok and $notified and $broken and $mirror_ok and $fixed))}]
 }
 
 def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path] {
