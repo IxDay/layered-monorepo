@@ -2,8 +2,8 @@
 //!
 //! The stores of jj-server-lib go straight to the server when its caching
 //! daemon is off, and a direct call does not retry. These wrappers retry a
-//! call when the cause is a transport failure, with bounded exponential
-//! backoff. They retry reads and content-addressed writes only. A read
+//! call when the cause is a transport failure or a storage overload of the
+//! server, with bounded exponential backoff. They retry reads and content-addressed writes only. A read
 //! attempt after a failure has a time limit, so a hung connection does not
 //! hold the call.
 
@@ -154,9 +154,16 @@ impl FromTimeout for IndexStoreError {
     }
 }
 
-/// Whether `err` comes from a failed connection, not from an answer of the
-/// server. A status the server sends has no source; tonic gives a source to
-/// the status it makes from a local transport or HTTP/2 failure.
+/// The message of each `ResourceExhausted` that jj-server makes from a
+/// storage error (`From<StoreError> for tonic::Status`): a PostgreSQL pool
+/// wait timeout, too many connections, a cloud store quota. A request limit
+/// (a size, a budget of the request) has its own message.
+pub const STORE_EXHAUSTED: &str = "storage backend resource exhausted";
+
+/// Whether `err` comes from a failed connection or a short outage, not from
+/// an answer that a new attempt gets again. A status the server sends has
+/// no source; tonic gives a source to the status it makes from a local
+/// transport or HTTP/2 failure.
 pub fn is_transient(err: &(dyn Error + 'static)) -> bool {
     let mut cur = Some(err);
     while let Some(e) = cur {
@@ -167,6 +174,9 @@ pub fn is_transient(err: &(dyn Error + 'static)) -> bool {
             return match status.code() {
                 Code::Unavailable => true,
                 Code::Unknown | Code::Internal | Code::Cancelled => status.source().is_some(),
+                Code::ResourceExhausted => {
+                    status.source().is_none() && status.message() == STORE_EXHAUSTED
+                }
                 _ => false,
             };
         }
@@ -592,6 +602,11 @@ mod tests {
         BackendError::Other(Box::new(status))
     }
 
+    fn store_exhausted() -> tonic::Status {
+        // What jj-server sends for a PostgreSQL pool wait timeout.
+        tonic::Status::resource_exhausted(STORE_EXHAUSTED)
+    }
+
     #[test]
     fn transient_errors() {
         assert_eq!(transport_status().code(), Code::Unknown);
@@ -626,6 +641,15 @@ mod tests {
                     hash: "00".into(),
                     source: Box::new(tonic::Status::unavailable("")),
                 }),
+            ),
+            ("storage exhausted", Box::new(store_exhausted())),
+            (
+                "storage exhausted in BackendError::Other",
+                Box::new(backend_other(store_exhausted())),
+            ),
+            (
+                "storage exhausted in op heads read",
+                Box::new(OpHeadsStoreError::Read(Box::new(store_exhausted()))),
             ),
         ];
         for (name, err) in cases {
@@ -680,6 +704,30 @@ mod tests {
                 "unsupported",
                 Box::new(BackendError::Unsupported("merge".into())),
             ),
+            // Request limits of jj-server: a new attempt gets the same answer.
+            (
+                "batch size limit",
+                Box::new(backend_other(tonic::Status::resource_exhausted(
+                    "batch inline file payload exceeds maximum of 33554432 bytes",
+                ))),
+            ),
+            (
+                "op walk cap",
+                Box::new(tonic::Status::resource_exhausted(
+                    "operation walk exceeded the limit of 10000 operations",
+                )),
+            ),
+            (
+                "storage exhausted with a suffix",
+                Box::new(tonic::Status::resource_exhausted(format!(
+                    "{STORE_EXHAUSTED}: quota"
+                ))),
+            ),
+            ("local resource exhausted", {
+                let mut status = store_exhausted();
+                status.set_source(Arc::new(std::io::Error::other("h2")));
+                Box::new(status)
+            }),
             ("plain", Box::new(OpStoreError::Other("bad view".into()))),
             ("io", Box::new(std::io::Error::other("token file"))),
         ];
@@ -838,6 +886,91 @@ mod tests {
         let (result, calls) = run(short(), 3, || backend_other(transport_status()));
         assert_eq!(result.unwrap(), 4);
         assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn retries_storage_exhausted_writes() {
+        let (result, calls) = run(short(), 3, || backend_other(store_exhausted()));
+        assert_eq!(result.unwrap(), 4);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn retries_storage_exhausted_reads() {
+        let calls = AtomicU32::new(0);
+        let result: BackendResult<u32> = futures::executor::block_on(async {
+            retry!(@ short(), true, "", "test", {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 { Err(backend_other(store_exhausted())) } else { Ok(n) }
+            })
+        });
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn never_retries_request_limits() {
+        let (result, calls) = run(short(), 3, || {
+            backend_other(tonic::Status::resource_exhausted(
+                "batch inline file payload exceeds maximum of 33554432 bytes",
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    /// Op heads that fail with a storage `ResourceExhausted` `fail` times.
+    #[derive(Debug)]
+    struct ExhaustedOpHeads {
+        fail: u32,
+        gets: Arc<AtomicU32>,
+        updates: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl OpHeadsStore for ExhaustedOpHeads {
+        fn name(&self) -> &str {
+            "exhausted"
+        }
+        async fn update_op_heads(
+            &self,
+            _old_ids: &[OperationId],
+            new_id: &OperationId,
+        ) -> Result<(), OpHeadsStoreError> {
+            self.updates.fetch_add(1, Ordering::SeqCst);
+            Err(OpHeadsStoreError::Write {
+                new_op_id: new_id.clone(),
+                source: Box::new(store_exhausted()),
+            })
+        }
+        async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+            if self.gets.fetch_add(1, Ordering::SeqCst) < self.fail {
+                Err(OpHeadsStoreError::Read(Box::new(store_exhausted())))
+            } else {
+                Ok(vec![])
+            }
+        }
+        async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
+            Err(OpHeadsStoreError::Lock(Box::new(store_exhausted())))
+        }
+    }
+
+    #[test]
+    fn storage_exhausted_retries_op_heads_reads_not_updates() {
+        let (gets, updates) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let inner = ExhaustedOpHeads {
+            fail: 2,
+            gets: Arc::clone(&gets),
+            updates: Arc::clone(&updates),
+        };
+        let store = RetryOpHeadsStore(Box::new(inner), String::new(), None);
+        futures::executor::block_on(async {
+            assert!(store.get_op_heads().await.is_ok());
+            let id = OperationId::new(vec![0; 64]);
+            assert!(store.update_op_heads(&[], &id).await.is_err());
+        });
+        assert_eq!(gets.load(Ordering::SeqCst), 3);
+        assert_eq!(updates.load(Ordering::SeqCst), 1);
     }
 
     #[test]
