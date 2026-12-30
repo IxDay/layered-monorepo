@@ -1,6 +1,6 @@
 # Layered monorepo: plan
 
-Date: 2026-12-04, status updated 2026-12-28. Sources: `research/jj/`,
+Date: 2026-12-04, status updated 2026-12-30. Sources: `research/jj/`,
 `research/google/`, `research/ecosystem/`. Each claim below is backed by a
 link in those notes.
 
@@ -76,7 +76,7 @@ tested prior art as a versioned feature, so it gets its own design:
 ## 4. Phases
 
 Each phase ends with a demo and a go/no-go. Stop after any phase if it is
-good enough. The status blocks give the state on 2026-12-28. The Git
+good enough. Each status block gives the date of its state. The Git
 history keeps the dated log of each step. `docs/usage.md` is the user
 guide for what is built.
 
@@ -96,7 +96,7 @@ Goal: `layer checkout <name>` with a partial clone, sparse patterns for
 the include closure, and hooks that refuse edits to read-only layers.
 Phase 1 gives no per-layer history and no remap.
 
-Status (2026-12-28):
+Status (2026-12-30):
 
 - The `layer` CLI has `check`, `view`, `checkout`, `override`,
   `whiteout`, `rebase`, `setup`, `acl`, `josh-filter`, the pre-commit
@@ -123,8 +123,8 @@ Status (2026-12-28):
   file://: clone 0.52 s with no blob; enter jt 0.28 s (56 files: 54 of
   jt, 2 of the org directory); `layer ls` 0.06 s; enter brocanth 0.30
   s (213 more files, crates stay out); enter one crate 0.29 s (12 more
-  files); leave it 0.19 s. Index: 33 KB, 345 entries. Git client only.
-  The jj layer working copy is next.
+  files); leave it 0.19 s. Index: 33 KB, 345 entries. A jj layer
+  workspace has the same commands (`docs/jj.md` §8, Phase 4 table).
 - Tree clone at scale (2026-12-29, `docs/scale.md`, "Tree clone"):
   cone mode (sibling directories leave out a nested layer), a layer
   index per HEAD tree, a state file and a lock per worktree, the
@@ -205,21 +205,23 @@ Numbers at 1M files (`docs/jj.md` §7, `docs/scale.md`):
 Goal: a checkout costs O(edits), not O(view), at large scale. Do this
 only when the Phase 1-3 checkouts are too slow.
 
-Status (2026-12-28), from `docs/phase4.md` §3, `docs/jj-vfs-eval.md`
-and `docs/s3.md`:
+Status (2026-12-30), from `docs/phase4.md` §3, `docs/jj-vfs-eval.md`,
+`docs/s3.md`, `docs/scale.md` and `docs/jj.md` §8:
 
 | Step | Decision | Where |
 |---|---|---|
 | Watchman, workspace clone (`jj layer-add --from`, macOS), parallel first check-out (8 threads) | Go, built | `docs/phase4.md` §3.1, §3.2, §3.4 |
 | jj-vfs as the file system | Wait: Linux only, writes need a jj fork. Review each quarter, first 2027-03 | `docs/jj-vfs-eval.md` §4 |
 | jj-server as the store | Go as an optional store. No-go as the main store | `docs/jj-vfs-eval.md` §6.7 |
-| jj-server state on S3-compatible storage | Done in a test cluster (below) | `docs/s3.md` §5-8 |
+| jj-server state on S3-compatible storage, PostgreSQL with 2 replicas, TokenReview auth, TLS proxy, client retry | Done in a test cluster (below) | `docs/s3.md` §5-9 |
+| Tree clone: enter a layer on demand. Git: `layer clone`, `enter`, `leave`, `ls`, sparse index, no skeleton. jj: `jj layer-enter`, `layer-leave`, `layer-ls`. Both: pipelined enter. jj: pruned closure walk, one walk per closure directory | Built. At 1M files and 5,001 layers: Git clone 1.3 s, enter 0.15-0.37 s, leave 0.21 s, index 308 KB after one enter. jj enter 0.21-0.39 s, leave 0.15 s | spec §3.5, `docs/usage.md` §3.5, `docs/scale.md` "Tree clone" to "jj tree clone", `docs/jj.md` §8 |
 | Our own VFS (NFS front-end) | Not needed: the target scale (§5 question 4, decided 2026-12-28) does not trigger stage 3 | `docs/phase4.md` §2.c, §3 |
 
 - On jj-server, a layer workspace downloads only closure objects, with
   the same tree IDs as on Git (`crates/jj-layer-server`, own workspace).
-- Left: the first check-out (file writes, bound by the APFS create
-  rate) and the full view build after a `sealed` or `include` change.
+- Left: the first check-out of a full view (file writes, bound by the
+  APFS create rate) and the full view build after a `sealed` or
+  `include` change.
 
 #### S3-compatible remote state
 
@@ -239,15 +241,44 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
   container and a sidecar, image from pinned sources. Pod loss: ready
   in 2.5 s. Volume loss: ready in 4.0-5.2 s, restored from the bucket
   with the same rows; replication goes on (`docs/s3.md` §7).
-- High availability: jj-server with PostgreSQL metadata and S3 blobs, a
-  Deployment with 2 replicas behind one Service, no Litestream. Replica
-  kills and rolling restarts: 0 failed client reads or writes. Two
-  clients write through two pods at the same time: no lost operation,
-  one op head. A PostgreSQL restart: the servers reconnect, same data
-  (`docs/s3.md` §9). The SQLite mode stays as an alternative.
-- Auth: a static Bearer token; a client without it gets
-  `Unauthenticated` (`docs/s3.md` §8). Limits: one replica, a 1.4 MB
-  database, SeaweedFS in an `emptyDir`, no TLS (§5 questions 10-12).
+- High availability (postgres mode, the default deploy): jj-server with
+  PostgreSQL metadata and S3 blobs, a Deployment with 2 replicas behind
+  one Service, a PodDisruptionBudget, no Litestream. Kills and rolling
+  restarts: 0 failed client reads or writes. Two clients write through
+  two pods at the same time: no lost operation, one op head. A
+  PostgreSQL restart: reads are retried, the servers reconnect, same
+  data (`docs/s3.md` §9). The SQLite mode stays as an alternative.
+- Auth in postgres mode: Kubernetes TokenReview with an allowlist of
+  ServiceAccounts. The static token stays as break-glass. TLS ends at an
+  Envoy proxy in front of the gRPC port. From client pods, the
+  allowlisted account reads and writes. Another account, a wrong
+  audience and a client without the CA are refused. A token rotation
+  fails no command (`docs/s3.md` §8, "TokenReview and TLS"). The SQLite
+  mode keeps the static token only.
+- Client retry: `jj-layer-server` retries reads and content-addressed
+  writes for 10 s after a transport failure. After a failure, it cuts a
+  read attempt at 3 s and drops the pooled channel. The manifests have a
+  5 s `preStop` sleep. 10 restarts of one replica: 0 of 1,011 reads
+  failed (`docs/s3.md` §8, "Client retry").
+- Limits (`docs/s3.md` §8-9):
+  - An allowlisted principal can read and write every path. jj-server
+    has no path ACLs and no policy gates (§5 question 10).
+  - A stolen token works until about 60 s after its `exp`, plus up to
+    30 s of the server cache: at most about 11 minutes.
+  - The test runs 1 proxy replica. Production needs 2 or more with a
+    PodDisruptionBudget, or an existing gRPC ingress. No test restarts a
+    server behind the proxy.
+  - The plain gRPC port 8080 is open inside the cluster. Production must
+    close it to all but the proxy, for example with a NetworkPolicy.
+  - One PostgreSQL instance with no replication, no backup and no TLS.
+    Production needs a managed or replicated PostgreSQL with backups,
+    point-in-time recovery and `sslmode=verify-full`. A failover can
+    take longer than the 10 s retry budget (§5 question 11).
+  - Test size: one kind node, a repo of 2,117 files, 2 writing clients,
+    about 11k database rows (SQLite mode: a 1.4 MB file). SeaweedFS
+    keeps its data in an `emptyDir`.
+  - `update_op_heads` and the upstream `jj` CLI have no retry (§5
+    question 12).
 
 ## 5. Open questions
 
@@ -302,9 +333,8 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     commands during kills and rollouts (`docs/s3.md` §9). Open for
     production: a managed or replicated PostgreSQL with backups and TLS,
     and its failover time against the 10 s client retry budget.
-12. Client retry after a rollout: partly answered. A new pod is Ready
-    before the Service sends it traffic: first reads failed for up to
-    0.43 s in 2 of 10 restarts. `jj-layer-server` now retries its calls
+12. Client retry after a rollout: partly answered. `jj-layer-server`
+    retries reads and content-addressed writes
     (`crates/jj-layer-server/src/retry.rs`, `docs/s3.md` §8, "Client
     retry"). Open: the upstream `jj` CLI of jj-server has no retry, and
     `update_op_heads` is not retried (it is not a compare-and-swap).
@@ -324,23 +354,18 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     and tree of all history. At about 1M files and a short history
     this is fine (`docs/scale.md`, "Tree clone": 30 MB of trees); tree
     data grows with history (spec §7.5).
-    Update 2026-12-29: the tree clone drops the on-disk skeleton (the
-    empty directory and `LAYER_NOT_ENTERED` marker of each layer) to
-    keep Git's sparse index. Git 2.56 does not support a directory on
-    disk inside a sparse directory entry, and each empty layer
-    directory was one (`docs/scale.md`, "Tree clone", has a minimal
-    repro to report upstream). Now a layer that is not checked out has
-    no directory, `layer ls` lists the layers, and the cd hook is gone.
-    The index is no longer O(all files): at 1M files, 454 bytes after
-    the clone (was 72 MB), 308 KB after an enter; enter 0.2-0.3 s,
-    `git status` 0.01 s (spec §7.3).
-    Update 2026-12-29 (jj): a jj layer workspace enters layers too (`jj
-    layer-enter`, `layer-leave`, `layer-ls`, `docs/jj.md` §8). The view
-    of the entered set is the view of a virtual layer that includes
-    them; the set is in the operation log; on a partial Git clone, an
-    enter fetches the blobs of the new view in one request (jj's Git
-    backend has no lazy fetch, so other reads outside the set fail). At
-    1M files: enter 0.25-0.34 s, working-copy state 58 KB for 800 files.
+    Status 2026-12-30: a tree clone has no on-disk skeleton. A layer
+    that is not entered has no directory, so Git keeps its sparse index
+    (spec §7.3; repro in `docs/scale.md`, "Git 2.56: a directory inside
+    a sparse directory entry").
+    At 1M files the index is 454 B after the clone and 308 KB after one
+    enter (was 72 MB). `git status` takes 0.02 s. A jj layer workspace
+    enters layers too (`docs/jj.md` §8). The entered set is in the
+    operation log. An enter fetches only the blobs of its closure. Other
+    jj reads of blobs outside the set fail (`docs/jj.md` §8.3). At 1M
+    files, enter of the org layer, a middle repo and a crate, then leave
+    of the crate: jj 0.21, 0.22, 0.39 and 0.15 s; Git 0.15, 0.24, 0.37
+    and 0.21 s (`docs/scale.md`, "jj tree clone"; `docs/jj.md` §8.6.4).
 
 ## 6. Where to read more
 
@@ -348,14 +373,14 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
 |---|---|
 | User guide: clients, overrides, server hooks, mise tasks | `docs/usage.md` |
 | Layer spec: file format, models A and B, remap, errors, server rules | `spec/layers.md` |
-| Phase 1 scale test, jj-layer scale summary, mirror throughput | `docs/scale.md` |
+| Phase 1 scale test, jj-layer scale summary, mirror throughput, tree clone | `docs/scale.md` |
 | Phase 2: Josh filters, josh-proxy, server hooks, pack-slot limit | `docs/josh.md` |
 | Cross-client check: Phase 1, Josh and jj | `docs/clients.md` |
 | Phase 3: jj layer working copy, view store (§4), limits (§5), scale (§7) | `docs/jj.md` |
 | Secret layers: threat model, gate, mirror per audience | `docs/secret-layers.md` |
 | Phase 4: checkout cost at scale, watchman, clone, parallel writes | `docs/phase4.md` |
 | jj-vfs and jj-server evaluation, jj-server spike | `docs/jj-vfs-eval.md` |
-| S3 test environment, jj-server on S3, Litestream, kind, auth | `docs/s3.md` |
+| S3 test environment, jj-server on S3, Litestream, kind, auth, client retry, PostgreSQL | `docs/s3.md` |
 | Drafts: jj requests, josh-proxy bug report | `docs/jj-upstream.md`, `docs/josh-upstream.md` |
 | jj backends, working copy, sparse v2, op log, Google's use | `research/jj/README.md` |
 | HN / lobste.rs / GitHub threads about jj | `research/jj/discussions.md` |
