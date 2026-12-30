@@ -241,23 +241,23 @@ pub(crate) async fn prefetch_view(
     }
 
     if let Some(old) = since {
-        let same_closure = closure_ids(old, layer).await.ok().map(|mut ids| {
-            ids.retain(|i| entered_of(i).is_none());
-            ids
-        }) == Some(closure.clone());
-        if same_closure {
-            let matcher = closure_matcher(&closure)?;
-            let mut diff = old.diff(tree, &matcher);
-            while let Some(e) = diff.next().await {
-                let after = e.values?.after;
-                let p = e.path.as_internal_file_string();
-                if needed(tree, &mut cache, &closure, p).await? {
-                    blob_ids(&after, &mut pending);
-                }
+        // The blobs of the layers in both closures are local, except at
+        // the paths that differ. A layer that came into the closure brings
+        // all of its blobs.
+        let mut old_closure = closure_ids(old, layer).await.unwrap_or_default();
+        old_closure.retain(|i| entered_of(i).is_none());
+        let both: BTreeSet<String> = closure.intersection(&old_closure).cloned().collect();
+        let matcher = closure_matcher(&both)?;
+        let mut diff = old.diff(tree, &matcher);
+        while let Some(e) = diff.next().await {
+            let after = e.values?.after;
+            let p = e.path.as_internal_file_string();
+            if needed(tree, &mut cache, &closure, p).await? {
+                blob_ids(&after, &mut pending);
             }
-        } else {
-            layer_blobs(tree, &mut cache, &closure, &mut pending).await?;
         }
+        let entered = closure.difference(&old_closure).cloned().collect();
+        layer_blobs(tree, &mut cache, &entered, &mut pending).await?;
     }
     pending.retain(|o| !asked.contains(o));
     fetch(&pending)?;

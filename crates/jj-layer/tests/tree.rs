@@ -386,6 +386,25 @@ fn entered_layers_set_the_writable_layers() {
     );
 }
 
+/// An entered layer drops its include: the closure of the set keeps core
+/// (platform includes it), but the override of vault is no longer valid
+/// (E1). The view update is incremental.
+#[test]
+fn include_change_of_an_entered_layer_patches_the_view() {
+    let ws = Ws::new("platform");
+    ws.ok(&ws.dir(), &["layer-enter", "vault"]);
+    assert_eq!(ws.read("core/legacy.txt").unwrap(), "vault legacy");
+    ws.view_log();
+    let toml = ws.read("vault/LAYER.toml").unwrap();
+    ws.write("vault/LAYER.toml", &toml.replace("[\"core\"]", "[]"));
+    assert_eq!(ws.summary(), ["M vault/LAYER.toml"]);
+    let (log, patch) = ws.view_and_patch_log();
+    assert_eq!(log, ["write-back incremental", "view incremental"]);
+    assert_eq!(patch, ["view patch: 2 paths"]);
+    assert_eq!(ws.read("core/legacy.txt").unwrap(), "old feature");
+    assert_shows(&ws, &["platform", "vault"]);
+}
+
 #[test]
 fn enter_refuses_a_contribution_conflict() {
     // product whites out core/legacy.txt, vault overrides it, and neither
@@ -568,6 +587,44 @@ fn partial_clone_fetches_the_blobs_of_an_entered_layer() {
         "log: json\nworkers: 4\nport: 8080"
     );
     assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+}
+
+/// A check-out of a commit that changes an `include`: the prefetch takes
+/// the blobs of the layer that comes into the closure, and the view update
+/// is incremental. Both walk only the new layer.
+#[test]
+fn partial_clone_include_change_walks_only_the_new_layer() {
+    let ws = partial();
+    let (mono, fixture) = (ws.mono(), ws.tmp.path().join("fixture"));
+    let toml = "include  = [\"core\", \"vault\"]\nreadonly = [\"core\"]\n";
+    fs::write(fixture.join("platform/LAYER.toml"), toml).unwrap();
+    let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    git(
+        &fixture,
+        &[&id[..], &["commit", "-q", "-am", "vault"]].concat(),
+    );
+    git(&mono, &["fetch", "-q", "origin"]);
+    ws.ok(&mono, &["git", "import"]);
+    let blob = |p: &str| git(&fixture, &["rev-parse", &format!("main:{p}")]);
+    assert!(!has_object(&mono, &blob("vault/keys.txt")));
+    ws.full_log();
+    ws.ok(&ws.dir(), &["new", "main@origin"]);
+    let log = ws.full_log();
+    // The full build of `JJ_LAYER_VERIFY_VIEW` walks the closure after the
+    // incremental update.
+    let walks: Vec<String> = log
+        .iter()
+        .take_while(|l| *l != "view incremental")
+        .filter(|l| l.starts_with("closure walk:"))
+        .cloned()
+        .collect();
+    assert_eq!(walked(&walks), ["vault"], "{log:?}");
+    let views: Vec<&String> = log.iter().filter(|l| l.starts_with("view ")).collect();
+    assert_eq!(views, ["view patch: 6 paths", "view incremental"]);
+    assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+    assert_eq!(ws.read("core/legacy.txt").unwrap(), "vault legacy");
+    assert!(!has_object(&mono, &blob("product/main.txt")));
+    assert_eq!(ws.read("platform/server.txt").unwrap(), "platform server");
 }
 
 #[test]

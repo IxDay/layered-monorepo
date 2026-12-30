@@ -1008,19 +1008,194 @@ fn layer_toml_change_of_owners_or_readonly_patches_the_view() {
     assert_eq!(ws.summary(), ["M product/LAYER.toml"]);
     assert_eq!(ws.view_log(), [SMALL_WRITE_BACK, INCREMENTAL]);
     ws.assert_disk_is_view("product");
-    // `slots` decides which contributions are valid: a full build.
+    // `slots` decides which contributions are valid: the contributions at
+    // the changed slot are re-resolved (none here).
     ws.write(
         "product/LAYER.toml",
         "include  = [\"platform/web\"]\nslots    = [\"product/main.txt\"]",
     );
     ws.summary();
     assert_eq!(
+        ws.view_and_patch_log(),
+        (
+            vec![SMALL_WRITE_BACK.to_string(), INCREMENTAL.to_string()],
+            vec!["view patch: 1 paths".to_string()]
+        )
+    );
+    ws.assert_disk_is_view("product");
+}
+
+/// The view log of the last commands, and the number of paths of each
+/// incremental update. Fails unless each view update was incremental.
+fn patched(ws: &Ws) -> Vec<usize> {
+    let (log, patch) = ws.view_and_patch_log();
+    assert!(
+        log.iter()
+            .all(|l| l == INCREMENTAL || l.starts_with("write-back")),
+        "{log:?}"
+    );
+    patch
+        .iter()
+        .map(|l| {
+            let n = l.strip_prefix("view patch: ").unwrap();
+            n.strip_suffix(" paths").unwrap().parse().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn include_added_and_removed_patch_the_view() {
+    let ws = Ws::new("product");
+    ws.view_log();
+    // vault comes into the closure: its own files, and its override of
+    // core/legacy.txt, which the whiteout of product (above it) hides.
+    ws.write(
+        "product/LAYER.toml",
+        "include  = [\"platform/web\", \"vault\"]",
+    );
+    assert_eq!(ws.summary(), ["M product/LAYER.toml"]);
+    assert_eq!(patched(&ws), [6]);
+    assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+    assert_eq!(ws.read("core/legacy.txt"), None);
+    ws.assert_disk_is_view("product");
+    // vault leaves again.
+    ws.write("product/LAYER.toml", "include  = [\"platform/web\"]");
+    ws.summary();
+    assert_eq!(patched(&ws), [6]);
+    assert_eq!(ws.read("vault/keys.txt"), None);
+    ws.assert_disk_is_view("product");
+    // All included layers leave: the contributions of product to them
+    // are no longer valid (E1).
+    ws.write("product/LAYER.toml", "include  = []");
+    ws.summary();
+    assert_eq!(patched(&ws).len(), 1);
+    assert_eq!(ws.read("core/config.yaml"), None);
+    assert_eq!(ws.read("platform/web/app.txt"), None);
+    assert_eq!(ws.read("product/main.txt").unwrap(), "product main");
+    ws.assert_disk_is_view("product");
+    // Undo brings them back: the check-out patches the view too.
+    ws.ok(&ws.dir(), &["undo"]);
+    assert_eq!(patched(&ws).len(), 1);
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "product logo");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn include_of_a_layer_with_an_override_patches_the_view() {
+    // vault overrides core/legacy.txt, which the view of platform shows.
+    let ws = Ws::new("platform");
+    assert_eq!(ws.read("core/legacy.txt").unwrap(), "old feature");
+    ws.view_log();
+    ws.write(
+        "platform/LAYER.toml",
+        "include  = [\"core\", \"vault\"]\nreadonly = [\"core\"]",
+    );
+    assert_eq!(ws.summary(), ["M platform/LAYER.toml"]);
+    assert_eq!(patched(&ws), [6]);
+    assert_eq!(ws.read("core/legacy.txt").unwrap(), "vault legacy");
+    ws.assert_disk_is_view("platform");
+
+    // A lower layer includes vault: platform/web and product, above it,
+    // get it in their closure. The whiteout of product still wins.
+    let ws = Ws::new("product");
+    let other = ws.commit_on_main(
+        "web includes vault",
+        &[(
+            "platform/web/LAYER.toml",
+            "include  = [\"platform\", \"vault\"]",
+        )],
+    );
+    ws.view_log();
+    ws.ok(&ws.dir(), &["new", &other]);
+    assert_eq!(patched(&ws).len(), 1);
+    assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+    assert_eq!(ws.read("core/legacy.txt"), None);
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn sealed_path_added_and_removed_patches_the_view() {
+    let ws = Ws::new("product");
+    let core = ws.show("core/LAYER.toml");
+    // A sealed path makes the slot fill of product invalid (E2).
+    let sealed = core.replace(
+        "sealed   = [\"core/LICENSE\"]",
+        "sealed   = [\"core/LICENSE\", \"core/branding\"]",
+    );
+    assert_ne!(sealed, core);
+    let other = ws.commit_on_main("seal branding", &[("core/LAYER.toml", sealed.trim_end())]);
+    ws.view_log();
+    ws.ok(&ws.dir(), &["new", &other]);
+    assert_eq!(patched(&ws), [3]);
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "default logo");
+    ws.assert_disk_is_view("product");
+    // Back on main: the sealed path is gone, the slot fill is back.
+    ws.ok(&ws.dir(), &["new", "main"]);
+    assert_eq!(patched(&ws), [3]);
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "product logo");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn include_change_with_file_edits_patches_the_view() {
+    let ws = Ws::new("product");
+    ws.view_log();
+    ws.write(
+        "product/LAYER.toml",
+        "include  = [\"platform/web\", \"vault\"]",
+    );
+    ws.write("product/main.txt", "v2");
+    ws.write("core/conf.d/20-product.conf", "product=2");
+    ws.rm("core/branding/logo.txt");
+    assert_eq!(
+        ws.summary(),
+        [
+            "D product/.layer/tree/core/branding/logo.txt",
+            "M product/.layer/tree/core/conf.d/20-product.conf",
+            "M product/LAYER.toml",
+            "M product/main.txt",
+        ]
+    );
+    assert_eq!(patched(&ws).len(), 1);
+    assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+    assert_eq!(ws.read("core/branding/logo.txt").unwrap(), "default logo");
+    ws.assert_disk_is_view("product");
+}
+
+#[test]
+fn closure_change_falls_back_where_it_cannot_be_bounded() {
+    // A remapped view: the map follows the closure.
+    let ws = Ws::remapped("product");
+    ws.view_log();
+    ws.write("LAYER.toml", "include  = [\"platform/web\", \"vault\"]");
+    assert_eq!(ws.summary(), ["M product/LAYER.toml"]);
+    assert_eq!(
         ws.view_log(),
         [
             SMALL_WRITE_BACK,
-            "view full: a LAYER.toml field that the view reads changed"
+            "view full: the closure of a remapped view changed"
         ]
     );
+    assert_eq!(ws.read("vault/keys.txt").unwrap(), "vault keys");
+    ws.assert_disk_is_remapped_view("product");
+
+    // A new layer comes into the closure: a new `LAYER.toml` changes the
+    // owner of paths.
+    let ws = Ws::new("product");
+    let mono = ws.mono();
+    ws.ok(&mono, &["new", "main", "-m", "new layer"]);
+    fs::create_dir(mono.join("extra")).unwrap();
+    fs::write(mono.join("extra/LAYER.toml"), "include = []\n").unwrap();
+    let include = "include  = [\"platform/web\", \"extra\"]\n";
+    fs::write(mono.join("product/LAYER.toml"), include).unwrap();
+    let other = ws.id(&mono, "@");
+    ws.view_log();
+    ws.ok(&ws.dir(), &["new", &other]);
+    assert_eq!(
+        ws.view_log(),
+        ["view full: a LAYER.toml was added or removed"]
+    );
+    assert_eq!(ws.read("extra/LAYER.toml").unwrap(), "include = []");
     ws.assert_disk_is_view("product");
 }
 

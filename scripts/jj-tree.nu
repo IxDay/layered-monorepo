@@ -40,6 +40,46 @@ def bytes [dir: path] {
   ls -a ($dir | path join "**/*" | into glob) | where type == file | get size | math sum | into int
 }
 
+# The `view` lines of the view log since the last call: how each view
+# update ran (`incremental` or `full: <reason>`).
+def view-log [log: path] {
+  if not ($log | path exists) { return "" }
+  let lines = open --raw $log | lines | where {|l| $l | str starts-with "view " }
+  rm $log
+  $lines | str join "; "
+}
+
+# Write `LAYER.toml` of `layer` in the workspace with `field` set to
+# `value`.
+def set-field [ws: path, layer: string, field: string, value: list<string>] {
+  let file = $ws | path join $layer LAYER.toml
+  open --raw $file | from toml | upsert $field $value | to toml | save -f $file
+}
+
+# Metadata changes in the workspace `ws`, each timed with the next jj
+# command: `layer` (entered) includes `other`, then a commit, then a
+# `sealed` path of `layer`, then a check-out of `main@origin`, which
+# undoes both. `JJ_LAYER_VIEW_LOG` tells how each view update ran.
+def metadata-steps [jj: path, ws: path, work: path, layer: string, other: string] {
+  let log = $work | path join view.log
+  $env.JJ_LAYER_VIEW_LOG = $log
+  mut rows = []
+  let include = open --raw ($ws | path join $layer LAYER.toml) | from toml | get -o include | default []
+  set-field $ws $layer include ($include | append $other)
+  let r = timed $ws "status" { ^$jj status }
+  check ($ws | path join $other | path exists) $"($other) is on disk after the include"
+  $rows = ($rows | append {step: $"jj status after ($layer) includes ($other)", secs: $r.secs, view: (view-log $log)})
+  timed $ws "commit" { ^$jj commit -m include } | ignore
+  view-log $log | ignore
+  set-field $ws $layer sealed [$"($layer)/src"]
+  let r = timed $ws "status" { ^$jj status }
+  $rows = ($rows | append {step: $"jj status after a sealed path of ($layer)", secs: $r.secs, view: (view-log $log)})
+  let r = timed $ws "new" { ^$jj new main@origin }
+  check (not ($ws | path join $other | path exists)) $"($other) is gone after the check-out"
+  $rows = ($rows | append {step: "jj new main@origin (include and sealed path undone)", secs: $r.secs, view: (view-log $log)})
+  $rows
+}
+
 # Run the jj steps in `work` (made here, with a marker, and deleted at the
 # end) on the bare repo `mono`. The workspace starts with layer `first`,
 # then enters each of `enters` (by path), leaves `leave`, and enters `top`
@@ -54,6 +94,7 @@ export def steps [
   leave: string
   layers: int
   --top: string # After the leave, enter this layer (a layer with many nested layers)
+  --include: list<string> # At the end, [<entered layer> <other layer>]: change an include and a sealed path (`metadata-steps`)
 ] {
   if ($work | path exists) {
     if not ($work | path join $MARKER | path exists) {
@@ -126,6 +167,9 @@ export def steps [
     timed $ws "status" { ^$jj status } | ignore
     let r = timed $ws "status" { ^$jj status }
     $rows = ($rows | append {step: $"jj status \(warm, ($top) entered)", secs: $r.secs})
+  }
+  if $include != null {
+    $rows = ($rows | append (metadata-steps $jj $ws $work $include.0 $include.1))
   }
   rm -r $work
   {rows: $rows, files: $files, state_bytes: $state, tree_state_bytes: $tree_state, blobs: $blobs, ls_sha256: $ls_sha256}
