@@ -33,7 +33,7 @@ Short answer:
 - **Fallback:** a separate private repo on top of the public one, when the
   gate fails the go/no-go in §7.
 
-Sources: tags in brackets, list in §10. Repo facts come from
+Sources: tags in brackets, list in §11. Repo facts come from
 `docs/josh.md`, `docs/jj.md` and `spec/layers.md`.
 
 ## 1. Threat model
@@ -1199,7 +1199,7 @@ gc are in place (K1-K4, B1-B4, GC1).
    `LAYER_READERS` to a local `git push` as environment variables
    (`scripts/audience-mirror.nu`). Only a local transport takes them to
    the upstream hook. Restricted users lose host pull requests and CI
-   statuses. Open: a review path for their pushes.
+   statuses. Open: a review path for their pushes (proposal: §10).
 7. **Test tool.** `git-http --auth` checks no password. A real host gives
    the auth and `REMOTE_USER`.
 8. **Times.** Measured on a loaded machine (see §8.4, §8.7); repeat on an
@@ -1383,13 +1383,205 @@ lower than §8.7 because the load was lower.
    self-hosted bare repo with a pre-receive hook, not GitHub. Reason:
    only a local transport takes `LAYER_READERS` from the push-back to
    the upstream hook (§8.6 item 6). Restricted users lose host pull
-   requests and CI statuses. Open: a review path for their pushes.
+   requests and CI statuses. Open: a review path for their pushes
+   (proposal: §10).
 5. Who maps a user to `readers` names: the same source as `owners`
    (`docs/josh.md` §8.4 question 1)?
 6. Are secret layers always leaves (nothing public above them, which R1
    gives), or must a secret layer sit in the middle of the tree?
 
-## 10. Sources
+## 10. Review path for restricted users (PROPOSAL, 2026-12-30)
+
+Status: proposal. Nothing in this section is built. It answers the open
+point of `PLAN.md` §5 question 3 and §8.6 item 6.
+
+Marks: **(repo)** is a fact from a file in this repo. **(gen)** is
+general knowledge about other tools. It is not tested here.
+
+### 10.1 Problem
+
+- A restricted user works only through the mirror of its audience. A
+  push to a layer ref goes to the upstream branch at once, through the
+  push-back (§8.2 step 5) (repo).
+- The upstream checks only the hook rules: S1, E10, E12, rule 10 and
+  W2 (spec §8) (repo). Spec §8 rule 7 says: "Review by owners is a
+  code-review rule, not a push rule" (repo). No step makes an owner
+  look at the change.
+- The upstream is a self-hosted bare repo (§9 question 4). So
+  restricted users have no host pull requests, no review and no CI
+  statuses (§8.6 item 6) (repo).
+- The mirror pre-receive refuses each ref that is not a layer ref
+  (`not-a-layer-ref` in `scripts/audience-mirror.nu`) (repo). So a
+  user cannot store a change for review on the mirror today.
+
+| ID | Requirement |
+|---|---|
+| V1 | The owners of each changed layer can review and approve the change before it reaches the upstream. |
+| V2 | CI runs on the change before the merge, and the author sees the result. |
+| V3 | The author and the audience learn nothing of hidden layers (§1.2): not from CI output, approvals or refusals. |
+| V4 | M1 stays: a push that reaches the upstream returns when all mirrors have the commit (§8.2). |
+| V5 | One history: the upstream stays the only source. Review data never makes a second line of commits. |
+
+### 10.2 Constraints from the current design
+
+1. Commit IDs differ between the mirror and the upstream (§8.3)
+   (repo). An approval of a mirror commit does not name the upstream
+   commit. The push-back makes the upstream commit only at merge time
+   (§8.2 step 4) (repo).
+2. Model A layer filters keep real paths: remap is opt-in (`PLAN.md`
+   §5 question 2) (repo). The reverse filter copies the hidden subtrees
+   of the parent (§8.2 step 4) (repo). So the diff of the upstream
+   commit is the diff of the mirror commit, and their `git patch-id`
+   is the same (gen: patch-id hashes only the diff).
+3. S3 cannot run in a CI that does not have the hidden layers (spec §8
+   rule 8: "Rule 9 (S3) does not apply") (repo). `layer hook ci`
+   applies rule 10 with `--author-readers` and writes hidden errors to
+   `--notify-out` (`src/main.rs`) (repo).
+4. A hidden-layer owner cannot block a restricted change in a way that
+   the author sees. A block tells the author that a hidden layer
+   depends on the path. This is the reason for rule 10 (§9 question 2)
+   (repo). Hidden owners get the notify record and fix forward.
+5. A CI job of a secret layer must run on trusted runners. Its logs
+   are a leak path (§1.1, row CI) (repo).
+
+### 10.3 Options
+
+**(a) Review refs on the audience mirror.** The author pushes to a
+review ref on its own mirror, for example
+`refs/review/layer/<id>/<branch>/<topic>`. The mirror stores the ref.
+It does not push back. Owners fetch the ref and review the projected
+diff. The merge is a push of the approved commit to the layer ref:
+the existing push-back. Two variants:
+
+- (a1) A self-hosted forge per audience mirror (gen: Forgejo and Gitea
+  have pull requests, review, branch protection and CI runners). The
+  forge holds the mirror repo. Its merge must run the push-back. Gen:
+  these forges run server-side repo hooks on a merge, with their own
+  pusher variables, not `REMOTE_USER`. Not tested here. Gen: Gerrit has
+  native `refs/for/<branch>`, but its submit does not run repo hooks,
+  so it needs a plugin for the push-back.
+- (a2) A minimal tool in `scripts/audience-mirror.nu`. The mirror
+  pre-receive accepts the review namespace. An owner approves with a
+  push of `refs/review/.../<topic>/approve/<user>` at the reviewed
+  commit. The mirror auth gives the user (`REMOTE_USER`) (repo). The
+  hook writes an approval only for that user, and only if the user is
+  an owner of a changed layer. No signature is necessary: the mirror
+  host is trusted. Comments stay out of band (mail, chat) or go in
+  notes.
+
+CI for (a) runs in two zones:
+
+- Audience CI runs on the projected tree (a clone of the review ref).
+  It can run on runners that the audience can see. It runs `layer
+  check` on the view and the tests of the readable layers. The author
+  sees its output.
+- Trusted CI runs next to the builder. It makes the upstream candidate
+  with the reverse filter, as the push-back step 4 does, but it does
+  not push. It runs `layer hook ci --base <upstream tip> --head
+  <candidate> --author-readers <audience readers> --notify-out <log>`
+  and the full build. The author sees only the jobs of readable layers.
+  A hidden failure goes to the notify log, as rule 10 does. This is the
+  only place where secret-layer checks run before the merge. The
+  upstream hook runs S3 again at the merge.
+
+**(b) One forge in front of the upstream, with projected pull requests
+per audience.** The forge holds the full monorepo. Each audience sees a
+filtered diff of each pull request. Gen: no common forge has read
+rights per path; Gerrit has rights per ref only [gerrit-acl]. So the
+forge must make the projections itself. Each page, API call, search
+index, notification and fetch of `refs/pull/*` is a leak path. Every
+hidden object is behind restricted reads, as with the gate (§8.5: a
+parser bug is a full leak) (repo). It opens the upstream to restricted
+users, against §9 question 4 (repo). Its merge does not give
+`LAYER_READERS` to the hook unless someone changes the forge: only a
+local transport takes the variables (§8.6 item 6) (repo).
+
+**(c) Owner approval checked in the pre-receive.** The review is out
+of band, for example patches by mail (gen: `git format-patch`, `git
+send-email`, `git am`). An owner signs an approval of the patch-id of
+the change (constraint 2) with an SSH or GPG key (gen: Git signs with
+SSH keys since 2.34). The approval goes in a commit trailer or a note.
+The upstream hook gets a new rule: a change to the own files of layer X
+needs a valid approval by an owner of X. This changes spec §8 rule 7.
+A trailer changes the commit ID, so the author amends after the review.
+A note ref is not a layer ref, so the mirror refuses it today (repo).
+CI can be a second approver: a trusted CI key signs the patch-id after
+a green run.
+
+**(d) Post-push review and revert.** Pushes stay direct. The upstream
+post-receive adds one review record for each accepted push and changed
+layer, as the notify log does (spec §8 rule 10) (repo). `layer notify
+list` shows the records to the owners. An owner acknowledges or
+reverts. Trusted CI runs on the upstream after the push. The author
+sees no CI result.
+
+### 10.4 Comparison
+
+| | (a1) forge per mirror | (a2) review refs, minimal | (b) one forge, projections | (c) signed approval in hook | (d) post-push review |
+|---|---|---|---|---|---|
+| Reviewer sees | Projected diff, web UI, comments | Projected diff with `git fetch`, `git log -p`, `git range-diff` | Full or projected diff, web UI | Patch by mail | Upstream commit, after the push |
+| What leaks | Nothing new: the forge holds only the audience mirror. If one forge serves many audiences, its repo ACL guards the secret mirrors | Nothing new: review refs hold only audience objects | Hidden objects through each forge read path | Nothing new | Nothing new |
+| CI | Forge runners on the projected view; trusted CI posts a redacted status | Audience CI on the review ref; trusted CI on the candidate | Full CI on the upstream; each status redacted per audience | None before the merge, unless CI signs an approval | Trusted CI after the push only |
+| Secret checks (S3, hidden builds) | Trusted CI; S3 again in the upstream hook | Trusted CI; S3 again in the upstream hook | In the forge, full tree | Upstream hook only | Upstream hook, CI after the push |
+| M1 impact | None for review pushes (no upstream). Merge = push-back: M1 as today, inside the forge merge (gen: forge hook timeouts; push-back 12-26 s at 1M, §8.7) | None for review pushes. Merge = push-back: M1 as today | Needs a new forge-to-mirror sync; not designed | None: one more hook check | None |
+| One history | Kept: review refs stay in the mirror | Kept | Kept, but forge refs hold full commits | Kept | Kept |
+| Ops cost | One forge (database, users, runners) per audience | Mirror refs; a timer deletes old review refs | One custom forge: high | Key registry for owners and CI | Lowest |
+| Git compatibility | Plain Git plus forge UI | Plain Git | Plain Git plus forge UI | Plain Git plus signing and mail setup | Plain Git |
+| Work to build | Spike: the forge merge runs the push-back with the right identity; map forge users to owners and readers | Medium: hook namespace, approve and merge rules, CI glue | Large: path ACLs in a forge | Medium: hook rule, approval format, key registry, spec change | Small: record kind, `ack` exists |
+| Meets V1-V5 | All, if the spike passes | All | Fails V3; breaks §9 question 4 | V1, V3-V5; V2 weak | V3-V5 only |
+
+### 10.5 Rules for every option
+
+1. Review refs and approvals are not layer refs. They never go to the
+   upstream and never start a push-back.
+2. Revocation (§8.6 item 4) also deletes the review refs of a layer
+   that leaves the allowlist, before `gc --prune=now`. Else the review
+   refs keep its objects (case A2, §8.4).
+3. The merge check binds an approval to the exact commit (a2) or to
+   its patch-id (c). A rebase needs a new approval. A policy can keep
+   the approval when the patch-id stays the same.
+4. A hidden owner never blocks a restricted change in a visible way
+   (constraint 4). Hidden breakage goes to the notify log.
+5. Messages of the review tool follow §6.3 rule 3: no hidden path,
+   layer ID or message. A comment of a hidden owner is a policy risk,
+   the same as the commit message rule (§7.1).
+6. The time of a trusted CI run is a weak side channel: hidden builds
+   make it longer. Report the status only when all jobs end.
+
+### 10.6 Recommendation
+
+Build **(a2)**: review refs on the audience mirror, approvals that the
+mirror hook writes from the mirror auth, the merge through the existing
+push-back, and trusted CI on the reverse-filtered candidate.
+
+Reason:
+
+- It keeps M1 and one history as they are. Review pushes do not touch
+  the upstream. The merge is the push-back that §8.4 tests.
+- It adds no trusted component behind restricted reads. The mirror
+  holds only audience objects (§8.5).
+- It uses built parts: push-back steps 1-4, `REMOTE_USER` and
+  `users.tsv`, `layer hook ci --author-readers --notify-out` and the
+  notify log.
+- It works with each Git client, and agents can use it.
+- (a1) can come later on the same refs, for a web UI, if the forge
+  spike passes. (d) stays as the safety net: the notify log exists.
+  (c) is the fallback when review must work without the mirror host,
+  for example for patches by mail.
+
+First build step: the mirror pre-receive accepts
+`refs/review/layer/<id>/<branch>/<topic>` for an allowed layer on a
+mirrored branch. The commit must descend from the layer ref. Only the
+user who made the topic can move or delete it. The hook stores the ref.
+It does not push back and does not refresh. Revocation deletes the
+review refs of the layer. Test it in `scripts/audience-mirror-e2e.nu`:
+a stored review ref with no upstream change, a refused write by another
+user, and the delete on revocation. Next steps: `approve/<user>` refs
+with the owner check; a merge rule that needs an owner approval of each
+changed layer and a green trusted CI record; then the trusted CI
+runner.
+
+## 11. Sources
 
 Read on 2026-12-26.
 
