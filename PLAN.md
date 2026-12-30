@@ -220,8 +220,10 @@ Status (2026-12-30), from `docs/phase4.md` §3, `docs/jj-vfs-eval.md`,
 - On jj-server, a layer workspace downloads only closure objects, with
   the same tree IDs as on Git (`crates/jj-layer-server`, own workspace).
 - Left: the first check-out of a full view (file writes, bound by the
-  APFS create rate) and the full view build after a `sealed` or
-  `include` change.
+  APFS create rate). A `sealed`, `slots`, `dropins` or `include` change
+  now patches the view (`docs/jj.md` §8.6.5). Only an added or removed
+  `LAYER.toml` and a closure change in a remapped view still build the
+  full view.
 
 #### S3-compatible remote state
 
