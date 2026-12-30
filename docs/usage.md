@@ -61,7 +61,7 @@ layer view product --out /tmp/view   # also write the view files
 | Phase 1 sparse Git | Model A: the closure at repo paths. | You use plain Git and a monorepo clone. |
 | Josh clone | Model A, optional remap. Per-layer history. | You want a small repo for one layer, with plain Git. |
 | jj layer workspace | Model B: the live view, contributions applied. | You edit overrides, slots or drop-ins, or you want the view on disk. |
-| Tree clone (Git) | Model A: all layer directories, empty; the files of the layers you enter. | You work in a tree of nested layers and want only what you open (§3.5). |
+| Tree clone (Git) | Model A: the files of the layers you enter. A layer that you do not enter has no directory; `layer ls` lists all layers. | You work in a tree of nested layers and want only what you open (§3.5). |
 
 Model A shows contributions as files under `<layer>/.layer/tree/`. Model
 B shows them at their target paths. `mise run cross-client` checks that

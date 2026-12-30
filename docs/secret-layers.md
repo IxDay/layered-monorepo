@@ -20,7 +20,8 @@ Short answer:
   leak a hidden object. It hides content and names. It costs one store
   per audience and a slower push: a push returns only when all mirrors
   have the commit. It leaks the messages, authors and dates of
-  cross-layer commits, and it has new commit IDs.
+  cross-layer commits (accepted 2026-12-30, §7.1), and it has new
+  commit IDs.
 - **Alternative:** a gate in front of josh-proxy that serves each user
   only an allowlist of exact layer filters, plus a pre-receive rule that a
   restricted push keeps hidden content (§7). It reuses Phase 2b. It has
@@ -271,7 +272,7 @@ needs no new filter code.
 | Secret S overrides, fills a slot of, or adds a drop-in to public P | Yes | The contribution is an own file of S (`S/.layer/tree/...`, spec §4.1), so it is secret. Public views do not apply it: only views of layers above S do, and they are secret by R1. |
 | `sealed` path of P | Same as today | The server sees all, so E2 works. |
 | P changes a file that S overrides | Allowed | S becomes stale (W1). The author of P cannot see it. CI with full access must report W1 to the owners of S. |
-| P deletes a file that S overrides | Policy (open question 2) | The override of S becomes E4 at the new commit. Spec §8 S1 refuses the push for a reason the pusher cannot see. |
+| P deletes a file that S overrides | Yes (decided 2026-12-30, §9 question 2) | The override of S becomes E4 at the new commit. The push is accepted, and the owners of S get a notice (being built). Today spec §8 S1 refuses the push, for a reason the pusher cannot see. |
 | Drop-in name clash (E6) between S and a public layer Q | Only in views above both, which are secret | The error is about S; report it with redaction (§6.3). |
 
 ### 6.3 Push-back from a restricted client
@@ -294,8 +295,11 @@ the layers the pusher may not read, at the old tip and at the new tip.
    hidden layer" with the error code, and no path, layer ID or message.
    The full text goes to the server log and to the owners of the layer.
 4. **No new errors (S1).** A public change can make a hidden layer fail
-   (case "P deletes a file that S overrides"). Default: refuse with a
-   redacted message (rule 3), so the tree stays valid. Open question 2.
+   (case "P deletes a file that S overrides"). Decided 2026-12-30
+   (§9 question 2): accept the push, and notify the owners of the
+   hidden layer (being built). Reason: a refusal, even with a redacted
+   message (rule 3), tells the pusher that a hidden layer depends on
+   the path. W1 already accepts "P changes a file that S overrides".
 5. **Identity.** The gate gives the hook the pusher's readable layers, as
    it gives `LAYER_OWNERS` today. Missing = reads nothing (fail closed).
 
@@ -331,7 +335,9 @@ crafted merge.
    josh-proxy. The gate stays documented as the alternative (§7.3-7.4).
 3. Accept the cross-layer message leak, with a rule: a commit that touches
    a secret layer and a public layer must have a message that is fine for
-   all readers. Optional: a hook warning.
+   all readers. Decided 2026-12-30 (§9 question 3), with a pre-commit
+   and pre-receive warning (being built). The author and the date of
+   such a commit leak too.
 4. Keep option b (variant 2) as the fallback if §7.3 says no-go.
 5. Revisit option c (real IDs) only with Phase 4, if a custom server is
    built.
@@ -1183,6 +1189,12 @@ gc are in place (K1-K4, B1-B4, GC1).
    pushes wait during it.
 6. **Upstream access.** The upstream must still be closed to restricted
    users (§2.3). The mirror host needs only repo-level permissions.
+   Decided 2026-12-30 (§9 question 4): the upstream is a self-hosted
+   bare repo with a pre-receive hook, not GitHub. The push-back gives
+   `LAYER_READERS` to a local `git push` as environment variables
+   (`scripts/audience-mirror.nu`). Only a local transport takes them to
+   the upstream hook. Restricted users lose host pull requests and CI
+   statuses. Open: a review path for their pushes.
 7. **Test tool.** `git-http --auth` checks no password. A real host gives
    the auth and `REMOTE_USER`.
 8. **Times.** Measured on a loaded machine (see §8.4, §8.7); repeat on an
@@ -1349,12 +1361,23 @@ lower than §8.7 because the load was lower.
    hide names and existence, with one mirror per audience (§8). Option
    c needs read ACLs on a server, and no such server exists.
 2. A public push that breaks a hidden layer (§6.3 rule 4): refuse with a
-   redacted message, or accept and notify the owners of S?
+   redacted message, or accept and notify the owners of S? Decided
+   2026-12-30: accept, and notify the owners of S (being built). A
+   refusal tells the pusher that a hidden layer depends on the path,
+   against the decision to hide existence (question 1). W1 already
+   accepts "P changes a file that S overrides" (§6.2).
 3. Is the cross-layer message leak acceptable with a message rule, or must
    a commit that touches a secret layer be split (which breaks
-   atomicity)?
+   atomicity)? Decided 2026-12-30: accept the leak, with the message
+   rule (§7.1 item 3) and a pre-commit and pre-receive warning (being
+   built). The author and the date leak too.
 4. Can the monorepo host be closed to restricted users, with all daily
-   access through the gate (§2.3)? A hosted service may make this hard.
+   access through the mirror of their audience (§8)? A hosted service
+   may make this hard. Decided 2026-12-30: close it. The upstream is a
+   self-hosted bare repo with a pre-receive hook, not GitHub. Reason:
+   only a local transport takes `LAYER_READERS` from the push-back to
+   the upstream hook (§8.6 item 6). Restricted users lose host pull
+   requests and CI statuses. Open: a review path for their pushes.
 5. Who maps a user to `readers` names: the same source as `owners`
    (`docs/josh.md` §8.4 question 1)?
 6. Are secret layers always leaves (nothing public above them, which R1
