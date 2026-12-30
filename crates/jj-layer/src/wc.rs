@@ -57,7 +57,7 @@ use jj_lib::working_copy::{
 use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, WorkspaceLoaderFactory as _};
 use layer::model::{
     Blobs, ContribToml, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, entered_id, entered_layers,
-    entered_of, is_reserved, layer_candidates, layer_file_id, prefix, view_name,
+    entered_of, is_reserved, layer_candidates, layer_file_id, prefix, under, view_name,
 };
 use layer::remap::Remap;
 use layer::writeback::{Change, RepoChange, contrib_file, tree_path, write_back};
@@ -389,16 +389,26 @@ pub(crate) async fn closure_ids(
     tree: &MergedTree,
     layer: &str,
 ) -> Result<BTreeSet<String>, BoxError> {
-    let mut seen = BTreeSet::new();
+    Ok(closure_graph(tree, layer).await?.into_keys().collect())
+}
+
+/// The include graph of the closure of `layer` in `tree`: each closure
+/// layer (`closure_ids`) with its `include` list. An entered set includes
+/// its entered layers.
+async fn closure_graph(
+    tree: &MergedTree,
+    layer: &str,
+) -> Result<BTreeMap<String, Vec<String>>, BoxError> {
+    let mut seen = BTreeMap::new();
     let mut todo = match entered_of(layer) {
         Some(entered) => {
-            seen.insert(layer.to_string());
+            seen.insert(layer.to_string(), entered.clone());
             entered
         }
         None => vec![layer.to_string()],
     };
     while let Some(id) = todo.pop() {
-        if seen.contains(&id) {
+        if seen.contains_key(&id) {
             continue;
         }
         // Not a layer: a reserved path, or not a valid path.
@@ -417,10 +427,28 @@ pub(crate) async fn closure_ids(
             Ok(Some(TreeValue::Symlink(_))) | Err(_) => LayerToml::default(),
             Ok(_) => continue,
         };
-        seen.insert(id);
-        todo.extend(cfg.include);
+        todo.extend(cfg.include.iter().cloned());
+        seen.insert(id, cfg.include);
     }
     Ok(seen)
+}
+
+/// The closure of `id` in an include graph of `closure_graph` (with `id`).
+fn graph_closure(graph: &BTreeMap<String, Vec<String>>, id: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![id];
+    while let Some(cur) = todo.pop() {
+        if !seen.insert(cur.to_string()) {
+            continue;
+        }
+        let include = graph.get(cur).into_iter().flatten();
+        todo.extend(
+            include
+                .filter(|i| graph.contains_key(*i))
+                .map(String::as_str),
+        );
+    }
+    seen
 }
 
 /// A matcher for the directories of the layers `ids`.
@@ -924,29 +952,40 @@ fn view_fields(content: &[u8]) -> [Vec<String>; 4] {
     [c.include, c.slots, c.dropins, c.sealed]
 }
 
-/// Repo view paths whose view entry can change when the `LAYER.toml` or
-/// `contrib.toml` at `path` changes from `old` to `new`, besides `path`
-/// itself. `ids` is the closure of the layer in `new`.
+/// What a change of the `LAYER.toml` or `contrib.toml` at `path` from
+/// `old` to `new` changes in the view, besides `path` itself. `ids` is the
+/// closure of the layer in `new`, `entered` the layers of `ids` that are
+/// not in the closure in `old` (`ClosureMoves`). Adds to `targets` the
+/// repo view paths whose entry can change, and to `prefixes` the changed
+/// `slots`, `dropins` and `sealed` entries: these decide which
+/// contributions at or below them are valid.
 ///
 /// - `contrib.toml` of a closure layer: the targets whose records differ.
 ///   The model reads a record only at its target.
 /// - `contrib.toml` of another layer: none. Only closure layers
 ///   contribute to the view.
-/// - `LAYER.toml` of a layer in both trees: none if `view_fields` are
-///   equal, or if the layer is outside the closure. Else a full build.
+/// - `LAYER.toml` of a closure layer in both trees: the changed `slots`,
+///   `dropins` and `sealed` entries. An `include` change changes the
+///   closure graph, which `closure_targets` reads.
+/// - Metadata of a layer outside the closure or of an `entered` layer:
+///   none. `closure_targets` re-resolves all paths of an entered layer.
 /// - An added or removed `LAYER.toml` changes the owner of paths: a
 ///   full build.
 ///
 /// It reads no blob of a layer outside the closure: a partial clone does
-/// not fetch them (`view_reads`).
+/// not fetch them (`view_reads`). It reads no blob of `old` for an
+/// `entered` layer: `old` did not need it.
 async fn metadata_targets(
     old: &MergedTree,
     new: &MergedTree,
     ids: &BTreeSet<String>,
+    entered: &BTreeSet<String>,
     path: &str,
-) -> Result<Result<BTreeSet<String>, Fallback>, BoxError> {
+    targets: &mut BTreeSet<String>,
+    prefixes: &mut BTreeSet<String>,
+) -> Result<Result<(), Fallback>, BoxError> {
     if let Some(id) = layer_file_id(path)
-        && !ids.contains(&id)
+        && (!ids.contains(&id) || entered.contains(&id))
     {
         let rp = repo_path(path)?;
         let present = (
@@ -954,12 +993,12 @@ async fn metadata_targets(
             new.path_value(&rp).await?.is_present(),
         );
         return Ok(match present {
-            (true, true) => Ok(BTreeSet::new()),
+            (true, true) => Ok(()),
             _ => Err("a LAYER.toml was added or removed"),
         });
     }
-    if metadata_of(path).is_none_or(|id| !ids.contains(&id)) {
-        return Ok(Ok(BTreeSet::new()));
+    if metadata_of(path).is_none_or(|id| !ids.contains(&id) || entered.contains(&id)) {
+        return Ok(Ok(()));
     }
     let (before, after) = match (
         file_content(old, path).await?,
@@ -969,23 +1008,211 @@ async fn metadata_targets(
         (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
     };
     if layer_file_id(path).is_some() {
-        return Ok(match (before, after) {
-            (Some(b), Some(a)) if view_fields(&b) == view_fields(&a) => Ok(BTreeSet::new()),
-            (Some(_), Some(_)) => Err("a LAYER.toml field that the view reads changed"),
-            _ => Err("a LAYER.toml was added or removed"),
-        });
+        let (Some(b), Some(a)) = (before, after) else {
+            return Ok(Err("a LAYER.toml was added or removed"));
+        };
+        // `include` (index 0): `closure_targets`.
+        let (b, a) = (view_fields(&b), view_fields(&a));
+        for (b, a) in b.iter().zip(&a).skip(1) {
+            let changed = b.iter().filter(|s| !a.contains(s));
+            prefixes.extend(changed.chain(a.iter().filter(|s| !b.contains(s))).cloned());
+        }
+        return Ok(Ok(()));
     }
     let (b, a) = (
         contrib_records(before.as_deref()),
         contrib_records(after.as_deref()),
     );
     // A record at an invalid path matches no file.
-    Ok(Ok(b
-        .keys()
-        .chain(a.keys())
-        .filter(|t| b.get(*t) != a.get(*t) && RepoPathBuf::from_internal_string(*t).is_ok())
-        .cloned()
-        .collect()))
+    targets.extend(
+        b.keys()
+            .chain(a.keys())
+            .filter(|t| b.get(*t) != a.get(*t) && RepoPathBuf::from_internal_string(*t).is_ok())
+            .cloned(),
+    );
+    Ok(Ok(()))
+}
+
+/// The targets of the contributions of layer `id` in `tree`: its
+/// `.layer/tree/` files and its `contrib.toml` records. Nothing for the ID
+/// of an entered set. `Err(Fallback)` if its `contrib.toml` is not a file.
+async fn contrib_targets(
+    tree: &MergedTree,
+    id: &str,
+) -> Result<Result<BTreeSet<String>, Fallback>, BoxError> {
+    let mut out = BTreeSet::new();
+    if entered_of(id).is_some() {
+        return Ok(Ok(out));
+    }
+    let dir = format!("{}.layer/tree", prefix(id));
+    let matcher = PrefixMatcher::new([repo_path(&dir)?]);
+    let mut entries = tree.entries_matching(&matcher);
+    while let Some((path, value)) = entries.next().await {
+        value?;
+        out.extend(view_targets(path.as_internal_file_string()).skip(1));
+    }
+    match file_content(tree, &contrib_file(id)).await? {
+        Ok(content) => {
+            let records = contrib_records(content.as_deref()).into_keys();
+            out.extend(records.filter(|t| RepoPathBuf::from_internal_string(t).is_ok()));
+        }
+        Err(e) => return Ok(Err(e)),
+    }
+    Ok(Ok(out))
+}
+
+/// How the closure of the view changed from `old` to `new`.
+struct ClosureMoves {
+    /// Layers in the closure in `new` only.
+    entered: BTreeSet<String>,
+    /// Layers in the closure in `old` only.
+    left: BTreeSet<String>,
+    /// Layers in both closures whose own closure changed, each with the
+    /// layers that came into or left it.
+    changed: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ClosureMoves {
+    fn of(old: &BTreeMap<String, Vec<String>>, new: &BTreeMap<String, Vec<String>>) -> Self {
+        let entered = new.keys().filter(|l| !old.contains_key(*l)).cloned();
+        let left = old.keys().filter(|l| !new.contains_key(*l)).cloned();
+        let mut changed = BTreeMap::new();
+        for id in old.keys().filter(|l| new.contains_key(*l)) {
+            let (b, a) = (graph_closure(old, id), graph_closure(new, id));
+            if b != a {
+                changed.insert(id.clone(), b.symmetric_difference(&a).cloned().collect());
+            }
+        }
+        ClosureMoves {
+            entered: entered.collect(),
+            left: left.collect(),
+            changed,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entered.is_empty() && self.left.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Repo view paths whose view entry can change when the closure graph
+/// changes as `moves` tells (spec §4.3), with the layers of `old` and
+/// `new` the same (an added or removed `LAYER.toml` makes `patch_view`
+/// fall back):
+///
+/// - An entered or a left layer: its own files and its contributions. The
+///   pruned walk of just these layers (`closure_entries`) lists them; a
+///   left layer in `old`, whose metadata is local.
+/// - A layer X whose own closure changed by the layers D: its
+///   contributions decide the view only where they are valid (E1: the
+///   owner is in the closure of X) and where they win (the order of X and
+///   each layer of D changed). So its contributions at a path that a layer
+///   of D owns or contributes to. Other paths keep their owner, their
+///   valid contributions and their winner.
+///
+/// Reads tree objects, and the `contrib.toml` of the layers it lists.
+async fn closure_targets(
+    old: &MergedTree,
+    new: &MergedTree,
+    moves: &ClosureMoves,
+    limit: usize,
+    targets: &mut BTreeSet<String>,
+) -> Result<Result<(), Fallback>, BoxError> {
+    for (tree, ids) in [(new, &moves.entered), (old, &moves.left)] {
+        if ids.is_empty() {
+            continue;
+        }
+        for (path, _) in closure_entries(tree, ids).await? {
+            targets.extend(view_targets(path.as_internal_file_string()));
+            if targets.len() > limit {
+                return Ok(Err("too many paths"));
+            }
+        }
+        for id in ids {
+            match contrib_targets(tree, id).await? {
+                Ok(t) => targets.extend(t),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+    }
+    let mut contribs: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    let mut layers = HashMap::new();
+    for (id, delta) in &moves.changed {
+        let own = match contrib_targets(new, id).await? {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        if own.is_empty() {
+            continue;
+        }
+        for d in delta {
+            if !contribs.contains_key(d.as_str()) {
+                let tree = if moves.left.contains(d) { old } else { new };
+                match contrib_targets(tree, d).await? {
+                    Ok(t) => contribs.insert(d, t),
+                    Err(e) => return Ok(Err(e)),
+                };
+            }
+        }
+        for t in own {
+            let shared = delta.iter().any(|d| contribs[d.as_str()].contains(&t));
+            if shared
+                || owner_of(new, &mut layers, &t)
+                    .await?
+                    .is_some_and(|o| delta.contains(&o))
+            {
+                targets.insert(t);
+            }
+        }
+        if targets.len() > limit {
+            return Ok(Err("too many paths"));
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Repo view paths whose view entry can change when the `slots`,
+/// `dropins` or `sealed` entries `prefixes` changed: the contributions of
+/// the closure layers `ids` at or below each entry (spec §4.2). An entry
+/// that is no valid path matches no path (`Repo::sealed_entry`).
+async fn prefix_targets(
+    new: &MergedTree,
+    ids: &BTreeSet<String>,
+    prefixes: &BTreeSet<String>,
+    targets: &mut BTreeSet<String>,
+) -> Result<Result<(), Fallback>, BoxError> {
+    let prefixes: Vec<&String> = prefixes
+        .iter()
+        .filter(|s| !s.is_empty() && RepoPathBuf::from_internal_string(*s).is_ok())
+        .collect();
+    if prefixes.is_empty() {
+        return Ok(Ok(()));
+    }
+    let ids = ids.iter().filter(|id| entered_of(id).is_none());
+    let mut dirs = Vec::new();
+    for id in ids.clone() {
+        for s in &prefixes {
+            dirs.push(repo_path(&tree_path(id, s))?);
+        }
+    }
+    let matcher = PrefixMatcher::new(&dirs);
+    let mut entries = new.entries_matching(&matcher);
+    while let Some((path, value)) = entries.next().await {
+        value?;
+        targets.extend(view_targets(path.as_internal_file_string()));
+    }
+    for id in ids {
+        let content = match file_content(new, &contrib_file(id)).await? {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let records = contrib_records(content.as_deref()).into_keys();
+        targets.extend(records.filter(|t| {
+            prefixes.iter().any(|s| t == *s || under(t, s))
+                && RepoPathBuf::from_internal_string(t).is_ok()
+        }));
+    }
+    Ok(Ok(()))
 }
 
 fn resolved(t: &MergedTree) -> bool {
@@ -1078,24 +1305,45 @@ async fn owned_by(
         if ids.contains(&d) {
             return Ok(true);
         }
-        let is_layer = match cache.get(&d) {
-            Some(b) => *b,
-            None => {
-                let file = format!("{}{LAYER_FILE}", prefix(&d));
-                let b = layer_file_id(&file).is_some()
-                    && matches!(
-                        tree.path_value(&repo_path(&file)?).await?.as_resolved(),
-                        Some(Some(TreeValue::File { .. } | TreeValue::Symlink(_)))
-                    );
-                cache.insert(d, b);
-                b
-            }
-        };
-        if is_layer {
+        if is_layer(tree, cache, &d).await? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether directory `d` of the resolved `tree` is a layer for the model
+/// (`cache` keeps the answer).
+async fn is_layer(
+    tree: &MergedTree,
+    cache: &mut HashMap<String, bool>,
+    d: &str,
+) -> Result<bool, BoxError> {
+    if let Some(b) = cache.get(d) {
+        return Ok(*b);
+    }
+    let file = format!("{}{LAYER_FILE}", prefix(d));
+    let b = layer_file_id(&file).is_some()
+        && matches!(
+            tree.path_value(&repo_path(&file)?).await?.as_resolved(),
+            Some(Some(TreeValue::File { .. } | TreeValue::Symlink(_)))
+        );
+    cache.insert(d.to_string(), b);
+    Ok(b)
+}
+
+/// The owner of repo path `p` in the resolved `tree` (`Repo::owner`).
+async fn owner_of(
+    tree: &MergedTree,
+    cache: &mut HashMap<String, bool>,
+    p: &str,
+) -> Result<Option<String>, BoxError> {
+    for d in layer_candidates(p).into_iter().skip(1) {
+        if is_layer(tree, cache, &d).await? {
+            return Ok(Some(d));
+        }
+    }
+    Ok(None)
 }
 
 /// The closure of `layer` in `tree` if an incremental update can use it:
@@ -1114,10 +1362,13 @@ async fn patch_closure(
 /// The view of `new`, as a patch of `old_view` (the view of `old`) at the
 /// paths that differ between `old` and `new`. `MergedTree::diff` skips
 /// equal subtrees, so the cost is O(changes). A changed `LAYER.toml` or
-/// `contrib.toml` adds the targets of `metadata_targets`. `Err(Fallback)`
-/// when only a full build is sure: a tree has a conflict, the layer is
-/// missing, a metadata change needs it, too many paths differ, or a path
-/// does not map to the view.
+/// `contrib.toml` adds the targets of `metadata_targets`, a changed
+/// closure those of `closure_targets`, and a changed `slots`, `dropins`
+/// or `sealed` entry those of `prefix_targets`. `Err(Fallback)` when only
+/// a full build is sure: a tree has a conflict, the layer is missing in
+/// `old` or `new`, a `LAYER.toml` was added or removed, the closure of a
+/// remapped view changed (the map changes), too many paths differ, or a
+/// path does not map to the view.
 async fn patch_view(
     old: &MergedTree,
     old_view: &MergedTree,
@@ -1128,18 +1379,28 @@ async fn patch_view(
     if !resolved(old) || !resolved(old_view) {
         return Ok(Err("conflict"));
     }
-    let Some(ids) = patch_closure(new, layer).await? else {
+    if !resolved(new) {
         return Ok(Err("conflict or no layer"));
-    };
-    // `metadata_targets` reads metadata of `old`: in a partial clone, only
-    // that of its closure is local (`view_reads`).
-    if closure_ids(old, layer).await? != ids {
-        return Ok(Err("the closure changed"));
     }
-    // Only the closure dirs can change the view (`read_tree` reads no
-    // more), so the diff skips the rest of the repo. A closure change
-    // changes the `include` of a layer in both closures: a full build.
-    let matcher = closure_matcher(&ids)?;
+    let graph = closure_graph(new, layer).await?;
+    if !graph.contains_key(layer) {
+        return Ok(Err("conflict or no layer"));
+    }
+    let old_graph = closure_graph(old, layer).await?;
+    if !old_graph.contains_key(layer) {
+        return Ok(Err("no layer in the old tree"));
+    }
+    let ids: BTreeSet<String> = graph.keys().cloned().collect();
+    let moves = ClosureMoves::of(&old_graph, &graph);
+    if remap && !moves.is_empty() {
+        return Ok(Err("the closure of a remapped view changed"));
+    }
+    // Only the dirs of the two closures can change the view (`read_tree`
+    // reads no more), so the diff skips the rest of the repo. It sees an
+    // added or removed `LAYER.toml` in a left layer too.
+    let mut dirs = ids.clone();
+    dirs.extend(moves.left.iter().cloned());
+    let matcher = closure_matcher(&dirs)?;
     let limit = patch_limit();
     let mut targets = BTreeSet::new();
     let mut metadata = Vec::new();
@@ -1159,22 +1420,41 @@ async fn patch_view(
             return Ok(Err("too many paths"));
         }
     }
+    let mut prefixes = BTreeSet::new();
     for p in &metadata {
-        match metadata_targets(old, new, &ids, p).await? {
-            Ok(t) => targets.extend(t),
-            Err(e) => return Ok(Err(e)),
+        let found = metadata_targets(
+            old,
+            new,
+            &ids,
+            &moves.entered,
+            p,
+            &mut targets,
+            &mut prefixes,
+        );
+        if let Err(e) = found.await? {
+            return Ok(Err(e));
         }
+    }
+    if !moves.is_empty()
+        && let Err(e) = closure_targets(old, new, &moves, limit, &mut targets).await?
+    {
+        return Ok(Err(e));
+    }
+    if let Err(e) = prefix_targets(new, &ids, &prefixes, &mut targets).await? {
+        return Ok(Err(e));
     }
     if targets.len() > limit {
         return Ok(Err("too many paths"));
     }
+    log_line(&format!("view patch: {} paths", targets.len()));
     let mut rt = read_paths(new, &ids, &targets).await?;
     let repo = load_repo(&mut rt, layer)?;
     let map = path_map(&repo, layer, remap)?;
     let view = repo.view(layer, &mut Vec::new());
     let mut builder = MergedTreeBuilder::new(old_view.clone());
     for t in &targets {
-        // A path that was in the old view maps: the closure is the same.
+        // A path that was in the old view maps: a remapped view that gets
+        // here has the same closure, so the same map.
         let shown = map.to_view(t);
         match (view.get(t), shown) {
             (Some(e), Ok(shown)) => {

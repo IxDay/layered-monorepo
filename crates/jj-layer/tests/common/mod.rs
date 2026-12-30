@@ -324,14 +324,24 @@ impl Ws {
 }
 /// The prefix of the log line of a closure walk (`closure_entries`).
 const WALK: &str = "closure walk:";
+/// The prefix of the log line of an incremental view update (`patch_view`).
+const PATCH: &str = "view patch:";
 
 impl Ws {
     /// Lines of `JJ_LAYER_VIEW_LOG` since the last call: how each view
     /// update and write-back ran.
     pub fn view_log(&self) -> Vec<String> {
-        let mut lines = self.full_log();
-        lines.retain(|l| !l.starts_with(WALK));
+        self.view_and_patch_log().0
+    }
+
+    /// `view_log`, and the `view patch:` lines: the number of paths that
+    /// each incremental view update re-resolved.
+    pub fn view_and_patch_log(&self) -> (Vec<String>, Vec<String>) {
+        let lines = self.full_log();
         lines
+            .into_iter()
+            .filter(|l| !l.starts_with(WALK))
+            .partition(|l| !l.starts_with(PATCH))
     }
 
     /// The `closure walk:` lines of `JJ_LAYER_VIEW_LOG` since the last
@@ -342,7 +352,8 @@ impl Ws {
         lines
     }
 
-    fn full_log(&self) -> Vec<String> {
+    /// All lines of `JJ_LAYER_VIEW_LOG` since the last call.
+    pub fn full_log(&self) -> Vec<String> {
         let file = self.tmp.path().join("view.log");
         let text = fs::read_to_string(&file).unwrap_or_default();
         let _ = fs::remove_file(&file);
