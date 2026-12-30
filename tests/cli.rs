@@ -3478,3 +3478,531 @@ fn tree_clone_refuses_checkout_and_enter_needs_a_tree_clone() {
         stderr(&out)
     );
 }
+
+/// `layer notify <args>` on `mono` with these reader names (`None`: the
+/// variable is not set).
+fn notify(mono: &Path, args: &[&str], readers: Option<&str>) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--repo").arg(mono).arg("notify").args(args);
+    match readers {
+        Some(r) => cmd.env("LAYER_READERS", r),
+        None => cmd.env_remove("LAYER_READERS"),
+    };
+    cmd.output().unwrap()
+}
+
+/// Lines of `layer notify list` for a reader of vault.
+fn vault_records(mono: &Path, all: bool) -> Vec<String> {
+    let args: &[&str] = if all { &["list", "--all"] } else { &["list"] };
+    let out = notify(mono, args, Some("@vault-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    stdout(&out).lines().map(str::to_string).collect()
+}
+
+/// Add `core/extra.txt` and a vault override of it, not committed.
+fn add_vault_override(dir: &Path) {
+    fs::write(dir.join("core/extra.txt"), "extra\n").unwrap();
+    let blob = stdout(&git(dir, &["hash-object", "core/extra.txt"]))
+        .trim()
+        .to_string();
+    fs::create_dir_all(dir.join("vault/.layer/tree/core")).unwrap();
+    fs::write(dir.join("vault/.layer/tree/core/extra.txt"), "vault\n").unwrap();
+    let contrib = dir.join("vault/.layer/contrib.toml");
+    let mut text = fs::read_to_string(&contrib).unwrap();
+    text +=
+        &format!("\n[[override]]\npath = \"core/extra.txt\"\nfrom = \"core\"\nbase = \"{blob}\"\n");
+    fs::write(&contrib, text).unwrap();
+}
+
+/// A reader of vault pushes `add_vault_override`. Returns the output.
+fn vault_overrides_extra(work: &Path) -> Output {
+    add_vault_override(work);
+    assert!(git(work, &["add", "-A"]).status.success());
+    assert!(
+        git(work, &["commit", "-qm", "vault overrides extra"])
+            .status
+            .success()
+    );
+    let out = push_reader(work, "HEAD:main", "@vault-team", Some("@vault-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    out
+}
+
+/// Commit the delete of `core/extra.txt`: only the vault override breaks
+/// (E4 in vault). Returns the commit.
+fn break_vault(work: &Path, msg: &str) -> String {
+    assert!(git(work, &["rm", "-q", "core/extra.txt"]).status.success());
+    assert!(git(work, &["commit", "-qm", msg]).status.success());
+    rev(work, "HEAD")
+}
+
+/// The pusher's output shows nothing of a hidden layer.
+fn assert_quiet(out: &Output) {
+    let err = stderr(out);
+    for word in ["vault", "hidden", "E4", "W2", "refused"] {
+        assert!(!err.contains(word), "{word}: {err}");
+    }
+}
+
+#[test]
+fn pre_receive_accepts_a_push_that_breaks_only_a_hidden_layer() {
+    for readers in [None, Some(""), Some("@platform-team")] {
+        let (_tmp, mono, work) = server();
+        vault_overrides_extra(&work);
+        let bad = break_vault(&work, "drop extra");
+        let out = push_reader(&work, "HEAD:main", "", readers);
+        assert!(out.status.success(), "{readers:?}: {}", stderr(&out));
+        assert_quiet(&out);
+        assert_eq!(rev(&mono, "main"), bad);
+        // The error is in the tree: the full check shows it.
+        let check = stdout(&layer(&mono, &["check"]));
+        assert!(check.contains("E4\tvault\tcore/extra.txt\t"), "{check}");
+
+        // Two errors in vault: E4 at the target, E8 at its record.
+        let lines = vault_records(&mono, false);
+        let fields: Vec<Vec<&str>> = lines.iter().map(|l| l.split('\t').collect()).collect();
+        let want = [
+            [
+                "1",
+                "refs/heads/main",
+                &bad,
+                "E4",
+                "vault",
+                "core/extra.txt",
+            ],
+            [
+                "2",
+                "refs/heads/main",
+                &bad,
+                "E8",
+                "vault",
+                "vault/.layer/contrib.toml",
+            ],
+        ];
+        assert_eq!(fields.len(), want.len(), "{lines:?}");
+        for (f, w) in fields.iter().zip(want) {
+            assert_eq!(f.len(), 9, "{lines:?}");
+            assert_eq!([f[0], f[2], f[3], f[4], f[5], f[6]], w, "{lines:?}");
+            assert_eq!(f[7], "@vault-team");
+        }
+        // Others see no record, and their acks change nothing.
+        for r in [None, Some(""), Some("@platform-team @core-team")] {
+            for args in [
+                &["list"][..],
+                &["list", "--all"],
+                &["list", "--layer", "vault"],
+                &["ack"],
+                &["ack", "--layer", "vault"],
+            ] {
+                let out = notify(&mono, args, r);
+                assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+                assert_eq!(stdout(&out), "", "{args:?}");
+                assert_eq!(stderr(&out), "", "{args:?}");
+            }
+        }
+        assert_eq!(vault_records(&mono, false), lines);
+    }
+}
+
+#[test]
+fn notify_ack_then_later_pushes_and_a_fix_add_no_record() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    break_vault(&work, "drop extra");
+    assert!(push_reader(&work, "HEAD:main", "", None).status.success());
+    // The next push keeps the error of its parent: no new record.
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "platform"]).status.success());
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    assert_eq!(vault_records(&mono, false).len(), 2);
+
+    let vault = Some("@vault-team");
+    let out = notify(&mono, &["ack", "--upto", "0"], vault);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(vault_records(&mono, false).len(), 2);
+    let out = notify(&mono, &["ack", "--layer", "vault"], vault);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "vault\t2\n");
+    assert_eq!(vault_records(&mono, false).len(), 0);
+    assert_eq!(vault_records(&mono, true).len(), 2);
+
+    // A push that fixes the hidden error: accepted, quiet, no record.
+    fs::write(work.join("core/extra.txt"), "extra\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(
+        git(&work, &["commit", "-qm", "extra back"])
+            .status
+            .success()
+    );
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    let check = stdout(&layer(&mono, &["check"]));
+    assert!(!check.contains("E4\tvault"), "{check}");
+    assert_eq!(vault_records(&mono, true).len(), 2);
+}
+
+#[test]
+fn pre_receive_refuses_a_visible_error_and_shows_only_it() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let before = rev(&mono, "main");
+    assert!(git(&work, &["rm", "-q", "core/extra.txt"]).status.success());
+    fs::write(work.join("platform/.layer/tree/core/new.txt"), "x\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(git(&work, &["commit", "-qm", "both"]).status.success());
+    let out = push_reader(&work, "HEAD:main", "@platform-team", None);
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("E4\tplatform\tcore/new.txt\t"), "{err}");
+    assert!(!err.contains("vault") && !err.contains("hidden"), "{err}");
+    assert!(err.contains("push refused: 1 errors"), "{err}");
+    assert_eq!(rev(&mono, "main"), before);
+    assert!(!mono.join("layer-notify.log").exists());
+}
+
+#[test]
+fn pre_receive_refuses_a_reader_who_breaks_the_layer() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    break_vault(&work, "drop extra");
+    let out = push_reader(&work, "HEAD:main", "", Some("@vault-team"));
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("E4\tvault\tcore/extra.txt\t"), "{err}");
+    assert!(!mono.join("layer-notify.log").exists());
+}
+
+#[test]
+fn pre_receive_secret_root_layer_refuses_and_names_nothing() {
+    let (_tmp, mono, work) = server();
+    fs::write(
+        work.join("LAYER.toml"),
+        "owners = [\"@root-team\"]\nreaders = [\"@root-team\"]\n",
+    )
+    .unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(git(&work, &["commit", "-qm", "root"]).status.success());
+    let all = Some("@root-team @vault-team");
+    let out = push_reader(&work, "HEAD:main", "@root-team", all);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Each layer is under the root, so each is hidden from this pusher.
+    // The delete breaks product (E5) and vault (E4); S3 refuses it.
+    assert!(
+        git(&work, &["rm", "-q", "core/legacy.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        git(&work, &["commit", "-qm", "drop legacy"])
+            .status
+            .success()
+    );
+    let out = push_reader(&work, "HEAD:main", "", Some("@vault-team"));
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("E12\t"), "{err}");
+    for word in ["vault", "core", "product", "legacy", "E4", "E5"] {
+        assert!(!err.contains(word), "{word}: {err}");
+    }
+    assert!(!mono.join("layer-notify.log").exists());
+}
+
+#[test]
+fn pre_receive_include_cycle_through_a_hidden_layer_stays_refused() {
+    let (_tmp, mono, work) = server();
+    let toml = fs::read_to_string(work.join("core/LAYER.toml")).unwrap();
+    let cyc = toml.replace("include  = []", "include  = [\"vault\"]");
+    assert_ne!(cyc, toml);
+    fs::write(work.join("core/LAYER.toml"), cyc).unwrap();
+    assert!(git(&work, &["commit", "-qam", "cycle"]).status.success());
+    let out = push_reader(&work, "HEAD:main", "@core-team", None);
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("error in a hidden layer"), "{err}");
+    assert!(!err.contains("vault"), "{err}");
+    assert!(!mono.join("layer-notify.log").exists());
+}
+
+#[test]
+fn pre_receive_concurrent_notifications_keep_every_record() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let n = 6;
+    let mut commits = Vec::new();
+    for i in 0..n {
+        let b = format!("b{i}");
+        assert!(
+            git(&work, &["checkout", "-qb", &b, "main"])
+                .status
+                .success()
+        );
+        commits.push(break_vault(&work, &format!("drop extra {i}")));
+    }
+    let pushes: Vec<_> = (0..n)
+        .map(|i| {
+            let work = work.clone();
+            std::thread::spawn(move || {
+                push_reader(&work, &format!("b{i}:refs/heads/b{i}"), "", None)
+            })
+        })
+        .collect();
+    for p in pushes {
+        let out = p.join().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_quiet(&out);
+    }
+    let lines = vault_records(&mono, false);
+    assert!(
+        lines.iter().all(|l| l.split('\t').count() == 9),
+        "{lines:?}"
+    );
+    // Two records (E4, E8) per push.
+    let mut got: Vec<String> = lines
+        .iter()
+        .map(|l| l.split('\t').nth(3).unwrap().to_string())
+        .collect();
+    got.sort();
+    let mut want: Vec<String> = commits
+        .iter()
+        .flat_map(|c| [c.clone(), c.clone()])
+        .collect();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn notify_append_keeps_lines_whole_under_concurrency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("log");
+    // Lines longer than a pipe buffer: only the lock keeps them whole.
+    let writers: Vec<_> = (0..8)
+        .map(|t| {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                for i in 0..40 {
+                    let line = format!("{t}:{i}:{}", "x".repeat(20_000));
+                    layer::notify::append(&log, &[line.clone(), line]).unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    let text = layer::notify::read(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 8 * 40 * 2);
+    for l in lines {
+        let (head, xs) = l.rsplit_once(':').unwrap();
+        assert_eq!(xs.len(), 20_000, "{head}");
+        assert!(xs.bytes().all(|b| b == b'x'), "{head}");
+    }
+}
+
+#[test]
+fn pre_receive_runs_the_notify_hook_and_never_fails_on_it() {
+    let (tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let got = tmp.path().join("hook-input");
+    let cmd = format!(
+        "cat > '{}.tmp' && mv '{0}.tmp' '{0}'; echo noise; echo noise >&2; exit 3",
+        got.display()
+    );
+    assert!(
+        git(&mono, &["config", "layer.notifyHook", &cmd])
+            .status
+            .success()
+    );
+    let bad = break_vault(&work, "drop extra");
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    assert!(!stderr(&out).contains("noise"));
+    // The hook runs on after the push: wait for its file.
+    for _ in 0..100 {
+        if got.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let text = fs::read_to_string(&got).unwrap();
+    assert!(text.starts_with("error\t"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "\trefs/heads/main\t{bad}\tE4\tvault\tcore/extra.txt\t@vault-team\t"
+        )),
+        "{text}"
+    );
+
+    // A command that cannot run fails nothing; the record still lands.
+    let none = "/nonexistent/notify-hook";
+    assert!(
+        git(&mono, &["config", "layer.notifyHook", none])
+            .status
+            .success()
+    );
+    fs::write(work.join("core/extra.txt"), "extra\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(
+        git(&work, &["commit", "-qm", "extra back"])
+            .status
+            .success()
+    );
+    assert!(push_reader(&work, "HEAD:main", "", None).status.success());
+    break_vault(&work, "drop extra again");
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    assert_eq!(vault_records(&mono, false).len(), 4);
+}
+
+#[test]
+fn ci_hides_errors_in_layers_the_author_may_not_read() {
+    let (tmp, repo) = fixture();
+    add_vault_override(&repo);
+    commit_all(&repo, "vault overrides extra");
+    assert!(git(&repo, &["checkout", "-qb", "pr"]).status.success());
+    let bad = break_vault(&repo, "drop extra");
+    let out = ci(&repo, &[]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+
+    let notes = tmp.path().join("notes");
+    let out = ci(&repo, &["--notify-out", notes.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    let text = fs::read_to_string(&notes).unwrap();
+    assert!(
+        text.contains(&format!(
+            "\t{bad}\tE4\tvault\tcore/extra.txt\t@vault-team\t"
+        )),
+        "{text}"
+    );
+
+    let out = ci(&repo, &["--author-readers", "@vault-team"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with(&format!("E4\tvault\tcore/extra.txt\t{bad}\t")),
+        "{}",
+        stdout(&out)
+    );
+
+    // E10 on a hidden layer: the check fails, with no name in the output.
+    let toml = fs::read_to_string(repo.join("vault/LAYER.toml")).unwrap();
+    fs::write(repo.join("vault/LAYER.toml"), toml + "# x\n").unwrap();
+    commit_all(&repo, "edit vault layer file");
+    let out = ci(&repo, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "E10\t\t\t\terror in a hidden layer\n");
+    let out = ci(&repo, &["--format", "github"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "::error title=E10::error in a hidden layer\n");
+    assert!(!stderr(&out).contains("vault"));
+}
+
+#[test]
+fn pre_commit_warns_on_a_commit_over_a_secret_and_a_public_layer() {
+    let (_tmp, repo) = fixture();
+    assert!(layer(&repo, &["checkout", "vault"]).status.success());
+    let edit = |text: &str| {
+        fs::write(repo.join("vault/keys.txt"), text).unwrap();
+        fs::write(repo.join("core/legacy.txt"), text).unwrap();
+    };
+    edit("v2\n");
+    let out = git(&repo, &["commit", "-qam", "both"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "W2\tvault\t\tThis commit changes a secret layer and a public layer (core). \
+             All readers of the public layer can read the message, the author and the date \
+             of this commit."
+        ),
+        "{}",
+        stderr(&out)
+    );
+    fs::write(repo.join("vault/keys.txt"), "v3\n").unwrap();
+    let out = git(&repo, &["commit", "-qam", "vault only"]);
+    assert!(out.status.success());
+    assert!(!stderr(&out).contains("W2"), "{}", stderr(&out));
+
+    assert!(
+        git(&repo, &["config", "layer.warnCrossSecret", "false"])
+            .status
+            .success()
+    );
+    edit("v4\n");
+    let out = git(&repo, &["commit", "-qam", "both, off"]);
+    assert!(out.status.success());
+    assert!(!stderr(&out).contains("W2"), "{}", stderr(&out));
+}
+
+#[test]
+fn tree_pre_commit_warns_on_a_commit_over_a_secret_and_a_public_layer() {
+    let (_tmp, _src, clone) = tree_clone_of(&[
+        ("pub/LAYER.toml", ""),
+        ("pub/a.txt", "a\n"),
+        (
+            "sec/LAYER.toml",
+            "include = [\"pub\"]\nreaders = [\"@s\"]\n",
+        ),
+        ("sec/s.txt", "s\n"),
+    ]);
+    enter(&clone, "sec");
+    fs::write(clone.join("pub/a.txt"), "a2\n").unwrap();
+    fs::write(clone.join("sec/s.txt"), "s2\n").unwrap();
+    let out = git(&clone, &[&ID[..], &["commit", "-qam", "both"]].concat());
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out)
+            .contains("W2\tsec\t\tThis commit changes a secret layer and a public layer (pub)."),
+        "{}",
+        stderr(&out)
+    );
+    fs::write(clone.join("pub/a.txt"), "a3\n").unwrap();
+    let out = git(&clone, &[&ID[..], &["commit", "-qam", "pub only"]].concat());
+    assert!(out.status.success());
+    assert!(!stderr(&out).contains("W2"), "{}", stderr(&out));
+}
+
+#[test]
+fn pre_receive_warns_only_readers_of_the_secret_layer() {
+    let (_tmp, mono, work) = server();
+    let out = vault_overrides_extra(&work);
+    let c = rev(&work, "HEAD");
+    let want = format!(
+        "W2\t\t\tCommit {} in refs/heads/main changes a secret layer and a public layer. \
+         All readers of the public layer can read the message, the author and the date of \
+         this commit.",
+        &c[..12]
+    );
+    assert!(stderr(&out).contains(&want), "{}", stderr(&out));
+
+    // A root commit with the same tree, by a pusher who may not read
+    // vault: no warning, so no hint of the secret layer.
+    assert!(
+        git(&work, &["checkout", "-q", "--orphan", "o"])
+            .status
+            .success()
+    );
+    assert!(git(&work, &["commit", "-qm", "same tree"]).status.success());
+    let out = push_reader(&work, "o:refs/heads/o", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+
+    // Off on the server.
+    assert!(git(&work, &["checkout", "-q", "main"]).status.success());
+    assert!(
+        git(&mono, &["config", "layer.warnCrossSecret", "false"])
+            .status
+            .success()
+    );
+    fs::write(work.join("vault/keys.txt"), "v2\n").unwrap();
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(git(&work, &["commit", "-qam", "both"]).status.success());
+    let out = push_reader(&work, "HEAD:main", "", Some("@vault-team"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("W2"), "{}", stderr(&out));
+}

@@ -367,6 +367,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | E11 | Proposed (§2 rule 8): a public layer includes a secret layer |
 | E12 | Proposed (§8, S3): push changes a layer that the pusher may not read |
 | W1 | Stale override or whiteout |
+| W2 | Proposed (§8 rule 11): a commit changes a secret layer and a public layer. All readers of the public layer can read its message, author and date. |
 
 ## 6. Commands (Phase 1 CLI)
 
@@ -381,15 +382,17 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer override <path>` | Copy the lower content (what the view shows) into `.layer/tree/` of the current layer and add its record (§4.5). |
 | `layer whiteout <path>` | Add a whiteout record for the lower content to the current layer (§4.5). |
 | `layer rebase [<path>...] [--accept]` | 3-way merge each stale override (§4.4). With `--accept`, also refresh the record of each stale whiteout. The paths are targets or directories above them (default: all). Exit 1 if a stale contribution is left. If `contrib.toml` or an override file that the rebase changes differs from `--rev` (an uncommitted change), it stops before any write (exit 2). In a remapped clone (§4.6), the paths are clone paths. `jj layer-rebase` does the same in a live view. |
-| `layer hook pre-commit` | Refuse a commit with E9. In a tree clone, with the writable layers of §3.5. |
+| `layer hook pre-commit` | Refuse a commit with E9. In a tree clone, with the writable layers of §3.5. Warn with W2 (§8 rule 11). |
 | `layer hook post-checkout [<args>]` | Tree clone, from the post-checkout, post-merge and post-rewrite hooks: after HEAD moved, update the closures and the sparse checkout (§3.5). Nothing for a checkout of files (third argument 0), for the post-checkout hook while a rebase runs, or when the HEAD tree did not change. |
 | `layer clone <url> <dir> [--no-fsmonitor]` | Make a tree clone (§3.5): `git clone --filter=blob:none --no-checkout -- <url>`, cone mode with the sparse index, the files at the top checked out, no layer directory. Installs the pre-commit, post-checkout, post-merge and post-rewrite hooks. Removes the directory on failure if it made it. |
 | `layer enter [<path>]` | In a tree clone: enter the layer of the path (default: the current directory) and check out its closure (§3.5). The path need not exist on disk. Prints the layers that came in. `layer checkout` and `layer switch` are refused in a tree clone. |
 | `layer leave [<path>]` | In a tree clone: undo `layer enter` of the layer of the path (§3.5). Prints the layers that went out. |
 | `layer ls [<path>]` | In a tree clone: one `<state>\t<layer>` line for each layer at or below the path (default: the current directory). State: `entered`, `closure` or `out` (§3.5). |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
-| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. |
-| `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3: CI gets no reader names). Exit 1 on any error. |
+| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. A new error in a layer that the pusher may not read does not refuse the push: it goes to the notify log (§8 rule 10). Warn with W2 (§8 rule 11). |
+| `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3). Reader names of the author come from `--author-readers` or `--readers-from-env`; without them the author reads no secret layer. Rule 10 applies; `--notify-out <file>` appends its records to a file. Exit 1 on any error that rule 10 does not accept. |
+| `layer notify list [--layer L] [--all]` | Server side. Proposed (§8 rule 10). Print the records of the notify log that are not acknowledged (`--all`: all records), one `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message` line each. Only records of layers at `--rev` that the names in `LAYER_READERS` may read show. |
+| `layer notify ack [--layer L] [--upto <id>]` | Server side. Proposed. Acknowledge the records that `list` shows (up to `<id>`), so that `list` does not show them again. Prints `layer<TAB>count` per layer. The same reader filter as `list`. |
 | `layer acl <names> [--url <base>] [--ids]` | Proposed. Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. With `--ids`, prefix each line with the layer ID and a tab (for audience mirrors, `docs/secret-layers.md` §8). |
 
 ## 7. Known limits of v0
@@ -435,7 +438,9 @@ A server that receives a push of ref R from old tip O to new tip N:
 1. **No new errors, per commit.** For each commit C that the push adds,
    each E1-E8 of `layer check` at C must also be at one of the parents of C
    (a root commit has no parent, so each of its errors is new). Errors are
-   compared by code, layer and path. Warnings (W1) do not refuse a push.
+   compared by code, layer and path. Warnings (W1, W2) do not refuse a
+   push. Exception: a new error whose layer the pusher may not read does
+   not refuse the push (rule 10).
 2. **Protected paths, on the net change.** Let B be O. If R is new, let B
    be the tip of the default branch, or the empty tree if there is none.
    Each path that differs between B and N is checked, whatever commits the
@@ -476,7 +481,10 @@ A server that receives a push of ref R from old tip O to new tip N:
      (rule 5). If it gives none, the author owns nothing.
    - The check and its tool come from B, not from the pull request, and
      the check reads the pull request only as Git objects.
-   - Rule 9 (S3) does not apply: the CI workflow gives no reader names.
+   - Rule 9 (S3) does not apply. The CI workflow can give the reader
+     names of the author. If it gives none, the author reads no secret
+     layer. Rule 10 applies with these names, and the last item of rule
+     9 (redaction) applies to the output.
 9. **Hidden layers keep their content (S3, PROPOSED).** Only the Git host
    or the gate gives the reader names of the pusher (`LAYER_READERS`).
    If it gives none, the pusher reads no secret layer (fail closed). Let
@@ -492,3 +500,45 @@ A server that receives a push of ref R from old tip O to new tip N:
      each path of H. Else E12.
    - An error whose text names a layer of H shows only its code and
      "error in a hidden layer". E12 names no path.
+10. **Breakage of a hidden layer (PROPOSED, decision 2026-12-30).** A
+    commit can add an error (rule 1) in a layer of H without a change
+    under H, for example a delete of a file that only a hidden override
+    uses. Then:
+    - The error does not refuse the push. A refusal would tell the
+      pusher that a hidden layer depends on the changed path.
+    - The pusher sees nothing of it: no line, no code.
+    - Each other error keeps rule 1. A push that also adds an error in
+      a layer that the pusher may read is refused, and the output shows
+      only that error. A pusher who may read the layer is refused.
+    - When the whole push is accepted, the server appends one record
+      per error to the **notify log**: the file `layer-notify.log` in the
+      Git directory, one line per record (time, ref, commit, code,
+      layer, path, owners of the layer at N, message). Git does not
+      serve this file, so no fetch shows it. Each write holds an
+      exclusive lock on the file, so concurrent pushes append whole
+      lines. Then the server runs the command in the Git setting
+      `layer.notifyHook`, if set, with the new lines on stdin. The push
+      does not wait for the command, and its output goes nowhere.
+    - The notify step never fails the push and prints nothing. Its
+      errors go to `layer-notify.err` in the Git directory.
+    - `layer notify list` shows a record only to a principal who may
+      read its layer at the current tip (`LAYER_READERS`; missing: no
+      secret layer). For a layer the principal may not read, the output
+      is the same as for no record. `layer notify ack` appends an
+      acknowledgement to the log; the log is never rewritten.
+    - A later commit whose parent has the same error adds no record. A
+      commit that removes the error adds no record.
+    - Limit: the pre-receive hook writes the records before Git updates
+      the refs. If the ref update then fails (a concurrent push holds the
+      ref lock, or another hook refuses), a record names a commit that is
+      not on its ref.
+11. **Commit messages across a secret layer (W2, decision 2026-12-30).**
+    A commit that changes a secret layer and a layer that is not secret
+    (or a path in no layer) gets a warning, never a refusal: all readers
+    of the public layer can read its message, author and date. The
+    pre-commit hook names the layers. The pre-receive hook warns only
+    for a secret layer that the pusher may read, and names no layer.
+    A merge changes the paths that differ from each parent; a root
+    commit changes all its paths. The Git setting
+    `layer.warnCrossSecret=false` turns the warning off (on the client
+    for the pre-commit hook, on the server for the pre-receive hook).
