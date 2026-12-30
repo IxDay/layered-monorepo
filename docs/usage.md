@@ -526,6 +526,27 @@ nu scripts/audience-mirror.nu refresh --state state   # after each upstream push
 nu scripts/audience-mirror.nu gc --state state
 ```
 
+Review before a push-back (`docs/secret-layers.md` §10.7). A mirror
+user pushes a topic instead of the layer ref. Another owner of the layer
+approves the tip. The author or an owner merges. All steps are plain
+`git push` commands to the mirror:
+
+```sh
+# author: push a topic; the mirror stores it, nothing goes upstream
+git push origin HEAD:refs/review/layer/platform/main/fix-1
+# owner: fetch the topic, review it, approve its tip
+git fetch origin refs/review/layer/platform/main/fix-1
+git log -p origin/layer/platform/main..FETCH_HEAD
+git push origin FETCH_HEAD:refs/review-approvals/layer/platform/main/fix-1/<your user>
+# author or owner: merge (approval check, trusted CI, push-back)
+git push -o review=merge origin :refs/review/layer/platform/main/fix-1
+# list the topics of a mirror (on the mirror host)
+nu scripts/audience-mirror.nu review list --state state --audience public
+```
+
+A new push to the topic drops its approvals. Only the author can move or
+delete a topic. An approval ends with the name of the approver.
+
 ## 7. Performance switches
 
 For large views, three switches cut the cost of a jj layer workspace.

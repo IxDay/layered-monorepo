@@ -1185,7 +1185,8 @@ gc are in place (K1-K4, B1-B4, GC1).
    would give two equal mirror refs; the refresh stops with an error.
    Branch names with `*` in other places than the end are not supported.
 4. **Revocation.** A layer that leaves an allowlist loses its ref and its
-   objects (`gc --prune=now`). A user who moves to another audience only
+   objects (`gc --prune=now`). Its review refs (§10.7) go before the
+   gc. A user who moves to another audience only
    needs a change in the host's repo permissions. Data that a user has
    already fetched stays with that user, as with every revocation.
 5. **Housekeeping.** Done: `audience-mirror.nu gc` (GC1). Small pushes
@@ -1199,7 +1200,8 @@ gc are in place (K1-K4, B1-B4, GC1).
    `LAYER_READERS` to a local `git push` as environment variables
    (`scripts/audience-mirror.nu`). Only a local transport takes them to
    the upstream hook. Restricted users lose host pull requests and CI
-   statuses. Open: a review path for their pushes (proposal: §10).
+   statuses. Review path: decided 2026-12-30, review refs on the
+   audience mirror (§10, option a2); first steps built (§10.7).
 7. **Test tool.** `git-http --auth` checks no password. A real host gives
    the auth and `REMOTE_USER`.
 8. **Times.** Measured on a loaded machine (see §8.4, §8.7); repeat on an
@@ -1383,17 +1385,20 @@ lower than §8.7 because the load was lower.
    self-hosted bare repo with a pre-receive hook, not GitHub. Reason:
    only a local transport takes `LAYER_READERS` from the push-back to
    the upstream hook (§8.6 item 6). Restricted users lose host pull
-   requests and CI statuses. Open: a review path for their pushes
-   (proposal: §10).
+   requests and CI statuses. Review path for their pushes: decided
+   2026-12-30, option (a2) of §10; first steps built (§10.7).
 5. Who maps a user to `readers` names: the same source as `owners`
    (`docs/josh.md` §8.4 question 1)?
 6. Are secret layers always leaves (nothing public above them, which R1
    gives), or must a secret layer sit in the middle of the tree?
 
-## 10. Review path for restricted users (PROPOSAL, 2026-12-30)
+## 10. Review path for restricted users (decided 2026-12-30, (a2), first steps built)
 
-Status: proposal. Nothing in this section is built. It answers the open
-point of `PLAN.md` §5 question 3 and §8.6 item 6.
+Status: decided 2026-12-30 by the project owner: build option (a2),
+review refs on the audience mirror (§10.6). The first steps are built
+and tested (§10.7, e2e RV1-RV12). §10.1-§10.6 keep the proposal text
+as the record of the decision. It answers the open point of `PLAN.md`
+§5 question 3 and §8.6 item 6.
 
 Marks: **(repo)** is a fact from a file in this repo. **(gen)** is
 general knowledge about other tools. It is not tested here.
@@ -1580,6 +1585,118 @@ user, and the delete on revocation. Next steps: `approve/<user>` refs
 with the owner check; a merge rule that needs an owner approval of each
 changed layer and a green trusted CI record; then the trusted CI
 runner.
+
+### 10.7 What is built (2026-12-30)
+
+All steps are plain `git push` commands to the mirror of the user's
+audience. The mirror's pre-receive and post-receive hooks
+(`scripts/audience-mirror.nu`) apply the rules. The user is
+`REMOTE_USER` from the mirror auth. `users.tsv` maps the user to owner
+names, as for the push-back (§8.2 step 5).
+
+**Topic.** `git push origin HEAD:refs/review/layer/<id>/<branch>/<topic>`.
+A topic name has letters, digits, `.`, `_` and `-`. The hook accepts the
+ref when:
+
+1. The mirror has the layer ref `refs/heads/layer/<id>/<branch>`. The
+   refresh makes this ref only for a layer that the audience may read
+   on a mirrored branch. So the hook reads no ACL and does not contact
+   the upstream.
+2. The pushed commit descends from that layer ref.
+3. The pusher created the topic. A move or a delete by another user is
+   refused.
+
+The hook stores the ref only. No push-back, no refresh, no upstream
+contact. The mirror post-receive does not refresh for a review ref.
+
+**Creator record.** The state directory holds one symlink per topic:
+`review/<audience>/<topic ref>`, with the user as its target. The hook
+creates it with `ln -s`, so of two pushes that create one topic, one
+wins. The state is trusted and never served, so no user can forge the
+record. The commit metadata of the topic is not used: the author sets
+it. A refused push removes the record that it created. A delete of the
+topic removes the record.
+
+**Approval.** An owner fetches the topic and pushes its tip to
+`refs/review-approvals/layer/<id>/<branch>/<topic>/<user>`. A separate
+namespace is necessary: Git cannot store `<topic>` and `<topic>/...`
+as two refs. The hook accepts the ref when the last part is the pusher,
+the pusher is not the author, the commit is the topic tip, and the
+pusher owns the layer. Owners: the `owners` of the layer's `LAYER.toml`
+and of each layer above it, as `Repo::resolved_owners` computes them,
+read from the upstream copy in the builder, never from the topic. A
+user can delete only an own approval.
+
+**Approval store.** The approval refs are the store. An approval is
+valid only while its commit is the topic tip. A new push to the topic
+makes it invalid. The post-receive also deletes it, so `git ls-remote`
+shows no stale approval. `review list` (on the mirror host) shows each
+topic with its creator, tip, valid and stale approvals and the last CI
+result.
+
+**Merge.** `git push -o review=merge origin :refs/review/.../<topic>`,
+by the author or an owner of the layer. The mirror sets
+`receive.advertisePushOptions` (`build`). The delete names the topic tip
+that the client saw. The hook:
+
+1. Checks that the topic tip is still that commit.
+2. Needs an approval at that commit by an owner who is not the author.
+3. Runs the push-back of the tip to the layer ref (§8.2 steps 1-5) with
+   the identity of the author. After the reverse filter (step 4) and
+   before the upstream push, trusted CI runs `layer hook ci --base
+   <upstream tip> --head <candidate> --author-readers <audience readers>
+   --author-owners <author owners> --notify-out review/ci-notify.tsv` in
+   the builder. Each run adds a line to `review/ci.tsv`. A failure
+   refuses the merge, and nothing goes upstream. The output drops the
+   commit column (upstream commit IDs).
+4. Git deletes the topic. The post-receive refreshes the branch (the
+   inflight marker of the topic ref records it) and deletes the
+   approvals. When the merge push returns, all mirrors have the commit
+   (M1). The layer ref is the author's commit, as for a direct push.
+
+An error that the candidate adds in a layer that the audience cannot
+read does not fail CI (spec §8 rule 10). It goes to
+`review/ci-notify.tsv`, and the upstream hook records it in the notify
+log at the merge, as for a direct push. A hidden-layer owner is never
+in the audience mirror of the topic, so it cannot see, approve or
+block the topic.
+
+**Revocation.** When a refresh deletes a layer ref from a mirror, it also
+deletes the review refs and creator records of that layer ref, before
+the gc (§10.5 rule 2). This covers a layer that leaves an allowlist
+(A1) and a deleted branch.
+
+**Tests.** `scripts/audience-mirror-e2e.nu`, group R, all pass:
+
+| Case | Check |
+|---|---|
+| RV1 | A topic is stored; the upstream, the layer ref and the other mirror do not change; the creator record names the author. |
+| RV2 | A topic for a layer that the audience cannot read is refused. |
+| RV3 | A topic that does not descend from the layer ref is refused. |
+| RV4 | Another user cannot move or delete the topic. |
+| RV5 | Approvals by a non-owner, under another user's name and by the author are refused. |
+| RV6 | An owner approves; a new push to the topic deletes the approval. |
+| RV7 | A merge without an approval is refused. |
+| RV8 | A merge with an approval: CI passes, both commits land upstream, both mirrors have them when the push returns, topic and approval are gone. A merge push takes 2.1-2.6 s on the fixture (RV8 and RV10, two runs, loaded machine). |
+| RV9 | A topic that edits a sealed path (E10): approved, the merge is refused by CI, the upstream does not change. The author then deletes the topic. |
+| RV10 | A core topic breaks only the hidden vault layer: the vault user sees no review ref and cannot approve, CI passes, the output names no hidden layer, CI and the upstream record the error for the vault owners. |
+| RV11, A1 | A vault topic and its approval are deleted when the vault audience loses the layer; the store has no vault object. |
+| RV12 | The upstream and the builder have no review ref; the other audience has none of this mirror's review refs. |
+
+**Later (not built).**
+
+- An approval for each changed layer. Today the merge needs one owner
+  of the topic layer. A topic that changes an included layer passes the
+  upstream E10 check only if the author owns the protected paths.
+- Policy: the number of approvals, and an approval that stays when the
+  patch-id stays (§10.5 rule 3).
+- The full trusted build and the tests of all layers on the candidate,
+  and audience CI on the review ref. Only `layer hook ci` runs today.
+- A timer that deletes old topics. Comments stay out of band.
+- (a1): a web UI on the same refs, if the forge spike passes.
+- A topic push that runs during the revocation of its layer can keep
+  its ref until the next refresh of the branch. That refresh deletes it
+  and runs the gc.
 
 ## 11. Sources
 

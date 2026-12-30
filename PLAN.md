@@ -311,12 +311,14 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
    - The commit message leak is accepted, with the message rule and a
      pre-commit and pre-receive warning (W2, spec §8 rule 11). Reason: a split
      commit breaks atomicity. The author and the date leak too.
-   Open: a review path for the pushes of restricted users. Proposal
-   (2026-12-30, not decided): `docs/secret-layers.md` §10 compares
-   four options and recommends review refs on the audience mirror.
-   Owner approvals come from the mirror auth. The merge is the
-   existing push-back, so M1 and one history stay. Trusted CI runs on
-   the reverse-filtered candidate.
+   - Review path for the pushes of restricted users: review refs on
+     the audience mirror, option (a2) of `docs/secret-layers.md` §10.
+     Decided 2026-12-30; first steps built (§10.7, e2e RV1-RV12).
+     Owner approvals come from the mirror auth. The merge is the
+     existing push-back, so M1 and one history stay. Trusted CI
+     (`layer hook ci`) runs on the reverse-filtered candidate before
+     the upstream push. Left: approvals per changed layer, a full
+     trusted build, audience CI, expiry of old topics, a web UI (a1).
 4. ~~Target scale~~ Decided 2026-12-28: like the 1M test repo, about
    1M files, views of about 400k files, a few agents. Reason: at this
    scale the current work is enough, so Phase 4 needs no VFS (stage 3
