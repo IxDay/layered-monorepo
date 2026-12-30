@@ -657,3 +657,27 @@ The Git column is from the runs above. The view tree ID, the workspace
 files and the `jj layer-ls` output are the same before and after.
 DHHwasRight: each enter and leave is 0.03-0.04 s faster (org layer
 0.22 s before, 0.19 s after).
+
+Update 2026-12-30: incremental view after an `include` or `sealed`
+change (`docs/jj.md` §8.6.5). A check-out of a commit that changes an
+`include`, `slots`, `dropins` or `sealed` entry now patches the view at
+the paths of the layers that enter or leave the closure and at the
+contributions that the change can make valid or invalid. An added or
+removed `LAYER.toml`, a closure change in a remapped view and the path
+limit still build the full view. New `scripts/jj-tree.nu` steps: the
+leaf repo includes another layer, then a `sealed` path, then a check-out
+back. Release builds of `origin/main` (before) and of the change
+(after), median of 10 runs each (5 pairs in each order), mains power,
+1-minute load 6.3-8.7, no sleep during a run.
+
+| Step | jj before | jj after |
+|---|---|---|
+| check-out: the leaf repo includes another layer | 0.31 s (full) | 0.28 s (201 paths) |
+| check-out: a `sealed` path of the leaf repo | 0.12 s (full) | 0.10 s (1 path) |
+| check-out back to `main@origin` | 0.14 s (full) | 0.11 s (201 paths) |
+| first check-out, enters, leave, org enter | 0.10-0.41 s | same, within ±0.02 s |
+
+DHHwasRight: 0.11 / 0.11 / 0.10 s before, 0.10 / 0.10 / 0.09 s after;
+no other step changed beyond the noise. The Git tree clone needs no
+change: its post-checkout refresh recomputes the closures and the cone,
+and Git updates only the entries that change.
