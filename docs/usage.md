@@ -425,8 +425,56 @@ Environment, set only by the Git host:
 | Variable | Meaning |
 |---|---|
 | `LAYER_OWNERS` | Owner names of the pusher, comma or space separated. Not set: every protected change is refused. |
-| `LAYER_READERS` | Reader names of the pusher, for secret layers (E12). |
+| `LAYER_READERS` | Reader names of the pusher, for secret layers (E12). Not set: the pusher reads no secret layer. |
 | `LAYER_MAX_CHECKS` | Most full tree checks in one push. Default 200. |
+
+Git settings of the bare monorepo:
+
+| Setting | Meaning |
+|---|---|
+| `layer.notifyHook` | A shell command. After each accepted push that breaks a hidden layer, the hook runs it with the new notify records on stdin. Use it to send mail or chat to the owners. The push does not wait for it. Its output goes nowhere. |
+| `layer.warnCrossSecret` | `false` turns off the W2 warning of the hook. Default: on. |
+
+**A push that breaks only a hidden layer** (spec §8 rule 10). A change
+can break a secret layer that the pusher may not read, for example the
+delete of a file that only a secret override uses. The hook accepts
+this push and shows the pusher nothing: a refusal would tell the pusher
+that the secret layer uses that path. The hook appends one record per
+error to `layer-notify.log` in the Git directory. Git never serves this
+file. A push that also breaks a layer that the pusher may read is
+refused as before, and the output shows only that error.
+
+The owners read and acknowledge the records on the server:
+
+```sh
+LAYER_READERS=@vault-team layer --repo mono.git notify list
+LAYER_READERS=@vault-team layer --repo mono.git notify ack --layer vault
+```
+
+`list` prints `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message`
+for each record that is not acknowledged (`--all`: all records).
+`ack` prints `layer<TAB>count`; `--upto <id>` stops at a record ID
+from `list`. Both show only the layers that the names in
+`LAYER_READERS` may read. Set it from the identity of the caller, as
+for the hook. The notify hook gets the log lines on stdin:
+`error<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message`.
+Example, a mail per push:
+
+```sh
+git -C mono.git config layer.notifyHook \
+  'mail -s "layer: hidden layer broken" layer-owners@example.invalid'
+```
+
+The notify step never fails a push. Its errors go to
+`layer-notify.err` in the Git directory.
+
+**W2: a commit message across a secret layer** (spec §8 rule 11). A
+commit that changes a secret layer and a public layer gets a warning.
+All readers of the public layer can read its message, author and date,
+so write a message that is fine for them. The pre-commit hook prints
+the layers; the pre-receive hook prints the commit only, and only to a
+pusher who may read the secret layer. Turn it off with
+`git config layer.warnCrossSecret false`.
 
 ### 6.2 CI check
 
@@ -442,7 +490,16 @@ layer hook ci --base HEAD --head "$HEAD_SHA" \
 
 `--format plain` (default) prints `code<TAB>layer<TAB>path<TAB>commit<TAB>message`.
 `--format github` prints workflow annotations. Without owner names, the
-author owns nothing. The example workflow is
+author owns nothing.
+
+Secret layers: give the reader names of the author with
+`--author-readers` or `--readers-from-env <VAR>`. Without them, the
+author reads no secret layer. A new error in a layer that the author
+may not read does not fail the check and does not show (spec §8 rule
+10). `--notify-out <file>` appends these errors to a file in the format
+of the notify log, for a channel that only the owners read. An error
+whose text names a hidden layer shows only its code and "error in a
+hidden layer". The example workflow is
 `docs/examples/layer-check.yml` (`pull_request_target`, pinned actions).
 Trust model: `docs/josh.md` §8.5.
 

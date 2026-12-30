@@ -12,8 +12,9 @@ use layer::explicit::{self, Op};
 use layer::git::{Git, is_layer_toml};
 use layer::model::{
     Blobs, Diag, Kind, LAYER_FILE, Oid, ROOT, Record, Repo, check_paths, is_reserved,
-    layer_file_id, layers_under, prefix, under,
+    layer_candidates, layer_file_id, layers_under, prefix, under,
 };
+use layer::notify;
 use layer::rebase;
 use layer::remap::Remap;
 use layer::tree::{self, Tree};
@@ -168,6 +169,37 @@ enum Cmd {
         #[command(subcommand)]
         hook: HookCmd,
     },
+    /// Server side: the errors that pushes added in hidden layers (spec §8
+    /// rule 10). Shows only the layers that the reader names in
+    /// LAYER_READERS may read (not set: no secret layer).
+    Notify {
+        #[command(subcommand)]
+        cmd: NotifyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum NotifyCmd {
+    /// Print one line per record that is not acknowledged:
+    /// `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message`.
+    List {
+        /// Only the records of this layer.
+        #[arg(long)]
+        layer: Option<String>,
+        /// Also the acknowledged records.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Acknowledge the records, so that `list` does not show them again.
+    /// Prints `layer<TAB>count` for each layer.
+    Ack {
+        /// Only the records of this layer.
+        #[arg(long)]
+        layer: Option<String>,
+        /// Only the records up to this ID (from `list`). Default: all.
+        #[arg(long)]
+        upto: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -207,6 +239,19 @@ struct CiArgs {
     /// Read the owner names of the author from this env var.
     #[arg(long, value_name = "VAR")]
     owners_from_env: Option<String>,
+    /// Reader names (`readers` entries) of the author. Without this or
+    /// --readers-from-env, the author reads no secret layer. A new error
+    /// in a layer that the author may not read is not shown and does not
+    /// fail the check (spec §8 rule 10).
+    #[arg(long, conflicts_with = "readers_from_env")]
+    author_readers: Option<String>,
+    /// Read the reader names of the author from this env var.
+    #[arg(long, value_name = "VAR")]
+    readers_from_env: Option<String>,
+    /// Append the errors in hidden layers to this file, one notify record
+    /// per line (as `layer notify list`), for the owners of those layers.
+    #[arg(long, value_name = "FILE")]
+    notify_out: Option<PathBuf>,
     /// plain: `code<TAB>layer<TAB>path<TAB>commit<TAB>message`; github:
     /// workflow `::error` annotations.
     #[arg(long, value_enum, default_value_t = CiFormat::Plain)]
@@ -589,6 +634,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Hook {
             hook: HookCmd::Ci(args),
         } => ci(&git, args),
+        Cmd::Notify { cmd } => notify_cmd(&git, &cli.rev, cmd),
     }
 }
 
@@ -843,7 +889,60 @@ fn tree_pre_commit(git: &Git, rev: &str, state: &tree::State) -> Result<ExitCode
     if refused > SHOWN {
         eprintln!("E9\t\t\t{} more paths not shown", refused - SHOWN);
     }
+    if refused == 0 && warn_cross_secret(git) {
+        // The writable layers and the layers that contain them are in the
+        // cone, so their `LAYER.toml` files are local.
+        let ids: BTreeSet<&str> = owners.iter().flatten().map(String::as_str).collect();
+        let files = git.tree_blobs(
+            rev,
+            ids.iter()
+                .flat_map(|id| layer_candidates(id))
+                .map(|d| format!("{}{LAYER_FILE}", prefix(&d))),
+        )?;
+        let repo = Repo::load(files, &mut git.cat_file()?)?;
+        let owners: Vec<Option<&str>> = owners.iter().map(Option::as_deref).collect();
+        cross_secret_warning(&repo, &owners);
+    }
     Ok(exit(refused > 0))
+}
+
+/// `layer.warnCrossSecret` is not `false` (W2, spec §5).
+fn warn_cross_secret(git: &Git) -> bool {
+    git.run(&["config", "--bool", "--get", "layer.warnCrossSecret"])
+        .map_or(true, |o| String::from_utf8_lossy(&o).trim() != "false")
+}
+
+/// The secret and the public layers that a commit changes (`owners`: the
+/// layer of each changed path; `None`, a path in no layer, is public), or
+/// `None` unless it changes both.
+fn cross_secret<'a>(
+    repo: &Repo,
+    owners: &[Option<&'a str>],
+) -> Option<(BTreeSet<&'a str>, BTreeSet<&'a str>)> {
+    let (mut secret, mut public) = (BTreeSet::new(), BTreeSet::new());
+    for o in owners {
+        match o {
+            Some(id) if repo.is_secret(id) => secret.insert(*id),
+            Some(id) => public.insert(*id),
+            None => public.insert("no layer"),
+        };
+    }
+    (!secret.is_empty() && !public.is_empty()).then_some((secret, public))
+}
+
+/// Print W2 if the commit changes a secret layer and a public layer.
+fn cross_secret_warning(repo: &Repo, owners: &[Option<&str>]) {
+    let Some((secret, public)) = cross_secret(repo, owners) else {
+        return;
+    };
+    let list = |s: BTreeSet<&str>| s.into_iter().collect::<Vec<_>>().join(",");
+    eprintln!(
+        "W2\t{}\t\tThis commit changes a secret layer and a public layer ({}). \
+         All readers of the public layer can read the message, the author and the date \
+         of this commit. To stop this warning, set layer.warnCrossSecret to false.",
+        list(secret),
+        list(public)
+    );
 }
 
 fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
@@ -873,9 +972,14 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     let rules = Rules::new(git, layer, &repo, &map)?;
     const SHOWN: usize = 20;
     let mut refused = 0;
+    let mut owners = Vec::new();
     for path in git.staged_paths()? {
-        let Err(why) = rules.check(&path) else {
-            continue;
+        let why = match rules.check(&path) {
+            Ok(rp) => {
+                owners.push(repo.owner(&rp));
+                continue;
+            }
+            Err(why) => why,
         };
         if refused < SHOWN {
             eprintln!("E9\t{layer}\t{path}\t{why}");
@@ -884,6 +988,9 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
     }
     if refused > SHOWN {
         eprintln!("E9\t{layer}\t\t{} more paths not shown", refused - SHOWN);
+    }
+    if refused == 0 && cross_secret(&repo, &owners).is_some() && warn_cross_secret(git) {
+        cross_secret_warning(&repo, &owners);
     }
     Ok(exit(refused > 0))
 }
@@ -1088,6 +1195,9 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
     std::io::stdin().read_to_string(&mut input)?;
     let mut states = States::new(git, max_checks()?);
     let mut refused = 0;
+    let warn = warn_cross_secret(git);
+    // Errors in hidden layers, for their owners (rule 10).
+    let mut found = Vec::new();
     for line in input.lines() {
         let [old, new, name] = line.split(' ').collect::<Vec<_>>()[..] else {
             bail!("bad pre-receive line: {line}");
@@ -1125,17 +1235,128 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
         }
         // S3: hidden layers keep their content.
         refused += hidden.kept(git, base.as_deref(), new, name)?;
+        let tip = repos.last().expect("the new tip");
         for f in added {
             let c = f.commit.as_deref().unwrap_or_default();
+            // Rule 10: an error in a layer that the pusher may not read
+            // does not refuse the push. The pusher sees nothing of it.
+            if hidden.hides(&f.diag.layer) {
+                found.push(notify_record(name, c, &f.diag, tip));
+                continue;
+            }
             let suffix = format!("\t({} in {name})", &c[..12]);
             hidden.report(f.diag.code, &f.diag.to_string(), &suffix);
             refused += 1;
         }
+        if warn {
+            cross_secret_push(git, &repos, &readers, &change.commits, name)?;
+        }
     }
     if refused > 0 {
         eprintln!("layer: push refused: {refused} errors (spec §8)");
+    } else {
+        notify_owners(git, &found);
     }
     Ok(exit(refused > 0))
+}
+
+/// The notify record of an error in a hidden layer (spec §8 rule 10).
+fn notify_record(refname: &str, commit: &str, d: &Diag, tip: &Repo) -> notify::Record {
+    notify::Record {
+        time: notify::now(),
+        refname: refname.to_string(),
+        commit: commit.to_string(),
+        code: d.code.to_string(),
+        layer: d.layer.clone(),
+        path: d.path.clone(),
+        owners: tip
+            .resolved_owners(&d.layer)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(","),
+        msg: d.msg.clone(),
+    }
+}
+
+/// Rule 10: append the records of an accepted push to the notify log and
+/// run `layer.notifyHook`. It never fails the push and prints nothing:
+/// its text can name a hidden layer. Its errors go to a file in the Git
+/// directory.
+fn notify_owners(git: &Git, records: &[notify::Record]) {
+    if records.is_empty() {
+        return;
+    }
+    if let Err(e) = notify_write(git, records)
+        && let Ok(err) = git.git_path(notify::ERR)
+    {
+        notify::note(&err, &format!("{e:#}"));
+    }
+}
+
+fn notify_write(git: &Git, records: &[notify::Record]) -> Result<()> {
+    let lines: Vec<String> = records.iter().map(notify::Record::line).collect();
+    notify::append(&git.git_path(notify::LOG)?, &lines)?;
+    let cmd = git
+        .run(&["config", "--get", "layer.notifyHook"])
+        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+        .unwrap_or_default();
+    if !cmd.is_empty() {
+        let tmp = git.git_path(&format!("layer-notify.{}.tmp", std::process::id()))?;
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        notify::spawn(&cmd, &input, &tmp, git.dir())?;
+    }
+    Ok(())
+}
+
+/// W2 on a push (spec §5): a new commit that changes a secret layer that
+/// the pusher may read and a public layer. A secret layer that the pusher
+/// may not read does not count: the warning must not show that it exists.
+/// The line names no layer. A merge changes the paths that differ from
+/// each parent; a root commit, all its paths.
+fn cross_secret_push(
+    git: &Git,
+    repos: &[Repo],
+    readers: &BTreeSet<String>,
+    commits: &[String],
+    name: &str,
+) -> Result<()> {
+    let readable = |r: &Repo, id: &str| r.is_secret(id) && r.can_read(id, readers);
+    if !repos
+        .iter()
+        .any(|r| r.layers.keys().any(|id| readable(r, id)))
+    {
+        return Ok(());
+    }
+    for c in commits {
+        let parents = git.parents(c)?;
+        let paths: BTreeSet<String> = match parents.split_first() {
+            None => git.ls_tree(c)?.into_keys().collect(),
+            Some((p, rest)) => {
+                let mut set: BTreeSet<String> = git.diff_paths(p, c)?.into_iter().collect();
+                for q in rest {
+                    let other: BTreeSet<String> = git.diff_paths(q, c)?.into_iter().collect();
+                    set.retain(|x| other.contains(x));
+                }
+                set
+            }
+        };
+        let (mut secret, mut public) = (false, false);
+        for p in &paths {
+            match repos.iter().rev().find_map(|r| Some((r, r.owner(p)?))) {
+                Some((r, id)) if r.is_secret(id) => secret |= r.can_read(id, readers),
+                _ => public = true,
+            }
+        }
+        if secret && public {
+            eprintln!(
+                "W2\t\t\tCommit {} in {name} changes a secret layer and a public layer. \
+                 All readers of the public layer can read the message, the author and the \
+                 date of this commit.",
+                &c[..12]
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `layer hook ci`: the server rules on the commits of a pull request.
@@ -1171,10 +1392,30 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
         commits: git.commits_between(&base, &head)?,
     };
     let findings = server_check(&mut states, &change, owners.as_ref(), &who)?;
+    // Missing: the author reads no secret layer (fail closed).
+    let readers = match (args.author_readers, args.readers_from_env) {
+        (Some(l), _) => l,
+        (None, Some(var)) => std::env::var(&var).unwrap_or_default(),
+        (None, None) => String::new(),
+    };
+    let hidden = Hidden::new(&repos, &name_set(&readers));
+    let tip = repos.last().expect("the head");
+    let (mut errors, mut found) = (0, Vec::new());
     for f in &findings {
         let d = &f.diag;
         let commit = f.commit.as_deref().unwrap_or("");
+        // Rule 10: an error that a commit adds in a hidden layer does not
+        // fail the check, and the output shows nothing of it.
+        if f.commit.is_some() && hidden.hides(&d.layer) {
+            found.push(notify_record(&args.head, commit, d, tip));
+            continue;
+        }
+        errors += 1;
+        let redact = hidden.redacts(&d.to_string());
         match args.format {
+            CiFormat::Plain if redact => {
+                println!("{}\t\t\t{commit}\terror in a hidden layer", d.code)
+            }
             CiFormat::Plain => {
                 println!("{}\t{}\t{}\t{commit}\t{}", d.code, d.layer, d.path, d.msg)
             }
@@ -1184,6 +1425,14 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
                 } else {
                     format!(" (commit {})", &commit[..12])
                 };
+                if redact {
+                    println!(
+                        "::error title={}::{}",
+                        gh_prop(d.code),
+                        gh_msg(&format!("error in a hidden layer{at}"))
+                    );
+                    continue;
+                }
                 println!(
                     "::error file={},title={}::{}",
                     gh_prop(&d.path),
@@ -1193,10 +1442,60 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
             }
         }
     }
-    if !findings.is_empty() {
-        eprintln!("layer: {} errors (spec §8)", findings.len());
+    if let Some(out) = &args.notify_out {
+        let lines: Vec<String> = found.iter().map(notify::Record::line).collect();
+        notify::append(out, &lines)?;
     }
-    Ok(exit(!findings.is_empty()))
+    if errors > 0 {
+        eprintln!("layer: {errors} errors (spec §8)");
+    }
+    Ok(exit(errors > 0))
+}
+
+/// `layer notify list` and `layer notify ack` (spec §8 rule 10). Only the
+/// records of layers at `rev` that the names in LAYER_READERS may read
+/// show: for other layers the output is the same as for no record.
+fn notify_cmd(git: &Git, rev: &str, cmd: NotifyCmd) -> Result<ExitCode> {
+    let readers = name_set(&std::env::var(READERS_ENV).unwrap_or_default());
+    let repo = load_layers(git, rev)?;
+    let log = git.git_path(notify::LOG)?;
+    let text = notify::read(&log)?;
+    let entries = notify::parse(&text);
+    let shown = |layer: &str, only: &Option<String>| {
+        only.as_ref().is_none_or(|l| l == layer)
+            && repo.layers.contains_key(layer)
+            && repo.can_read(layer, &readers)
+    };
+    match cmd {
+        NotifyCmd::List { layer, all } => {
+            for (id, r) in notify::records(&entries, all) {
+                if shown(&r.layer, &layer) {
+                    let line = r.line();
+                    let rest = line.split_once('\t').map_or("", |(_, rest)| rest);
+                    println!("{id}\t{rest}");
+                }
+            }
+        }
+        NotifyCmd::Ack { layer, upto } => {
+            let mut last: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+            for (id, r) in notify::records(&entries, false) {
+                if shown(&r.layer, &layer) && upto.is_none_or(|u| id <= u) {
+                    let e = last.entry(r.layer.as_str()).or_default();
+                    *e = (id, e.1 + 1);
+                }
+            }
+            let now = notify::now();
+            let lines: Vec<String> = last
+                .iter()
+                .map(|(l, (id, _))| notify::ack_line(&now, l, *id))
+                .collect();
+            notify::append(&log, &lines)?;
+            for (l, (_, n)) in &last {
+                println!("{l}\t{n}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Escape the message of a GitHub workflow command.
@@ -1235,14 +1534,24 @@ impl Hidden {
         }
     }
 
+    /// The pusher may not read `layer` (rule 10).
+    fn hides(&self, layer: &str) -> bool {
+        self.dirs
+            .binary_search_by(|d| d.as_str().cmp(layer))
+            .is_ok()
+    }
+
+    /// The text names a hidden layer, or the root layer is hidden.
+    fn redacts(&self, body: &str) -> bool {
+        self.dirs
+            .iter()
+            .any(|d| d == ROOT || body.contains(d.as_str()))
+    }
+
     /// Print a diagnostic. It names no hidden layer or path: if its text
     /// has a hidden layer ID, only the code shows.
     fn report(&self, code: &str, body: &str, suffix: &str) {
-        if self
-            .dirs
-            .iter()
-            .any(|d| d == ROOT || body.contains(d.as_str()))
-        {
+        if self.redacts(body) {
             eprintln!("{code}\t\t\terror in a hidden layer{suffix}");
         } else {
             eprintln!("{body}{suffix}");
