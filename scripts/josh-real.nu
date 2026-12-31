@@ -15,9 +15,9 @@
 # Tools: `mise install` (josh-proxy, josh-cli), `mise run release` (layer,
 # examples/git-http). Each timing is the median of --runs runs. Before each
 # run the script waits while the 1-minute load is over --max-load, and stops
-# when the data volume has less than 50 GB free. A run whose wall time is
-# more than 2 s longer than its monotonic time (a machine sleep) is
-# discarded and run again.
+# when the data volume has less than --min-free-gb free. A run whose wall
+# time is more than 2 s longer than its monotonic time (a machine sleep)
+# is discarded and run again.
 
 use noindex.nu
 
@@ -46,8 +46,9 @@ def --wrapped git-in [dir: path, ...args: string] {
 def gate [max_load: float] {
   loop {
     let free = ^df -k /System/Volumes/Data | lines | last | split row -r '\s+' | get 3 | into int
-    if $free < 50 * 1024 * 1024 {
-      error make {msg: $"less than 50 GB free on /System/Volumes/Data: stop"}
+    let min = $env.JOSH_REAL_MIN_FREE_GB | into int
+    if $free < $min * 1024 * 1024 {
+      error make {msg: $"less than ($min) GB free on /System/Volumes/Data: stop"}
     }
     let load = ^sysctl -n vm.loadavg | str trim -c '{' | str trim -c '}' | str trim | split row " " | first | into float
     if $load <= $max_load { return $load }
@@ -208,6 +209,7 @@ def main [
   --port: int = 18790     # josh-proxy port; the upstream uses port + 1
   --bin: path             # Folder with layer and examples/git-http. Default: target/release
   --max-load: float = 12  # Wait while the 1-minute load is higher
+  --min-free-gb: int = 50 # Stop when the data volume has less free space
   --variants: string = "snapshot,history,interleaved"     # Comma list
   --steps: string = "cli,base,clone,fetch,push,mapping"  # Comma list
   --layers: string        # Comma list of layer IDs. Default: all in LAYERS
@@ -237,6 +239,7 @@ def main [
   $env.GIT_COMMITTER_NAME = "t"
   $env.GIT_COMMITTER_EMAIL = "t@example.invalid"
   $env.LAYER_OWNERS = "@dhh"
+  $env.JOSH_REAL_MIN_FREE_GB = $min_free_gb
 
   let sources = {snapshot: "mono.git", history: "mono-history.git", interleaved: "mono-interleaved.git"}
   let variants = $variants | split row "," | each {|v|
