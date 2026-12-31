@@ -6,8 +6,10 @@
 //! error appends the full text of that error to the same file. Git never
 //! serves that file, so no fetch shows it. Each write holds an exclusive
 //! lock on the file, so concurrent pushes append whole lines. `layer
-//! notify` reads it.
+//! notify` reads it. A cap (`append_refused`) bounds the refused records
+//! that one pusher can add.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -190,7 +192,23 @@ pub fn append_within(log: &Path, lines: &[String], wait: Option<Duration>) -> Re
     if lines.is_empty() {
         return Ok(());
     }
-    let mut f = OpenOptions::new()
+    let f = lock(log, wait)?;
+    write_lines(f, lines)
+}
+
+fn write_lines(mut f: File, lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    f.write_all(text.as_bytes())?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Open the log for append and take its exclusive lock.
+fn lock(log: &Path, wait: Option<Duration>) -> Result<File> {
+    let f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(log)
@@ -213,10 +231,7 @@ pub fn append_within(log: &Path, lines: &[String], wait: Option<Duration>) -> Re
             }
         }
     }
-    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    f.write_all(text.as_bytes())?;
-    f.flush()?;
-    Ok(())
+    Ok(f)
 }
 
 /// Read the log under a shared lock. No log: empty.
@@ -230,6 +245,278 @@ pub fn read(log: &Path) -> Result<String> {
     let mut text = String::new();
     f.read_to_string(&mut text)?;
     Ok(text)
+}
+
+/// The state of the cap on refused records (rule 12), in the Git
+/// directory: the windows that are open. Only a holder of the log lock
+/// reads or writes it.
+pub const CAP: &str = "layer-notify.cap";
+/// The most entries in the cap state. Past it, a record that needs a new
+/// entry counts as a drop: the state, and so the time under the lock,
+/// stays small.
+const CAP_ENTRIES: usize = 2000;
+
+/// The cap on refused records (spec §8 rule 12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cap {
+    /// Window in seconds. 0: no cap.
+    pub window: u64,
+    /// Most records per pusher and layer in a window. 0: no limit.
+    pub max: usize,
+    /// The identity of the pusher, as the hook got it.
+    pub pusher: String,
+}
+
+/// One open window of the cap state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Window {
+    since: u64,
+    written: usize,
+    dropped: usize,
+    first: u64,
+    last: u64,
+    /// The last dropped line, else the first written line.
+    line: String,
+}
+
+/// The cap state: per pusher, the windows of each record text (`Same`)
+/// and of each layer (`Layer`).
+#[derive(Debug, Default)]
+struct CapState {
+    map: std::collections::BTreeMap<(String, Slot), Window>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    /// The refused line without its time and commit.
+    Same(String),
+    Layer(String),
+}
+
+/// The key of a refused line: all fields but the time and the commit.
+fn same_key(line: &str) -> String {
+    line.split('\t')
+        .enumerate()
+        .filter(|(i, _)| *i != 1 && *i != 3)
+        .map(|(_, f)| f)
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
+fn field(line: &str, i: usize) -> &str {
+    line.split('\t').nth(i).unwrap_or("")
+}
+
+impl CapState {
+    /// Parse the state. Lines that do not parse are dropped.
+    fn parse(text: &str) -> Self {
+        let mut map = std::collections::BTreeMap::new();
+        for l in text.lines() {
+            let f: Vec<&str> = l.splitn(9, '\t').collect();
+            if f.len() < 9 {
+                continue;
+            }
+            let n: Vec<u64> = f[3..8].iter().filter_map(|s| s.parse().ok()).collect();
+            let [since, written, dropped, first, last] = n[..] else {
+                continue;
+            };
+            let (kind, pusher, layer, line) = (f[0], f[1], f[2], f[8]);
+            let slot = match kind {
+                "same" => Slot::Same(same_key(line)),
+                "layer" => Slot::Layer(layer.to_string()),
+                _ => continue,
+            };
+            let w = Window {
+                since,
+                written: written as usize,
+                dropped: dropped as usize,
+                first,
+                last,
+                line: line.to_string(),
+            };
+            map.insert((pusher.to_string(), slot), w);
+        }
+        CapState { map }
+    }
+
+    fn text(&self) -> String {
+        let mut out = String::new();
+        for ((pusher, slot), w) in &self.map {
+            let (kind, layer) = match slot {
+                Slot::Same(_) => ("same", ""),
+                Slot::Layer(l) => ("layer", l.as_str()),
+            };
+            out.push_str(&format!(
+                "{kind}\t{pusher}\t{layer}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                w.since, w.written, w.dropped, w.first, w.last, w.line
+            ));
+        }
+        out
+    }
+
+    /// Remove the windows that ended at `now` (or start after it: the
+    /// clock went back). Returns a summary line for each with drops.
+    fn flush(&mut self, now: u64, cap: &Cap) -> Vec<String> {
+        let mut out = Vec::new();
+        self.map.retain(|(_, slot), w| {
+            let open = now >= w.since && now - w.since < cap.window;
+            if !open && w.dropped > 0 {
+                out.push(summary(w, slot, now, cap));
+            }
+            open
+        });
+        out
+    }
+}
+
+/// The summary of the drops of a window: the last dropped record with
+/// the count and the reason added to its message.
+fn summary(w: &Window, slot: &Slot, now: u64, cap: &Cap) -> String {
+    let mut f: Vec<String> = w.line.split('\t').map(str::to_string).collect();
+    if f.len() < 9 {
+        f.resize(9, String::new());
+    }
+    let n = w.dropped;
+    let what = if n == 1 { "refusal" } else { "refusals" };
+    let why = match slot {
+        Slot::Same(_) => "same text as an earlier record".to_string(),
+        Slot::Layer(_) => format!(
+            "more than {} records of this pusher in this layer in {} s",
+            cap.max, cap.window
+        ),
+    };
+    f[1] = rfc3339(now);
+    f[8] = format!(
+        "{} ({n} more {what} not logged from {} to {}: {why})",
+        f[8],
+        rfc3339(w.first),
+        rfc3339(w.last)
+    );
+    f.join("\t")
+}
+
+/// Append refused records (rule 12) to the log, with the cap: a record
+/// whose text an earlier push of the same pusher logged in the open
+/// window is dropped, and so is each record past `cap.max` per pusher and
+/// layer in the window. A window that ends with drops gives one summary
+/// record. Waits at most `wait` for the lock. The state is written only
+/// after the log.
+pub fn append_refused(
+    log: &Path,
+    state: &Path,
+    lines: &[String],
+    cap: &Cap,
+    now: u64,
+    wait: Duration,
+) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let f = lock(log, Some(wait))?;
+    if cap.window == 0 {
+        return write_lines(f, lines);
+    }
+    let mut st = read_state(state);
+    let mut out = st.flush(now, cap);
+    let pusher = clean(&cap.pusher);
+    // Only earlier pushes: one push keeps one record per error.
+    let earlier: BTreeSet<String> = st
+        .map
+        .keys()
+        .filter(|(p, _)| *p == pusher)
+        .filter_map(|(_, s)| match s {
+            Slot::Same(k) => Some(k.clone()),
+            Slot::Layer(_) => None,
+        })
+        .collect();
+    for line in lines {
+        let key = same_key(line);
+        let count = |w: &mut Window| {
+            if w.dropped == 0 {
+                w.first = now;
+            }
+            w.dropped += 1;
+            w.last = now;
+            w.line = line.clone();
+        };
+        if earlier.contains(&key) {
+            let w = st.map.get_mut(&(pusher.clone(), Slot::Same(key)));
+            count(w.expect("an earlier window"));
+            continue;
+        }
+        let same = (pusher.clone(), Slot::Same(key));
+        // A layer window is always kept: layers come from the repo, not
+        // from the pusher.
+        let new_same = !st.map.contains_key(&same) && st.map.len() >= CAP_ENTRIES;
+        let layer = Slot::Layer(field(line, 5).to_string());
+        let w = st
+            .map
+            .entry((pusher.clone(), layer))
+            .or_insert_with(|| Window {
+                since: now,
+                written: 0,
+                dropped: 0,
+                first: 0,
+                last: 0,
+                line: String::new(),
+            });
+        if (cap.max > 0 && w.written >= cap.max) || new_same {
+            count(w);
+            continue;
+        }
+        w.written += 1;
+        st.map.entry(same).or_insert_with(|| Window {
+            since: now,
+            written: 1,
+            dropped: 0,
+            first: 0,
+            last: 0,
+            line: line.clone(),
+        });
+        out.push(line.clone());
+    }
+    write_lines(f, &out)?;
+    write_state(state, &st)
+}
+
+/// Write the summaries of the windows that ended, under the log lock
+/// (no cap on the wait). For `layer notify`: the owners see the counts
+/// without a later refused push.
+pub fn flush_cap(log: &Path, state: &Path, cap: &Cap, now: u64) -> Result<()> {
+    if cap.window == 0 || !state.exists() {
+        return Ok(());
+    }
+    let f = lock(log, None)?;
+    let mut st = read_state(state);
+    let out = st.flush(now, cap);
+    if out.is_empty() {
+        return Ok(());
+    }
+    write_lines(f, &out)?;
+    write_state(state, &st)
+}
+
+/// The cap state. Missing or bad: empty (the cap restarts).
+fn read_state(state: &Path) -> CapState {
+    fs::read_to_string(state)
+        .map(|t| CapState::parse(&t))
+        .unwrap_or_default()
+}
+
+/// Write the cap state. The caller holds the log lock, so the temp name
+/// is fixed.
+fn write_state(state: &Path, st: &CapState) -> Result<()> {
+    let tmp = state.with_extension("cap.tmp");
+    fs::write(&tmp, st.text()).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, state).with_context(|| format!("rename to {}", state.display()))?;
+    Ok(())
+}
+
+/// The current time in Unix seconds.
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Append `text` to a file, best effort: for the errors of the notify
@@ -374,6 +661,168 @@ mod tests {
         // `records` gives rule 10 records only.
         let ids: Vec<usize> = records(&entries, true).iter().map(|(i, _)| *i).collect();
         assert_eq!(ids, [3]);
+    }
+
+    /// A refused line of layer `layer` with commit `c`, path `p`.
+    fn refused(c: &str, layer: &str, p: &str) -> String {
+        Record {
+            time: rfc3339(0),
+            refname: "refs/heads/main".into(),
+            commit: c.into(),
+            code: "E12".into(),
+            layer: layer.into(),
+            path: p.into(),
+            owners: "@o".into(),
+            msg: "m".into(),
+        }
+        .refused_line(&["x".into()])
+    }
+
+    /// The log (lines) after these pushes at these times: (now, lines).
+    fn capped(cap: &Cap, pushes: &[(u64, Vec<String>)]) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, state) = (tmp.path().join("log"), tmp.path().join("cap"));
+        let wait = Duration::from_secs(1);
+        for (now, lines) in pushes {
+            append_refused(&log, &state, lines, cap, *now, wait).unwrap();
+        }
+        read(&log).unwrap().lines().map(str::to_string).collect()
+    }
+
+    fn cap(window: u64, max: usize) -> Cap {
+        Cap {
+            window,
+            max,
+            pusher: "@p".into(),
+        }
+    }
+
+    #[test]
+    fn cap_drops_a_repeat_and_sums_it_up_when_the_window_ends() {
+        let a = |c: &str| refused(c, "vault", "vault");
+        let log = capped(
+            &cap(600, 100),
+            &[
+                // One push keeps one record per error.
+                (1000, vec![a("c1"), a("c2")]),
+                (1100, vec![a("c3")]),
+                (1599, vec![a("c4"), refused("c5", "vault", "other")]),
+                // The window ends at 1600: a summary, then a new record.
+                (1600, vec![a("c6")]),
+            ],
+        );
+        assert_eq!(log.len(), 5, "{log:#?}");
+        assert_eq!(log[0], a("c1"));
+        assert_eq!(log[1], a("c2"));
+        assert_eq!(log[2], refused("c5", "vault", "other"));
+        let f: Vec<&str> = log[3].split('\t').collect();
+        assert_eq!(
+            (f[0], f[3], f[5], f[6]),
+            ("refused", "c4", "vault", "vault")
+        );
+        assert_eq!(f[1], rfc3339(1600));
+        assert_eq!(
+            f[8],
+            format!(
+                "m (2 more refusals not logged from {} to {}: same text as an earlier record)",
+                rfc3339(1100),
+                rfc3339(1599)
+            )
+        );
+        assert_eq!(f[9], "x");
+        assert_eq!(log[4].split('\t').nth(3), Some("c6"));
+        // The summary parses as a refusal with its extra layers.
+        let e = parse(&log.join("\n"));
+        assert!(matches!(&e[3], Entry::Refused(4, _, also) if also == &["x".to_string()]));
+    }
+
+    #[test]
+    fn cap_limits_records_per_pusher_and_layer() {
+        let p = |i: usize, layer: &str| refused(&format!("c{i}"), layer, &format!("{layer}/{i}"));
+        let many: Vec<String> = (0..5).map(|i| p(i, "vault")).collect();
+        let log = capped(
+            &cap(600, 3),
+            &[
+                (10, many),
+                (20, vec![p(9, "core")]),
+                (30, vec![p(7, "vault")]),
+                (700, vec![p(8, "core")]),
+            ],
+        );
+        let ids: Vec<&str> = log.iter().map(|l| l.split('\t').nth(3).unwrap()).collect();
+        assert_eq!(ids, ["c0", "c1", "c2", "c9", "c7", "c8"], "{log:#?}");
+        let f: Vec<&str> = log[4].split('\t').collect();
+        assert_eq!(f[5], "vault");
+        assert!(
+            f[8].ends_with(&format!(
+                "(3 more refusals not logged from {} to {}: more than 3 records of this \
+                 pusher in this layer in 600 s)",
+                rfc3339(10),
+                rfc3339(30)
+            )),
+            "{}",
+            f[8]
+        );
+    }
+
+    #[test]
+    fn cap_is_per_pusher_and_off_with_a_zero_window() {
+        let a = refused("c", "vault", "vault");
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, state) = (tmp.path().join("log"), tmp.path().join("cap"));
+        let w = Duration::from_secs(1);
+        let other = Cap {
+            pusher: "@q".into(),
+            ..cap(600, 100)
+        };
+        for c in [cap(600, 100), other, cap(600, 100), cap(0, 1), cap(0, 1)] {
+            append_refused(&log, &state, std::slice::from_ref(&a), &c, 5, w).unwrap();
+        }
+        assert_eq!(read(&log).unwrap().lines().count(), 4);
+    }
+
+    #[test]
+    fn cap_window_ends_when_the_clock_goes_back() {
+        let a = |c: &str| refused(c, "vault", "vault");
+        let log = capped(
+            &cap(600, 100),
+            &[
+                (1000, vec![a("c1")]),
+                (1001, vec![a("c2")]),
+                (900, vec![a("c3")]),
+            ],
+        );
+        let ids: Vec<&str> = log.iter().map(|l| l.split('\t').nth(3).unwrap()).collect();
+        assert_eq!(ids, ["c1", "c2", "c3"], "{log:#?}");
+        assert!(log[1].contains("(1 more refusal not logged"), "{}", log[1]);
+    }
+
+    #[test]
+    fn cap_state_stays_small_and_a_bad_state_restarts_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, state) = (tmp.path().join("log"), tmp.path().join("cap"));
+        let w = Duration::from_secs(1);
+        let lines: Vec<String> = (0..CAP_ENTRIES + 10)
+            .map(|i| refused("c", "vault", &format!("p{i}")))
+            .collect();
+        append_refused(&log, &state, &lines, &cap(600, 0), 1, w).unwrap();
+        let st = fs::read_to_string(&state).unwrap();
+        assert_eq!(st.lines().count(), CAP_ENTRIES);
+        assert_eq!(read(&log).unwrap().lines().count(), CAP_ENTRIES - 1);
+        // The drops show in the summary of the layer window.
+        flush_cap(&log, &state, &cap(600, 0), 601).unwrap();
+        let text = read(&log).unwrap();
+        assert!(
+            text.lines().last().unwrap().contains("(11 more refusals"),
+            "{text}"
+        );
+        assert_eq!(fs::read_to_string(&state).unwrap(), "");
+
+        fs::write(&state, "junk\nsame\tx\n").unwrap();
+        let a = refused("c", "vault", "vault");
+        append_refused(&log, &state, std::slice::from_ref(&a), &cap(600, 1), 700, w).unwrap();
+        assert!(read(&log).unwrap().ends_with(&format!("{a}\n")));
+        assert_eq!(fs::read_to_string(&state).unwrap().lines().count(), 2);
     }
 
     #[test]

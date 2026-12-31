@@ -484,7 +484,8 @@ A server that receives a push of ref R from old tip O to new tip N:
    - Rule 9 (S3) does not apply. The CI workflow can give the reader
      names of the author. If it gives none, the author reads no secret
      layer. Rule 10 applies with these names, and the last item of rule
-     9 (redaction) applies to the output.
+     9 (redaction) applies to the output. Rule 12 applies to the notify
+     file of the check, without the cap.
 9. **Hidden layers keep their content (S3, PROPOSED).** Only the Git host
    or the gate gives the reader names of the pusher (`LAYER_READERS`).
    If it gives none, the pusher reads no secret layer (fail closed). Let
@@ -584,7 +585,50 @@ A server that receives a push of ref R from old tip O to new tip N:
     - Decision (review of 2026-12-31): same file as rule 10, so record
       IDs keep one order and one lock serves both. A hook command for
       refusals can come later, with a rate limit.
-    - Limits: each refused try adds records, so a pusher can make the
-      log grow (E12 gives one record per commit and hidden directory).
-      Record IDs are line numbers: a gap shows that other records exist.
-      `layer hook ci` does not write refused records.
+    - **Cap.** The pusher is the pair of `LAYER_OWNERS` and
+      `LAYER_READERS`. The window is the Git setting
+      `layer.notifyCapSecs` (default 600, at most 86400; 0: no cap). In a
+      window, the server drops a refused record when:
+      - an earlier push of the same pusher logged a record with the same
+        fields, the time and the commit excluded (an amend does not
+        reset it); or
+      - the same pusher already has `layer.notifyCapMax` records
+        (default 100; 0: no limit) of that layer in the window.
+      A record of the same push is never a repeat: one push keeps one
+      record per error, up to the limit. A window starts at its first
+      record and has a fixed end. When a window with drops ends, the
+      next refused push or `layer notify list` or `ack` appends one
+      summary record: the last dropped record, at the time of the
+      summary, with `(N more refusals not logged from T1 to T2: <reason>)`
+      at the end of the message. Per window, a pusher so adds at most
+      one record per distinct text and one summary per text and layer,
+      and at most `layer.notifyCapMax` records per layer.
+    - The cap state is the file `layer-notify.cap` in the Git directory
+      (Git does not serve it). The step reads and writes it under the
+      lock of the log, and writes it after the log. A missing or bad
+      state restarts the cap. The state keeps at most 2000 entries; past
+      that, a record with a new text is a drop. A clock that goes back
+      ends the window. A bad setting gives the default and a line in
+      `layer-notify.err`.
+    - **CI.** `layer hook ci --notify-out <file>` appends a `refused`
+      record for each error that its output shows redacted, with the
+      same fields as the hook. The ref is the `--head` argument. For E10
+      on the net change, the commit is the head. The output and the exit
+      code do not change. The cap does not apply: the file belongs to
+      the caller, and each run is one CI job. A write error of the file
+      gives exit 2, as for rule 10 records. The file holds full text: do
+      not show it to the author.
+    - Decision (review of 2026-12-31, cap): a dedup alone has no bound,
+      because the pusher chooses the ref and the paths, so a limit per
+      pusher and layer is also necessary. The summary is a `refused`
+      record, so `list`, the redaction and `ack` do not change. A fixed
+      window: a sliding window hides a pusher who repeats forever. The
+      ref and the message stay in the key, so each distinct refusal
+      gets a record.
+    - Limits: record IDs are line numbers: a gap shows that other
+      records exist. A summary shows only when a window has ended, and
+      only at the next refused push, `list` or `ack`. It keeps the text
+      and commit of the last drop only. A reader who sees the record
+      redacted (an extra layer) does not see the count. Pushers with the
+      same owner and reader names share one cap, so one of them can use
+      the limit of the others. A lost state file loses its counts.

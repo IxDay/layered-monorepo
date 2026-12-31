@@ -297,8 +297,10 @@ the layers the pusher may not read, at the old tip and at the new tip.
    for a hidden S1 error, the notify log (`layer notify list`, spec §8
    rule 10). For a refusal that the pusher sees redacted (any code,
    E12 included), the same log with the kind `refused` (built: spec §8
-   rule 12, `layer notify list --kind refused`). Only a reader of the
-   layer sees the record. The full text needs a reader of each other
+   rule 12, `layer notify list --kind refused`; a cap per pusher drops
+   repeats and counts them in a summary record; `layer hook ci
+   --notify-out` writes the same records). Only a reader of the layer
+   sees the record. The full text needs a reader of each other
    layer that the text names; other readers of the layer see it
    redacted.
 4. **No new errors (S1).** A public change can make a hidden layer fail

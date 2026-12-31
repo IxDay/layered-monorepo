@@ -4506,3 +4506,259 @@ fn refused_concurrent_pushes_keep_every_record_whole() {
     assert_eq!(got, want);
     assert_eq!(listed(&mono, &[], vault).len(), 2 + n);
 }
+
+/// A notify log line without its time and ref fields.
+fn masked(line: &str) -> String {
+    line.split('\t')
+        .enumerate()
+        .filter(|(i, _)| *i != 1 && *i != 2)
+        .map(|(_, f)| f)
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
+#[test]
+fn ci_notify_out_logs_redacted_errors_as_the_hook_does() {
+    let (tmp, mono, work) = server();
+    let c = core_includes_vault(&work);
+    assert!(
+        !push_reader(&work, "HEAD:main", "@core-team", None)
+            .status
+            .success()
+    );
+    let hook = fs::read_to_string(mono.join("layer-notify.log")).unwrap();
+    let base = [
+        "hook",
+        "ci",
+        "--base",
+        "origin/main",
+        "--head",
+        "HEAD",
+        "--author-owners",
+        "@core-team",
+    ];
+    let notes = tmp.path().join("notes");
+    let out_arg = ["--notify-out", notes.to_str().unwrap()];
+    for format in ["plain", "github"] {
+        let args = [&base[..], &["--format", format]].concat();
+        let plain = layer(&work, &args);
+        let _ = fs::remove_file(&notes);
+        let with = layer(&work, &[&args[..], &out_arg].concat());
+        // The output does not change.
+        assert_eq!(plain.status.code(), Some(1));
+        assert_eq!(with.status.code(), plain.status.code());
+        assert_eq!(with.stdout, plain.stdout);
+        assert_eq!(with.stderr, plain.stderr);
+        assert!(!stdout(&with).contains("vault"), "{}", stdout(&with));
+        // The same record as the hook: E11 in core names vault. The E8
+        // in vault is a rule 10 record, as before.
+        let text = fs::read_to_string(&notes).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with("error\t"), "{text}");
+        assert!(lines[0].contains(&format!("\t{c}\tE8\tvault\t")), "{text}");
+        assert_eq!(masked(lines[1]), masked(hook.trim_end()));
+        assert!(lines[1].contains(&format!("\t{c}\tE11\tcore\t")), "{text}");
+        assert!(lines[1].starts_with("refused\t"), "{text}");
+    }
+    // A reader of vault sees the errors: no record.
+    let _ = fs::remove_file(&notes);
+    let out = layer(
+        &work,
+        &[&base[..], &["--author-readers", "@vault-team"], &out_arg].concat(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!notes.exists());
+
+    // E10 on the net change: the commit is the head.
+    let (tmp, _mono, work) = server();
+    let c = open_vault(&work);
+    let args = [
+        "hook",
+        "ci",
+        "--base",
+        "origin/main",
+        "--head",
+        "HEAD",
+        "--author-owners",
+        "@platform-team",
+    ];
+    let notes = tmp.path().join("notes");
+    let plain = layer(&work, &args);
+    let with = layer(
+        &work,
+        &[&args[..], &["--notify-out", notes.to_str().unwrap()]].concat(),
+    );
+    assert_eq!(stdout(&plain), "E10\t\t\t\terror in a hidden layer\n");
+    assert_eq!(with.stdout, plain.stdout);
+    assert_eq!(with.stderr, plain.stderr);
+    assert_eq!(with.status.code(), Some(1));
+    let text = fs::read_to_string(&notes).unwrap();
+    let f: Vec<&str> = text.trim_end().split('\t').collect();
+    assert_eq!(
+        (f[0], f[2], f[3], f[4], f[5], f[6], f[7]),
+        (
+            "refused",
+            "HEAD",
+            &*c,
+            "E10",
+            "vault",
+            "vault/LAYER.toml",
+            "@vault-team"
+        )
+    );
+    assert!(f[8].ends_with("author owns @platform-team"), "{text}");
+}
+
+/// The pusher output of `open_vault` pushed by @platform-team.
+fn open_vault_refusal(c: &str) -> String {
+    format!(
+        "{}{}{}",
+        remote("E10\t\t\terror in a hidden layer; in refs/heads/main"),
+        remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &c[..12])),
+        refused_tail(2, "HEAD -> main")
+    )
+}
+
+/// Set a Git setting of the server.
+fn server_config(mono: &Path, key: &str, value: &str) {
+    assert!(git(mono, &["config", key, value]).status.success());
+}
+
+/// Let the cap windows end: a 1 s window, then wait for it.
+fn end_cap_windows(mono: &Path) {
+    server_config(mono, "layer.notifyCapSecs", "1");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+}
+
+/// The summary part of a message: the text in its last parentheses.
+fn summary_of(msg: &str) -> &str {
+    msg.rsplit_once(" (").map_or("", |(_, s)| s)
+}
+
+#[test]
+fn refused_repeats_are_capped_and_summed_up() {
+    let (_tmp, mono, work) = server();
+    let c = open_vault(&work);
+    let vault = Some("@vault-team");
+    let mut commits = vec![c.clone()];
+    for i in 0..3 {
+        let c = commits.last().unwrap().clone();
+        let out = push_reader(&work, "HEAD:main", "@platform-team", None);
+        assert_eq!(pusher_sees(&work, &out), open_vault_refusal(&c), "{i}");
+        // The same text from a new commit.
+        assert!(
+            git(
+                &work,
+                &["commit", "-q", "--amend", "-m", &format!("try {i}")]
+            )
+            .status
+            .success()
+        );
+        commits.push(rev(&work, "HEAD"));
+    }
+    let lines = listed(&mono, &[], vault);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(refusal_of(&lines[0]).3, c);
+    // Another pusher identity has its own cap.
+    let last = commits.last().unwrap();
+    let out = push_reader(&work, "HEAD:main", "@platform-team", Some("@core-team"));
+    assert_eq!(pusher_sees(&work, &out), open_vault_refusal(last));
+    assert_eq!(listed(&mono, &[], vault).len(), 4);
+
+    end_cap_windows(&mono);
+    let lines = listed(&mono, &[], vault);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    for (f, code) in [(&lines[4], "E10"), (&lines[5], "E12")] {
+        let (got, layer, _, commit, msg) = refusal_of(f);
+        assert_eq!((got, layer, commit), (code, "vault", &*commits[2]));
+        let n = summary_of(msg);
+        assert!(n.starts_with("2 more refusals not logged from "), "{msg}");
+        assert!(n.ends_with(": same text as an earlier record)"), "{msg}");
+    }
+    assert_unseen(&mono, &[None, Some(""), Some("@platform-team @core-team")]);
+    // The summaries are written once.
+    assert_eq!(listed(&mono, &[], vault).len(), 6);
+    let out = notify(&mono, &["ack", "--layer", "vault"], vault);
+    assert_eq!(stdout(&out), "vault\t6\n");
+    assert_no_broken_record(&mono);
+}
+
+#[test]
+fn refused_concurrent_duplicate_pushes_log_one_record_and_a_count() {
+    let (_tmp, mono, work) = server();
+    let c = edit_vault_and_platform(&work);
+    let n = 6;
+    let pushes: Vec<_> = (0..n)
+        .map(|_| {
+            let work = work.clone();
+            std::thread::spawn(move || push_reader(&work, "HEAD:main", "", None))
+        })
+        .collect();
+    let want = format!(
+        "{}{}",
+        remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &c[..12])),
+        refused_tail(1, "HEAD -> main")
+    );
+    for p in pushes {
+        let out = p.join().unwrap();
+        assert_eq!(pusher_sees(&work, &out), want);
+    }
+    let vault = Some("@vault-team");
+    let lines = listed(&mono, &[], vault);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    end_cap_windows(&mono);
+    let lines = listed(&mono, &[], vault);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let (code, layer, path, commit, msg) = refusal_of(&lines[1]);
+    assert_eq!((code, layer, path, commit), ("E12", "vault", "vault", &*c));
+    assert!(
+        msg.starts_with(&format!(
+            "commit changes the layer; pusher owns  ({} more refusals not logged from ",
+            n - 1
+        )),
+        "{msg}"
+    );
+    let log = fs::read_to_string(mono.join("layer-notify.log")).unwrap();
+    assert!(log.lines().all(|l| l.starts_with("refused\t")), "{log}");
+}
+
+#[test]
+fn refused_cap_per_layer_and_settings() {
+    let (_tmp, mono, work) = server();
+    let c = edit_vault_and_platform(&work);
+    server_config(&mono, "layer.notifyCapMax", "1");
+    let line = |r: &str| remote(&format!("{E12_LINE}\t({} in refs/heads/{r})", &c[..12]));
+    for i in 0..4 {
+        let r = format!("b{i}");
+        let out = push_reader(&work, &format!("HEAD:refs/heads/{r}"), "", None);
+        let want = format!("{}{}", line(&r), refused_tail(1, &format!("HEAD -> {r}")));
+        assert_eq!(pusher_sees(&work, &out), want);
+    }
+    let vault = Some("@vault-team");
+    assert_eq!(listed(&mono, &[], vault).len(), 1);
+    end_cap_windows(&mono);
+    let lines = listed(&mono, &[], vault);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let msg = refusal_of(&lines[1]).4;
+    assert!(
+        msg.ends_with(": more than 1 records of this pusher in this layer in 1 s)"),
+        "{msg}"
+    );
+    assert!(msg.contains("(3 more refusals not logged from "), "{msg}");
+    assert_eq!(lines[1][2], "refs/heads/b3");
+
+    // Off: each refusal is logged. A bad value: the default, and a note.
+    server_config(&mono, "layer.notifyCapSecs", "0");
+    for _ in 0..2 {
+        push_reader(&work, "HEAD:main", "", None);
+    }
+    assert_eq!(listed(&mono, &[], vault).len(), 4);
+    server_config(&mono, "layer.notifyCapSecs", "-5");
+    let out = push_reader(&work, "HEAD:main", "", None);
+    let want = format!("{}{}", line("main"), refused_tail(1, "HEAD -> main"));
+    assert_eq!(pusher_sees(&work, &out), want);
+    assert_eq!(listed(&mono, &[], vault).len(), 5);
+    let err = fs::read_to_string(mono.join("layer-notify.err")).unwrap();
+    assert!(err.contains("layer.notifyCapSecs=-5"), "{err}");
+}

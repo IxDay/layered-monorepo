@@ -434,6 +434,8 @@ Git settings of the bare monorepo:
 |---|---|
 | `layer.notifyHook` | A shell command. After each accepted push that breaks a hidden layer, the hook runs it with the new notify records on stdin. Use it to send mail or chat to the owners. The push does not wait for it. Its output goes nowhere. |
 | `layer.warnCrossSecret` | `false` turns off the W2 warning of the hook. Default: on. |
+| `layer.notifyCapSecs` | The window of the cap on refused records, in seconds. Default 600, at most 86400. `0` turns the cap off. |
+| `layer.notifyCapMax` | The most refused records per pusher and layer in a window. Default 100. `0`: no limit. |
 
 **A push that breaks only a hidden layer** (spec §8 rule 10). A change
 can break a secret layer that the pusher may not read, for example the
@@ -492,6 +494,23 @@ kinds. The hook does not run `layer.notifyHook` for a refused push. It
 waits at most 2 seconds for the lock of the log; then the records go
 nowhere, and the error goes to `layer-notify.err`.
 
+A pusher can repeat a refused push, so the hook caps the refused
+records. The pusher is the pair of `LAYER_OWNERS` and `LAYER_READERS`.
+In a window of `layer.notifyCapSecs` (default 10 minutes), the hook
+drops a record that an earlier push of the same pusher logged with the
+same text (all fields but the time and the commit). It also drops each
+record past `layer.notifyCapMax` (default 100) per pusher and layer.
+The pusher's output does not change. When the window ends, the next
+refused push or `layer notify list` or `ack` adds one summary record
+with the count at the end of the message:
+
+```text
+... (3 more refusals not logged from 2026-12-31T10:00:05Z to 2026-12-31T10:04:41Z: same text as an earlier record)
+```
+
+The summary is the last dropped record. The hook keeps the open
+windows in `layer-notify.cap` in the Git directory.
+
 **W2: a commit message across a secret layer** (spec §8 rule 11). A
 commit that changes a secret layer and a public layer gets a warning.
 All readers of the public layer can read its message, author and date,
@@ -523,7 +542,10 @@ may not read does not fail the check and does not show (spec §8 rule
 10). `--notify-out <file>` appends these errors to a file in the format
 of the notify log, for a channel that only the owners read. An error
 whose text names a hidden layer shows only its code and "error in a
-hidden layer". The example workflow is
+hidden layer", and fails the check. `--notify-out` also appends its
+full text as a record of kind `refused`, as the pre-receive hook does
+(spec §8 rule 12), with no cap. The output does not change. Do not
+show the file to the author. The example workflow is
 `docs/examples/layer-check.yml` (`pull_request_target`, pinned actions).
 Trust model: `docs/josh.md` §8.5.
 

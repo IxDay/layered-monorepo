@@ -254,8 +254,9 @@ struct CiArgs {
     /// Read the reader names of the author from this env var.
     #[arg(long, value_name = "VAR")]
     readers_from_env: Option<String>,
-    /// Append the errors in hidden layers to this file, one notify record
-    /// per line (as `layer notify list`), for the owners of those layers.
+    /// Append the errors in hidden layers (rule 10) and the full text of
+    /// the redacted errors (rule 12, kind `refused`) to this file, one
+    /// notify log line each, for the owners of those layers. No cap.
     #[arg(long, value_name = "FILE")]
     notify_out: Option<PathBuf>,
     /// plain: `code<TAB>layer<TAB>path<TAB>commit<TAB>message`; github:
@@ -1286,7 +1287,9 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
     }
     if refused > 0 {
         eprintln!("layer: push refused: {refused} errors (spec §8)");
-        notify_refused(git, &redacted);
+        let names = |s: &BTreeSet<String>| s.iter().cloned().collect::<Vec<_>>().join(",");
+        let owners = pusher.as_ref().map_or("-".to_string(), names);
+        notify_refused(git, &redacted, &format!("{owners} {}", names(&readers)));
     } else {
         notify_owners(git, &found);
     }
@@ -1332,10 +1335,11 @@ fn refusal(refname: &str, commit: &str, d: &Diag, repos: &[Repo]) -> (notify::Re
 }
 
 /// Rule 12: append the full text of the redacted refusals to the notify
-/// log. It runs after the hook printed its last line, never fails the
-/// push, prints nothing and waits at most `REFUSED_LOCK_WAIT` for the lock. It does not run `layer.notifyHook`. Its
-/// errors go to the same file as those of rule 10.
-fn notify_refused(git: &Git, records: &[(notify::Record, Vec<String>)]) {
+/// log, with the cap (`notify::append_refused`). It runs after the hook
+/// printed its last line, never fails the push, prints nothing and waits
+/// at most `REFUSED_LOCK_WAIT` for the lock. It does not run
+/// `layer.notifyHook`. Its errors go to the same file as those of rule 10.
+fn notify_refused(git: &Git, records: &[(notify::Record, Vec<String>)], pusher: &str) {
     if records.is_empty() {
         return;
     }
@@ -1343,17 +1347,50 @@ fn notify_refused(git: &Git, records: &[(notify::Record, Vec<String>)]) {
         .iter()
         .map(|(r, also)| r.refused_line(also))
         .collect();
-    if let Err(e) = git
-        .git_path(notify::LOG)
-        .and_then(|log| notify::append_within(&log, &lines, Some(REFUSED_LOCK_WAIT)))
-        && let Ok(err) = git.git_path(notify::ERR)
-    {
-        notify::note(&err, &format!("{e:#}"));
+    let note = |e: &anyhow::Error| {
+        if let Ok(err) = git.git_path(notify::ERR) {
+            notify::note(&err, &format!("{e:#}"));
+        }
+    };
+    let cap = refused_cap(git, pusher, &note);
+    if let Err(e) = git.git_path(notify::LOG).and_then(|log| {
+        let state = git.git_path(notify::CAP)?;
+        let now = notify::now_secs();
+        notify::append_refused(&log, &state, &lines, &cap, now, REFUSED_LOCK_WAIT)
+    }) {
+        note(&e);
     }
 }
 
 /// The longest wait of a refused push for the lock of the notify log.
 const REFUSED_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Default window of the cap on refused records, in seconds.
+const CAP_WINDOW: u64 = 600;
+/// The longest window: a bigger value is cut to it.
+const CAP_WINDOW_MAX: u64 = 86_400;
+/// Default most refused records per pusher and layer in a window.
+const CAP_MAX: usize = 100;
+
+/// The cap on refused records from `layer.notifyCapSecs` and
+/// `layer.notifyCapMax` (spec §8 rule 12). A bad value: the default,
+/// and a note.
+fn refused_cap(git: &Git, pusher: &str, note: &dyn Fn(&anyhow::Error)) -> notify::Cap {
+    let get = |key: &str, default: u64| -> u64 {
+        let Ok(out) = git.run(&["config", "--get", key]) else {
+            return default;
+        };
+        let v = String::from_utf8_lossy(&out).trim().to_string();
+        v.parse().unwrap_or_else(|_| {
+            note(&anyhow::anyhow!("{key}={v}: not a number of 0 or more"));
+            default
+        })
+    };
+    notify::Cap {
+        window: get("layer.notifyCapSecs", CAP_WINDOW).min(CAP_WINDOW_MAX),
+        max: get("layer.notifyCapMax", CAP_MAX as u64) as usize,
+        pusher: pusher.to_string(),
+    }
+}
 
 /// The notify record of an error in a hidden layer (spec §8 rule 10).
 fn notify_record(refname: &str, commit: &str, d: &Diag, tip: &Repo) -> notify::Record {
@@ -1495,7 +1532,7 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
     };
     let hidden = Hidden::new(&repos, &name_set(&readers));
     let tip = repos.last().expect("the head");
-    let (mut errors, mut found) = (0, Vec::new());
+    let (mut errors, mut found, mut redacted) = (0, Vec::new(), Vec::new());
     for f in &findings {
         let d = &f.diag;
         let commit = f.commit.as_deref().unwrap_or("");
@@ -1507,6 +1544,12 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
         }
         errors += 1;
         let redact = hidden.redacts(&d.to_string());
+        // Rule 12: the full text, for the readers of the layer. E10 on
+        // the net change: the commit is the head.
+        if redact {
+            let c = f.commit.as_deref().unwrap_or(&head);
+            redacted.push(refusal(&args.head, c, d, &repos));
+        }
         match args.format {
             CiFormat::Plain if redact => {
                 println!("{}\t\t\t{commit}\terror in a hidden layer", d.code)
@@ -1537,12 +1580,16 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
             }
         }
     }
-    if let Some(out) = &args.notify_out {
-        let lines: Vec<String> = found.iter().map(notify::Record::line).collect();
-        notify::append(out, &lines)?;
-    }
     if errors > 0 {
         eprintln!("layer: {errors} errors (spec §8)");
+    }
+    if let Some(out) = &args.notify_out {
+        let lines: Vec<String> = found
+            .iter()
+            .map(notify::Record::line)
+            .chain(redacted.iter().map(|(r, also)| r.refused_line(also)))
+            .collect();
+        notify::append(out, &lines)?;
     }
     Ok(exit(errors > 0))
 }
@@ -1557,6 +1604,19 @@ fn notify_cmd(git: &Git, rev: &str, cmd: NotifyCmd) -> Result<ExitCode> {
     let readers = name_set(&std::env::var(READERS_ENV).unwrap_or_default());
     let repo = load_layers(git, rev)?;
     let log = git.git_path(notify::LOG)?;
+    // The counts of the cap windows that ended, so that they show now.
+    let note = |e: &anyhow::Error| {
+        if let Ok(err) = git.git_path(notify::ERR) {
+            notify::note(&err, &format!("{e:#}"));
+        }
+    };
+    let cap = refused_cap(git, "", &note);
+    if let Err(e) = git
+        .git_path(notify::CAP)
+        .and_then(|state| notify::flush_cap(&log, &state, &cap, notify::now_secs()))
+    {
+        note(&e);
+    }
     let text = notify::read(&log)?;
     let entries = notify::parse(&text);
     let readable = |layer: &str| repo.layers.contains_key(layer) && repo.can_read(layer, &readers);
