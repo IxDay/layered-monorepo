@@ -4717,7 +4717,8 @@ fn refused_concurrent_duplicate_pushes_log_one_record_and_a_count() {
             "commit changes the layer; pusher owns  ({} more refusals not logged from ",
             n - 1
         )),
-        "{msg}"
+        "{msg}\nlayer-notify.err: {}",
+        fs::read_to_string(mono.join("layer-notify.err")).unwrap_or_default()
     );
     let log = fs::read_to_string(mono.join("layer-notify.log")).unwrap();
     assert!(log.lines().all(|l| l.starts_with("refused\t")), "{log}");
