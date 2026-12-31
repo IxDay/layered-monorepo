@@ -1760,7 +1760,17 @@ the gc (§10.5 rule 2). This covers a layer that leaves an allowlist
 - The full trusted build and the tests of all layers on the candidate.
   Only `layer hook ci` runs today, on the topic and at the merge.
 - Comments stay out of band.
-- (a1): a web UI on the same refs, if the forge spike passes.
+- (a1): a web UI on the same refs. Spike done 2026-12-31
+  (`docs/review-forge-spike.md`): conditional go with Forgejo 17.0.5.
+  An AGit push (`refs/for/layer/<id>/<branch>/<topic>`) makes the pull
+  request. A fast-forward merge in Forgejo runs a glue hook that turns
+  the merge into an (a2) merge: owners per changed layer from the
+  reviews at the head, policy, trusted CI, push-back with the PR
+  author's identity, M1. Cases FG0-FG10 pass; the forge store has no
+  hidden object. Found: Forgejo's global `core.hooksPath` must not reach
+  the push-back, or the upstream hook does not run. Conditions before
+  production: a forge mode in `audience-mirror.nu`, a clean environment for the
+  push-back, and a Forgejo that cannot read `builder.git`.
 - A topic push that runs during the revocation of its layer can keep
   its ref until the next refresh of the branch. That refresh deletes it
   and runs the gc.
