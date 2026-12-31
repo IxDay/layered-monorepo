@@ -173,6 +173,9 @@ Status (2026-12-28):
   normal `LAYER.toml` push, and the first clone of the new filter takes
   0.68 s. It changes the filter of each layer whose closure grows (51 of
   79), so those clones get new commit IDs and must rebase to move.
+  On one interleaved mainline (each commit carries all repos), only the
+  org filter costs more (2.03 s against 1.69 s); the conclusion does not
+  change (`docs/josh.md` §10.3.1).
 - Open: at 1M, the branch lock hold is
   now 1.7-2.6 s, and the wall-time gain is 1.56-1.95x. The refresh
   (2-4 s) now costs more than the push-back under its lock (§8.4). A

@@ -712,3 +712,14 @@ crossed a sleep. Full tables, setup and limits: `docs/josh.md` §10.
   gets new commit IDs and must rebase its local commits (0.04 s here).
 - josh-proxy cache after one layer: mirror 29 MiB, overlay up to 34 MiB,
   sled cache up to 4.5 MiB.
+- The history shape (`dhh-fixture.nu --interleaved`, `docs/josh.md`
+  §10.3.1): the same 1,317 repo commits on one interleaved mainline,
+  where each commit carries all repos and changes one. Run next to the
+  merge-chain variant, layer by layer, 2026-12-31 20:13-21:03 UTC.
+  Only the org filter costs more: 2.03 s against 1.69 s (+20%; the
+  min-max ranges do not overlap). Its 78 excludes now apply to a full
+  `DHHwasRight` tree on each commit. The other filters take the same
+  time (jt 0.13-0.14 s, brocanth 1.66-1.70 s, brocanth-cli 1.35-1.36 s),
+  and they give the same filtered commit IDs, so clones, fetches,
+  pushes and the new mapping move the same objects and differ only by
+  noise.
