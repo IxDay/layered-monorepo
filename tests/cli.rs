@@ -3928,6 +3928,94 @@ fn notify_has_no_record_when_another_hook_refuses_the_push() {
 }
 
 #[test]
+fn notify_keeps_the_records_of_a_commit_whose_other_ref_lands() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let bad = break_vault(&work, "drop extra");
+    // The commit goes to main and x in one push; the update hook refuses
+    // main. The layer hook checks the commit once, under main.
+    install_hook(
+        &mono,
+        "update",
+        "[ \"$1\" = refs/heads/main ] && exit 1; exit 0",
+    );
+    let out = push_refs(&work, &["HEAD:main", "HEAD:refs/heads/x"], "", None);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert_eq!(rev(&mono, "x"), bad);
+    let got = |mono: &Path| -> Vec<(String, String, String)> {
+        vault_records(mono, true)
+            .iter()
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[2].to_string(), f[3].to_string(), f[4].to_string())
+            })
+            .collect()
+    };
+    let x = |code: &str| ("refs/heads/x".to_string(), bad.clone(), code.to_string());
+    assert_eq!(got(&mono), [x("E4"), x("E8")]);
+
+    // Both refs land: one record per error, under the first ref.
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let bad = break_vault(&work, "drop extra");
+    let out = push_refs(&work, &["HEAD:main", "HEAD:refs/heads/x"], "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    let main = |code: &str| ("refs/heads/main".to_string(), bad.clone(), code.to_string());
+    assert_eq!(got(&mono), [main("E4"), main("E8")]);
+}
+
+#[test]
+fn notify_loses_no_record_while_the_log_lock_is_held() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let n = 10;
+    let mut commits = Vec::new();
+    for i in 0..n {
+        let b = format!("b{i}");
+        assert!(
+            git(&work, &["checkout", "-qb", &b, "main"])
+                .status
+                .success()
+        );
+        commits.push(break_vault(&work, &format!("drop extra {i}")));
+    }
+    // Hold the log lock longer than any bounded wait of the notify step
+    // while all pushes run.
+    let held = fs::File::create(mono.join("layer-notify.log")).unwrap();
+    held.lock().unwrap();
+    let pushes: Vec<_> = (0..n)
+        .map(|i| {
+            let work = work.clone();
+            std::thread::spawn(move || {
+                push_reader(&work, &format!("b{i}:refs/heads/b{i}"), "", None)
+            })
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(!mono.join("layer-notify.pending").exists());
+    held.unlock().unwrap();
+    for p in pushes {
+        let out = p.join().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_quiet(&out);
+    }
+    let mut got: Vec<String> = vault_records(&mono, false)
+        .iter()
+        .map(|l| l.split('\t').nth(3).unwrap().to_string())
+        .collect();
+    got.sort();
+    let mut want: Vec<String> = commits
+        .iter()
+        .flat_map(|c| [c.clone(), c.clone()])
+        .collect();
+    want.sort();
+    assert_eq!(got, want);
+    let err = fs::read_to_string(mono.join("layer-notify.err")).unwrap_or_default();
+    assert_eq!(err, "");
+}
+
+#[test]
 fn notify_has_no_record_when_the_ref_update_loses_a_race() {
     let (tmp, mono, work) = server();
     vault_overrides_extra(&work);

@@ -518,22 +518,29 @@ A server that receives a push of ref R from old tip O to new tip N:
       record per error, with the update (R, O, N) of its ref, in the file
       `layer-notify.pending` in the Git directory. Git can still refuse
       the ref update after this hook: another hook refuses, or a
-      concurrent push moved R first.
+      concurrent push moved R first. A commit that the push sends to more
+      than one ref is checked once, but it gets a pending copy of each
+      record for each ref update whose new commits hold it, with that
+      ref: any one of these refs can land alone.
     - The post-receive hook (`layer hook post-receive`) gets the ref
       updates that landed. It moves the pending records of each such
       update (same R, O and N) to the **notify log**: the file
       `layer-notify.log` in the Git directory, one line per record (time,
       ref, commit, code, layer, path, owners of the layer at N, message).
-      Each recorded commit is new in N, so it is on R. A record that is
-      already in the log (same fields, the time excluded) is not written
-      again: two pushes of the same update, or a lost race whose commit
-      lands later.
+      Each recorded commit is new in N, so it is on R. A record of an
+      error that is already in the log (same commit, code, layer and
+      path) is not written again: the copies of a commit sent to two
+      refs that both land (the first ref in push order wins), two pushes
+      of the same update, or a lost race whose commit lands later.
     - Git does not serve these files, so no fetch shows them. Each write
       holds an exclusive lock on the log, so concurrent pushes append
-      whole lines. A hook waits at most 2 seconds for the lock; then the
-      records stay pending (post-receive) or go nowhere (pre-receive),
-      with a line in `layer-notify.err`. The log is written before the
-      pending file, so a crash leaves a pending record, never a lost one.
+      whole lines. The pre-receive hook waits for the lock with no limit,
+      as the log write of rule 10 always did: a pending record is never
+      dropped. The post-receive hook waits at most 2 seconds, because
+      the pusher waits for it; then the records stay pending for the
+      sweep, with a line in `layer-notify.err`. The log is written before
+      the pending file, so a crash leaves a pending record, never a lost
+      one.
     - Then the post-receive hook runs the command in the Git setting
       `layer.notifyHook`, if set, with the new lines on stdin. The push
       does not wait for the command, and its output goes nowhere. A
@@ -547,8 +554,8 @@ A server that receives a push of ref R from old tip O to new tip N:
       `layer-notify.err` gets a line: no post-receive hook ran for it (the
       hook is missing, or the server stopped between the ref update and
       the hook). Else, after 24 hours, the record is dropped: its push
-      never landed. The file keeps at most 2000 records; past that, the
-      oldest go, with a line in `layer-notify.err`.
+      never landed. The file has no size limit: a limit would drop
+      records.
     - The notify step never fails the push and prints nothing. Its
       errors go to `layer-notify.err` in the Git directory.
     - `layer notify health` reports the notify step. Only a principal
@@ -582,10 +589,17 @@ A server that receives a push of ref R from old tip O to new tip N:
       `layer notify` or post-receive. Health shows only to a principal
       who reads all layers: it fails closed, and an operator runs it
       with the reader names of all teams.
+    - Decision (review of 2027-01-01, no loss): the pre-receive write of
+      pending records has no lock timeout and the pending file no size
+      limit. A bounded wait or a limit drops the only notice to the
+      owners, the same class of fault as a record of a commit that never
+      landed. Rule 12 keeps its 2 second wait and its cap: a refused push
+      can repeat, and a pusher must not stall the server with it. A
+      commit sent to two refs has a pending copy per ref, and the
+      dedup on confirm keeps one record.
     - Limits: a record waits for the next post-receive or `layer notify`
-      when its post-receive did not get the lock. A commit that one push
-      sends to two refs gets its records under the first ref only; if
-      only the other ref lands, the records are lost. A host that
+      when its post-receive did not get the lock. A held log lock holds
+      the pushes that break a hidden layer, as before. A host that
       changes the ref names for post-receive (`proc-receive`, for
       example `refs/for/*`) confirms nothing; the sweep then decides.
       A principal who does not read every layer gets no health line for

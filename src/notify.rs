@@ -525,9 +525,6 @@ fn write_state(state: &Path, st: &CapState) -> Result<()> {
 /// time of the pre-receive hook in nanoseconds. Only a holder of the log
 /// lock reads or writes it.
 pub const PENDING: &str = "layer-notify.pending";
-/// The most entries in the pending file. Past it, the oldest go, with a
-/// note.
-const PENDING_ENTRIES: usize = 2000;
 /// A pending entry older than this (seconds) that no post-receive hook
 /// confirmed is checked against its ref: the post-receive hook is
 /// missing, or the server stopped between the ref update and the hook.
@@ -611,30 +608,40 @@ fn write_pending(pending: &Path, entries: &[Pending]) -> Result<()> {
 
 /// Rule 10, pre-receive: keep the records of an accepted push as pending,
 /// each with the ref update that must land: `(ref, old, new, log line)`.
-/// `push`: the ID of the push (`now_nanos`). Waits at most `wait` for the
-/// log lock. Returns the number of old entries dropped for the size limit.
+/// `push`: the ID of the push (`now_nanos`). Waits for the log lock with
+/// no limit, as the log write of rule 10 always did: these records are
+/// the only notice to the owners, so none is dropped. No size limit: an
+/// entry leaves at its confirm or after `PENDING_MAX_AGE`.
 pub fn add_pending(
     log: &Path,
     pending: &Path,
     push: u128,
     records: &[(Landed, String)],
-    wait: Duration,
-) -> Result<usize> {
+) -> Result<()> {
     if records.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
-    let f = lock(log, Some(wait))?;
-    let mut entries = read_pending(pending);
-    entries.extend(records.iter().map(|(key, line)| Pending {
-        push,
-        key: key.clone(),
-        line: line.clone(),
-    }));
-    let over = entries.len().saturating_sub(PENDING_ENTRIES);
-    entries.drain(..over);
-    write_pending(pending, &entries)?;
+    let f = lock(log, None)?;
+    let text: String = records
+        .iter()
+        .map(|(key, line)| {
+            Pending {
+                push,
+                key: key.clone(),
+                line: line.clone(),
+            }
+            .text()
+        })
+        .collect();
+    let mut p = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(pending)
+        .with_context(|| format!("open {}", pending.display()))?;
+    p.write_all(text.as_bytes())
+        .with_context(|| format!("write {}", pending.display()))?;
     drop(f);
-    Ok(over)
+    Ok(())
 }
 
 /// What `confirm` moved into the log.
@@ -649,12 +656,13 @@ pub struct Confirmed {
     pub dupes: usize,
 }
 
-/// The fields of a log line that make a record the same: all but the
-/// time (ref, commit, code, layer, path, owners, message).
+/// The fields of a log line that make a record the same error: commit,
+/// code, layer and path. Not the ref: a push that sends a commit to two
+/// refs keeps a pending copy for each, and one record lands.
 fn record_key(line: &str) -> String {
     line.split('\t')
         .enumerate()
-        .filter(|(i, _)| *i != 1)
+        .filter(|(i, _)| (3..=6).contains(i))
         .map(|(_, f)| f)
         .collect::<Vec<_>>()
         .join("\t")
@@ -1209,7 +1217,6 @@ mod tests {
             &pend,
             100 * s,
             &[(main.clone(), error_line("c", "a"))],
-            w,
         )
         .unwrap();
         // The same update again (a retry): the same record.
@@ -1218,7 +1225,6 @@ mod tests {
             &pend,
             101 * s,
             &[(main.clone(), error_line("c", "a"))],
-            w,
         )
         .unwrap();
         add_pending(
@@ -1226,7 +1232,6 @@ mod tests {
             &pend,
             102 * s,
             &[(lost.clone(), error_line("d", "b"))],
-            w,
         )
         .unwrap();
         let never = |_: &str, _: &str| -> bool { panic!("no sweep before the grace time") };
@@ -1271,7 +1276,6 @@ mod tests {
     fn confirm_sweeps_landed_records_that_no_post_receive_confirmed() {
         let tmp = tempfile::tempdir().unwrap();
         let (log, pend) = (tmp.path().join("log"), tmp.path().join("pending"));
-        let w = Duration::from_secs(1);
         let s = 1_000_000_000u128;
         let a = key("refs/heads/a", "n1");
         let b = key("refs/heads/b", "n2");
@@ -1279,15 +1283,8 @@ mod tests {
             (a.clone(), error_line("c1", "p")),
             (a.clone(), error_line("c1", "q")),
         ];
-        add_pending(&log, &pend, 10 * s, &lines, w).unwrap();
-        add_pending(
-            &log,
-            &pend,
-            20 * s,
-            &[(b.clone(), error_line("c2", "p"))],
-            w,
-        )
-        .unwrap();
+        add_pending(&log, &pend, 10 * s, &lines).unwrap();
+        add_pending(&log, &pend, 20 * s, &[(b.clone(), error_line("c2", "p"))]).unwrap();
         // b's commit landed later through another push that logged it.
         append(&log, &[error_line("c2", "p")]).unwrap();
         let calls = std::cell::RefCell::new(Vec::new());
@@ -1305,22 +1302,38 @@ mod tests {
     }
 
     #[test]
-    fn pending_file_keeps_the_newest_entries() {
+    fn add_pending_waits_out_a_long_held_lock_and_loses_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let (log, pend) = (tmp.path().join("log"), tmp.path().join("pending"));
-        let w = Duration::from_secs(1);
-        let many: Vec<(Landed, String)> = (0..PENDING_ENTRIES + 5)
-            .map(|i| {
-                (
-                    key("refs/heads/main", "n"),
-                    error_line("c", &format!("p{i}")),
-                )
+        // Longer than any bounded wait of the other notify steps.
+        let held = File::create(&log).unwrap();
+        held.lock().unwrap();
+        let (threads, each) = (8, 20);
+        let writers: Vec<_> = (0..threads)
+            .map(|t| {
+                let (log, pend) = (log.clone(), pend.clone());
+                std::thread::spawn(move || {
+                    for i in 0..each {
+                        let k = key(&format!("refs/heads/b{t}"), &format!("n{i}"));
+                        let line = error_line(&format!("c{t}-{i}"), "p");
+                        add_pending(&log, &pend, now_nanos(), &[(k, line)]).unwrap();
+                    }
+                })
             })
             .collect();
-        assert_eq!(add_pending(&log, &pend, 1, &many, w).unwrap(), 5);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!pend.exists(), "a writer did not wait for the lock");
+        held.unlock().unwrap();
+        for w in writers {
+            w.join().unwrap();
+        }
         let e = read_pending(&pend);
-        assert_eq!(e.len(), PENDING_ENTRIES);
-        assert_eq!(e[0].line, error_line("c", "p5"));
+        assert_eq!(e.len(), threads * each);
+        let landed: Vec<Landed> = e.iter().map(|p| p.key.clone()).collect();
+        let off = |_: &str, _: &str| false;
+        let c = confirm(&log, &pend, &landed, now_secs(), &off, None).unwrap();
+        assert_eq!(c.lines.len(), threads * each);
+        assert_eq!(read_pending(&pend).len(), 0);
     }
 
     #[test]
