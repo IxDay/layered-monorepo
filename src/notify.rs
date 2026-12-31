@@ -193,10 +193,12 @@ pub fn append_within(log: &Path, lines: &[String], wait: Option<Duration>) -> Re
         return Ok(());
     }
     let f = lock(log, wait)?;
-    write_lines(f, lines)
+    write_lines(&f, lines)
 }
 
-fn write_lines(mut f: File, lines: &[String]) -> Result<()> {
+/// Borrows `f`: the caller keeps the lock, for example until it has
+/// written the cap state.
+fn write_lines(mut f: &File, lines: &[String]) -> Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
@@ -414,7 +416,7 @@ pub fn append_refused(
     }
     let f = lock(log, Some(wait))?;
     if cap.window == 0 {
-        return write_lines(f, lines);
+        return write_lines(&f, lines);
     }
     let mut st = read_state(state);
     let mut out = st.flush(now, cap);
@@ -475,8 +477,11 @@ pub fn append_refused(
         });
         out.push(line.clone());
     }
-    write_lines(f, &out)?;
-    write_state(state, &st)
+    write_lines(&f, &out)?;
+    write_state(state, &st)?;
+    // The state is part of the locked step: another push reads it.
+    drop(f);
+    Ok(())
 }
 
 /// Write the summaries of the windows that ended, under the log lock
@@ -492,8 +497,10 @@ pub fn flush_cap(log: &Path, state: &Path, cap: &Cap, now: u64) -> Result<()> {
     if out.is_empty() {
         return Ok(());
     }
-    write_lines(f, &out)?;
-    write_state(state, &st)
+    write_lines(&f, &out)?;
+    write_state(state, &st)?;
+    drop(f);
+    Ok(())
 }
 
 /// The cap state. Missing or bad: empty (the cap restarts).
@@ -823,6 +830,34 @@ mod tests {
         append_refused(&log, &state, std::slice::from_ref(&a), &cap(600, 1), 700, w).unwrap();
         assert!(read(&log).unwrap().ends_with(&format!("{a}\n")));
         assert_eq!(fs::read_to_string(&state).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn concurrent_repeats_count_every_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, state) = (tmp.path().join("log"), tmp.path().join("cap"));
+        let a = refused("c", "vault", "vault");
+        let (threads, each) = (8, 25);
+        let pushes: Vec<_> = (0..threads)
+            .map(|_| {
+                let (log, state, a) = (log.clone(), state.clone(), a.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..each {
+                        let w = Duration::from_secs(60);
+                        append_refused(&log, &state, std::slice::from_ref(&a), &cap(600, 0), 1, w)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for p in pushes {
+            p.join().unwrap();
+        }
+        flush_cap(&log, &state, &cap(600, 0), 601).unwrap();
+        let text = read(&log).unwrap();
+        let want = format!("({} more refusals", threads * each - 1);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.lines().last().unwrap().contains(&want), "{text}");
     }
 
     #[test]
