@@ -152,7 +152,7 @@ description = "Build the jj-server + Litestream image in Docker (docs/s3.md §7,
 run = "nu scripts/jj-server-env.nu build"
 
 [tasks.jj-server-deploy]
-description = "Deploy jj-server into the S3 kind cluster; builds the image if missing: [--mode postgres|sqlite] (docs/s3.md §7, §9)"
+description = "Deploy jj-server into the S3 kind cluster; builds the image if missing: [--mode postgres|sqlite] [--pg single|cnpg] [--pg-params P] (docs/s3.md §7, §9)"
 run = "nu scripts/jj-server-env.nu deploy"
 
 [tasks.jj-server-test]
@@ -170,6 +170,10 @@ run = "cargo build --release --locked --bin layer && cargo build --release --loc
 [tasks.jj-server-test-pg]
 description = "Test PostgreSQL TLS, pool exhaustion and a PostgreSQL failover drill (postgres mode) in kind (docs/s3.md §9): --server-bin <dir> [--outages N]"
 run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-env.nu test-pg"
+
+[tasks.jj-server-test-failover]
+description = "Replicated PostgreSQL failover drill (deploy --pg cnpg): kill, network partition and switchover of the primary while a client reads and writes (docs/s3.md §9): --server-bin <dir> [--rounds N] [--events [kill partition switchover]] [--retry-secs N]"
+run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-env.nu test-failover"
 
 [tasks.jj-server-undeploy]
 description = "Delete jj-server (either mode) from the S3 kind cluster (docs/s3.md §7, §9): [--rmi]"

@@ -38,6 +38,15 @@
 # "wrong" CA. PostgreSQL refuses TCP without TLS; jj-server connects with
 # sslmode=verify-full and POSTGRES_CA_CERT. `test-pg` runs the (h) tests:
 # TLS refusals, a held connection pool, and a PostgreSQL failover drill.
+#
+# Replicated PostgreSQL (postgres mode, `deploy --pg cnpg`, docs/s3.md §9):
+# instead of the one PostgreSQL pod, the CloudNativePG operator (release
+# manifest downloaded and checked against CNPG_SHA256) runs a primary and a
+# streaming replica (deploy/jj-server/cnpg-cluster.yaml). jj-server connects
+# to the Service pg-rw with the CA of the operator. `test-failover` kills
+# the primary and runs a planned switchover while a client reads and writes.
+# `deploy --pg-params` adds connection parameters to the URL (both
+# backends), for example connect_timeout=5.
 
 use jj-server-spike.nu [own-files biggest branch jj view-tree steps s3-keys s3-check new-client db-digest txid]
 
@@ -57,6 +66,18 @@ const MARKER = ".jj-server-env-work"
 const PG_POD = "postgres-0"
 const PG_HOST = "postgres.jj-server.svc.cluster.local"
 const PG_URL_HOST = "postgres.jj-server.svc.cluster.local:5432"
+# `deploy --pg cnpg` (deploy/jj-server/cnpg-cluster.yaml). The release
+# manifest of the operator: CNPG_SHA256 is the asset digest that GitHub
+# publishes for cnpg-<version>.yaml (the release checksums.txt lists only
+# the plugin archives). CNPG_IMAGE_DIGEST: the index digest of the operator
+# image tag on ghcr.io; `deploy` pins the manifest's image to it. Bump the
+# version, the SHA-256 and the image digest together.
+const CNPG_VERSION = "1.30.3"
+const CNPG_SHA256 = "31b9ff24a7e69de6d2742ffc7f3bfb0363da0a98f5f1495bc625a2ee48177251"
+const CNPG_IMAGE_DIGEST = "sha256:9f17767e19b273220953f92a5554da7ed6b4aef8c99eae64340c3f8215136357"
+const CNPG_NS = "cnpg-system"
+const CNPG_CLUSTER = "pg"
+const CNPG_URL_HOST = "pg-rw.jj-server.svc.cluster.local:5432"
 # test-pg: the bare test pods (not in the Service), the host port of the
 # port-forward to the pool pod, and the node container of the kind cluster.
 const TEST_POD_LABEL = "jj-server-test"
@@ -110,7 +131,7 @@ def apply-auth-secret [] {
 # Secret goes to kubectl through a pipe, not through an argument or stdout.
 # TLS with sslmode=verify-full: the server certificate must come from the
 # CA of POSTGRES_CA_CERT and name PG_HOST (docs/s3.md §9).
-def apply-pg-secret [] {
+def apply-pg-secret [host_port: string = $PG_URL_HOST] {
   let pw = pg-password
   {
     apiVersion: v1
@@ -119,9 +140,16 @@ def apply-pg-secret [] {
     type: Opaque
     stringData: {
       password: $pw
-      url: (pg-url $PG_URL_HOST)
+      url: (pg-url $host_port)
     }
   } | to yaml | kc apply -f - | ignore
+}
+
+# The extra URL parameters of `deploy --pg-params` (a file, so that the
+# test pods of test-pg get the same URL). Empty: none.
+def pg-params-file [] { s3-state | path join jj-server-pg-params }
+def pg-params [] {
+  if (pg-params-file | path exists) { open --raw (pg-params-file) | str trim } else { "" }
 }
 
 def pg-password [] {
@@ -131,7 +159,9 @@ def pg-password [] {
 
 # The connection URL for jj-server, with the password. Never printed.
 def pg-url [host_port: string] {
-  $"postgres://jj:(pg-password)@($host_port)/jj?sslmode=verify-full"
+  let extra = pg-params
+  let tail = if $extra == "" { "" } else { $"&($extra)" }
+  $"postgres://jj:(pg-password)@($host_port)/jj?sslmode=verify-full($tail)"
 }
 
 # The TLS files of PostgreSQL: the Secret postgres-tls (server certificate
@@ -188,6 +218,72 @@ def apply-tls-secret [] {
   kc -n $NS create secret tls jj-server-tls $"--cert=($f.crt)" $"--key=($f.key)" --dry-run=client -o yaml | kc apply -f - | ignore
 }
 
+# Install the CNPG operator from its release manifest: download it to a
+# file, check its SHA-256 against CNPG_SHA256 before any use, pin the
+# operator image (the Deployment and OPERATOR_IMAGE_NAME) to
+# CNPG_IMAGE_DIGEST, apply it and wait for the operator. `sha256` overrides
+# the expected hash (only to test that a wrong hash stops the install).
+def cnpg-install [--sha256: string = $CNPG_SHA256] {
+  let dir = s3-state | path join cnpg
+  mkdir $dir
+  let file = $dir | path join $"cnpg-($CNPG_VERSION).yaml"
+  if not ($file | path exists) {
+    let part = $"($file).part"
+    ^curl -fsSL --proto "=https" -o $part $"https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v($CNPG_VERSION)/cnpg-($CNPG_VERSION).yaml"
+    mv --force $part $file
+  }
+  let got = open --raw $file | hash sha256
+  if $got != $sha256 {
+    rm $file
+    error make {msg: $"($file | path basename): SHA-256 ($got), want ($sha256): file deleted, nothing applied"}
+  }
+  let tag = $"ghcr.io/cloudnative-pg/cloudnative-pg:($CNPG_VERSION)"
+  let raw = open --raw $file
+  let n = $raw | split row $tag | length | $in - 1
+  if $n != 2 { error make {msg: $"($file | path basename): ($n) references to ($tag), want 2 \(image, OPERATOR_IMAGE_NAME\)"} }
+  $raw | str replace --all $tag $"($tag)@($CNPG_IMAGE_DIGEST)" | kc apply --server-side -f - | ignore
+  kc -n $CNPG_NS rollout status deployment/cnpg-controller-manager --timeout 300s
+}
+
+# The CNPG Cluster as a record, or null.
+def cnpg-cluster [] {
+  let r = kc -n $NS get $"clusters.postgresql.cnpg.io/($CNPG_CLUSTER)" -o json | complete
+  if $r.exit_code != 0 { return null }
+  $r.stdout | from json
+}
+
+# The PostgreSQL backend of the postgres mode: cnpg (a CNPG Cluster) or
+# single (deploy/jj-server/postgres.yaml).
+def pg-backend [] {
+  if (kc get crd clusters.postgresql.cnpg.io -o name | complete).exit_code == 0 and (cnpg-cluster) != null { "cnpg" } else { "single" }
+}
+
+# Deploy the CNPG Cluster and wait until both instances are ready. The
+# application user comes from the test password file (Secret
+# jj-server-pg-app); jj-server trusts only the CA certificate of CNPG
+# (ConfigMap jj-server-pg-ca, with the unrelated wrong CA of test-ca).
+def cnpg-deploy [] {
+  {
+    apiVersion: v1
+    kind: Secret
+    metadata: {name: jj-server-pg-app, namespace: $NS}
+    type: kubernetes.io/basic-auth
+    stringData: {username: jj, password: (pg-password)}
+  } | to yaml | kc apply -f - | ignore
+  # The webhook of a new operator can refuse the first requests.
+  for i in 1..20 {
+    let r = kc apply -f (deploy-file cnpg-cluster.yaml) | complete
+    if $r.exit_code == 0 { break }
+    if $i == 20 { error make {msg: $"apply cnpg-cluster.yaml: ($r.stderr)"} }
+    sleep 3sec
+  }
+  kc -n $NS wait $"clusters.postgresql.cnpg.io/($CNPG_CLUSTER)" --for=condition=Ready --timeout=600s
+  let f = test-ca
+  let ca = tls-dir | path join cnpg-ca.crt
+  kc -n $NS get secret $"($CNPG_CLUSTER)-ca" -o "jsonpath={.data.ca\\.crt}" | decode base64 | decode | save --force $ca
+  kc -n $NS create configmap jj-server-pg-ca $"--from-file=ca.crt=($ca)" $"--from-file=wrong-ca.crt=($f.wrong_ca)" --dry-run=client -o yaml | kc apply -f - | ignore
+}
+
 # The deployed mode: postgres (Deployment jj-server), sqlite (StatefulSet
 # jj-server) or null.
 def deployed-mode [] {
@@ -198,18 +294,26 @@ def deployed-mode [] {
 
 # psql in the PostgreSQL pod over its local socket (trusted in the image).
 # The SQL comes from stdin. Unaligned output, tab-separated, no headers.
-def psql [] {
-  kc -n $NS exec -i $PG_POD -c postgres -- psql -X -q -U jj -d jj -v ON_ERROR_STOP=1 -tA -F "\t"
+# With CNPG: in the current primary (or `pod`), as the database user
+# postgres (CNPG maps only the OS user postgres to it over the socket).
+def psql [--pod: string] {
+  let sql = $in
+  let cnpg = $pod != null or (pg-backend) == cnpg
+  let target = if $pod != null { $pod } else if $cnpg { (cnpg-cluster).status.currentPrimary } else { $PG_POD }
+  let user = if $cnpg { "postgres" } else { "jj" }
+  $sql | kc -n $NS exec -i $target -c postgres -- psql -X -q -U $user -d jj -v ON_ERROR_STOP=1 -tA -F "\t"
 }
 
 # A one-value query.
 def pg-value [sql: string] { $sql | psql | str trim }
 
-# Row count and a digest of the rows of each table.
-def pg-digest [] {
-  let tables = "select table_name from information_schema.tables where table_schema = current_schema() and table_type = 'BASE TABLE' order by 1;" | psql | lines | where $it != ""
+# Row count and a digest of the rows of each table (with --pod: on that
+# CNPG instance, also a replica).
+def pg-digest [--pod: string] {
+  let q = {|sql| if $pod != null { $sql | psql --pod $pod } else { $sql | psql } }
+  let tables = do $q "select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1;" | lines | where $it != ""
   let one = r#'select 'TABLE', count(*), md5(coalesce(string_agg(x::text, E'\n' order by x::text), '')) from "TABLE" x'#
-  $tables | each {|t| $one | str replace --all TABLE $t } | str join " union all " | $in + ";" | psql | lines | where $it != "" | each {|l|
+  do $q ($tables | each {|t| $one | str replace --all TABLE $t } | str join " union all " | $in + ";") | lines | where $it != "" | each {|l|
     let f = $l | split row "\t"
     {table: $f.0, rows: ($f.1 | into int), md5: ($f.2 | str substring 0..<16)}
   } | sort-by table
@@ -251,12 +355,18 @@ def pod-restarts [] {
 # All replicas of the Deployment are updated and ready, and no old pod is
 # left (also no terminating one).
 def deploy-ready [] {
-  let r = kc -n $NS get deployment jj-server -o json | complete
+  let r = kc -n $NS get deployments,pods -o json | complete
   if $r.exit_code != 0 { return false }
-  let d = $r.stdout | from json
+  deploy-ready-of ($r.stdout | from json | get items)
+}
+
+# deploy-ready on a list of objects (kubectl get ... -o json, items).
+def deploy-ready-of [items: list] {
+  let d = $items | where kind == Deployment and metadata.name == jj-server | get -o 0
+  if $d == null { return false }
   let want = $d.spec.replicas
   let s = $d.status
-  let pods = jj-pods
+  let pods = $items | where kind == Pod and ($it.metadata.labels.app? == jj-server)
   (($s.observedGeneration? | default 0) >= $d.metadata.generation
     and ($s.updatedReplicas? | default 0) == $want
     and ($s.readyReplicas? | default 0) == $want
@@ -719,9 +829,12 @@ def "main build" [
 # manifests and wait until the pods are ready.
 def "main deploy" [
   --mode: string = "postgres" # postgres (Deployment, 2 replicas, docs/s3.md §9) or sqlite (StatefulSet, Litestream, §7)
+  --pg: string = "single" # postgres mode: single (one PostgreSQL pod) or cnpg (CNPG operator, primary + replica)
+  --pg-params: string = "" # postgres mode: extra URL parameters, for example "connect_timeout=5&keepalives_idle=5"
   --jobs: int = 2 # CARGO_BUILD_JOBS if the image is built
 ] {
   if $mode not-in [postgres sqlite] { error make {msg: $"--mode ($mode): use postgres or sqlite"} }
+  if $pg not-in [single cnpg] { error make {msg: $"--pg ($pg): use single or cnpg"} }
   need-cluster
   let other = deployed-mode
   if $other != null and $other != $mode {
@@ -733,10 +846,17 @@ def "main deploy" [
   let t1 = now-secs
   apply-auth-secret
   if $mode == postgres {
-    apply-pg-secret
+    if $pg_params == "" { rm --force (pg-params-file) } else { $pg_params | save --force (pg-params-file) }
     apply-pg-tls
-    kc apply -f (pg-manifest)
-    kc -n $NS rollout status statefulset/postgres --timeout 300s
+    if $pg == cnpg {
+      cnpg-install
+      cnpg-deploy
+      apply-pg-secret $CNPG_URL_HOST
+    } else {
+      apply-pg-secret
+      kc apply -f (pg-manifest)
+      kc -n $NS rollout status statefulset/postgres --timeout 300s
+    }
     kc apply -f (manifest $mode)
     kc -n $NS rollout status deployment/jj-server --timeout 300s
     apply-tls-secret
@@ -747,7 +867,8 @@ def "main deploy" [
     kc -n $NS rollout status statefulset/jj-server --timeout 300s
   }
   let t2 = now-secs
-  print $"deploy \(($mode)\): kind load (($t1 - $t0) | math round -p 1) s, ready (($t2 - $t1) | math round -p 1) s; gRPC at ($URL), token in (token-file)"
+  let extra = if $mode == postgres { $", PostgreSQL ($pg), URL parameters: '(pg-params)'" } else { "" }
+  print $"deploy \(($mode)($extra)\): kind load (($t1 - $t0) | math round -p 1) s, ready (($t2 - $t1) | math round -p 1) s; gRPC at ($URL), token in (token-file)"
 }
 
 # Show the deployed mode, the pods and the volumes.
@@ -759,7 +880,8 @@ def "main status" [] {
       mode: $mode
       ready: (deploy-ready)
       pods: (live-pods | each {|p| {pod: $p.metadata.name, ready: (ready $p)} })
-      postgres: (ready (pg-pod))
+      postgres: (if (pg-backend) == cnpg { let c = cnpg-cluster; {primary: $c.status.currentPrimary?, phase: $c.status.phase?, ready_instances: $c.status.readyInstances?} } else { ready (pg-pod) })
+      url_parameters: (pg-params)
       url: $URL
     }
   } else if $mode == sqlite {
@@ -919,7 +1041,7 @@ def "main test" [
     if (which litestream | is-empty) { error make {msg: "litestream not found: run through mise (mise.toml)"} }
   } else {
     if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
-    if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready"} }
+    if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready \(with `deploy --pg cnpg`, run test-failover\)"} }
   }
   let h = host-env $server_bin $client_bin $bin $work $verify
   let cleanup = {||
@@ -1110,6 +1232,21 @@ def kill-replicas [n: int, --force] {
   }
 }
 
+# Each replica serves the repo: `export-git` through each jj-server pod
+# (a port-forward on PF_PORTS) must give the tree IDs of the Git backend.
+def trees-per-pod [ctx: record, tag: string] {
+  let jjs = $ctx.server_bin | path join jj
+  let per_pod = live-pods | get metadata.name | zip $PF_PORTS | enumerate | each {|p|
+    let url = port-forward $p.item.0 $p.item.1 ($ctx.work | path join $"pf-($tag)-($p.index).log")
+    let out = $ctx.work | path join $"export-($tag)-($p.index).git"
+    ^$jjs server export-git --server $url --repo-id spike --bare --git-dir $out
+    let ex = {one: (^git -C $out rev-parse "spike-one^{tree}" | str trim), hundred: (^git -C $out rev-parse "spike-hundred^{tree}" | str trim)}
+    {pod: $p.item.0, trees: (if $ex == $ctx.git_trees { "equal" } else { $ex | to nuon })}
+  }
+  if ($per_pod | any {|p| $p.trees != "equal" }) { error make {msg: $"\(($tag)\) trees through the pods: ($per_pod | to nuon)"} }
+  $per_pod
+}
+
 # The postgres mode tests after `prepare` (docs/s3.md §9).
 def test-postgres [ctx: record, client: path, s3r: record, kills: int, rollouts: int, writes: int] {
   let work = $ctx.work
@@ -1219,18 +1356,8 @@ def test-postgres [ctx: record, client: path, s3r: record, kills: int, rollouts:
   }
   let restarts2 = pod-restarts
   if $restarts2 != $restarts1 { error make {msg: $"\(e\) jj-server containers restarted: ($restarts1 | to nuon) -> ($restarts2 | to nuon)"} }
-  # Each replica serves again: export-git through each pod.
-  let per_pod = live-pods | get metadata.name | zip $PF_PORTS | enumerate | each {|p|
-    let url = port-forward $p.item.0 $p.item.1 ($work | path join $"pf-e-($p.index).log")
-    let ex = do {
-      let out = $work | path join $"export-e-($p.index).git"
-      ^$jjs server export-git --server $url --repo-id spike --bare --git-dir $out
-      {one: (^git -C $out rev-parse "spike-one^{tree}" | str trim), hundred: (^git -C $out rev-parse "spike-hundred^{tree}" | str trim)}
-    }
-    {pod: $p.item.0, trees: (if $ex == $ctx.git_trees { "equal" } else { $ex | to nuon })}
-  }
+  let per_pod = trees-per-pod $ctx e
   stop-port-forwards
-  if ($per_pod | any {|p| $p.trees != "equal" }) { error make {msg: $"\(e\) trees after the restart: ($per_pod | to nuon)"} }
   let after = write-cmd $ws [bookmark set e-after -r "@-"]
   if $after.exit != 0 { error make {msg: $"\(e\) first write after the restart failed: ($after.error)"} }
   print $"\n\(e\) PostgreSQL pod restart while a client reads: ($e_s | merge $e.action)"
@@ -1518,7 +1645,7 @@ def "main test-auth" [
   need-cluster
   if (deployed-mode) != postgres { error make {msg: "test-auth needs jj-server in postgres mode: run `mise run jj-server-deploy`"} }
   if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
-  if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready"} }
+  if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready \(with `deploy --pg cnpg`, run test-failover\)"} }
   let h = host-env $server_bin $client_bin $bin $work false
   let cleanup = {||
     if not $keep {
@@ -1855,6 +1982,58 @@ def pool-tests [ctx: record] {
   print $"    \(h1c\) rerun after the release: exit 0, ($c2.secs) s. \(h1e\) after the failure: description unchanged, ($heads1) op head; rerun: exit 0, ($e2.secs) s, description changed, ($heads2) op head"
 }
 
+# The client commands of `during` that started in [from, to).
+def window-summary [rows: list, from: float, to: float] {
+  let rows = $rows | where start >= $from and start < $to
+  let reads = $rows | where cmd != write
+  let writes = $rows | where cmd == write
+  {
+    reads: ($reads | length)
+    failed_reads: ($reads | where exit != 0 | length)
+    writes: ($writes | length)
+    writes_failed_first_run: ($writes | where exit != 0 | length)
+    max_write_reruns: ($writes | get reruns | append 0 | math max)
+    longest_cmd_secs: ($rows | get total_secs | append 0 | math max)
+  }
+}
+
+# The storage warnings and errors in the logs of the live jj-server pods,
+# with the time of each line (kubelet timestamp on the node clock, minus
+# `offset`: host seconds since the epoch). jj-server logs the cause of each
+# storage answer (server/src/store/error.rs). A create timeout counts as
+# `create` only, not also as `unavailable`.
+def server-log-events [--offset: float = 0.0] {
+  let kinds = [
+    [kind pattern];
+    [create "timed out \\(Create\\)"]
+    [unavailable "Storage backend unavailable"]
+    [exhausted "Storage backend resource exhausted"]
+    [deadline "Storage operation exceeded deadline"]
+    [internal "Storage backend error"]
+  ]
+  live-pods | get metadata.name | each {|p|
+    kc -n $NS logs $p --timestamps | complete | get stdout | ansi strip | lines | each {|l|
+      let k = $kinds | where {|k| $l =~ $k.pattern } | get -o 0.kind
+      if $k != null {
+        let ts = $l | split row " " | first
+        {pod: $p, kind: $k, at: (($ts | into datetime | into int) / 1e9 - $offset), line: ($l | str substring 0..300)}
+      }
+    } | compact
+  } | flatten
+}
+
+# Counts of server-log-events in [from, to), by kind.
+def log-counts [events: list, from: float, to: float] {
+  let w = $events | where at >= $from and at < $to
+  {
+    log_create_timeouts: ($w | where kind == create | length)
+    log_unavailable: ($w | where kind == unavailable | length)
+    log_exhausted: ($w | where kind == exhausted | length)
+    log_deadline: ($w | where kind == deadline | length)
+    log_internal: ($w | where kind == internal | length)
+  }
+}
+
 # One PostgreSQL outage of the drill. `delete`: graceful delete of the pod;
 # the StatefulSet makes a new pod on the same volume. `kill`: SIGKILL of
 # the container through the container runtime of the kind node; the kubelet
@@ -1937,20 +2116,12 @@ def failover-drill [ctx: record, n: int] {
   let s = check-loop "(h3) failover drill" $res $ws h3 --allow-failed-reads
   let outs = $res.action
   let ends = $outs | get at | skip 1 | append 1e12
+  let logs = server-log-events
   let per = $outs | zip $ends | each {|p|
     let o = $p.0
-    let rows = $res.rows | where start >= $o.at and start < $p.1
-    let reads = $rows | where cmd != write
-    let writes = $rows | where cmd == write
-    $o | reject at | merge {
-      reads: ($reads | length)
-      failed_reads: ($reads | where exit != 0 | length)
-      writes: ($writes | length)
-      writes_failed_first_run: ($writes | where exit != 0 | length)
-      max_write_reruns: ($writes | get reruns | append 0 | math max)
-      longest_cmd_secs: ($rows | get total_secs | append 0 | math max)
-    }
+    $o | reject at | merge (window-summary $res.rows $o.at $p.1) | merge (log-counts $logs $o.at $p.1)
   }
+  print $"\nURL parameters: '(pg-params)'"
   print $"\n\(h3\) failover drill, ($n) graceful deletes and ($n) kills of PostgreSQL, one client reads and writes through the Service: ($s)"
   print ($per | to md)
 }
@@ -1974,7 +2145,7 @@ def "main test-pg" [
   need-cluster
   if (deployed-mode) != postgres { error make {msg: "test-pg needs jj-server in postgres mode: run `mise run jj-server-deploy`"} }
   if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
-  if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready"} }
+  if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready \(with `deploy --pg cnpg`, run test-failover\)"} }
   let h = host-env $server_bin $client_bin $bin $work false
   let cleanup = {||
     stop-port-forwards
@@ -1988,6 +2159,497 @@ def "main test-pg" [
     if h2 not-in $skip { pg-tls-tests }
     if h1 not-in $skip { pool-tests $ctx }
     if h3 not-in $skip { failover-drill $ctx $outages }
+  } catch {|e|
+    print --stderr $e.rendered
+    do $cleanup
+    error make {msg: $e.msg}
+  }
+  do $cleanup
+}
+
+# Replicated failover (`deploy --pg cnpg`, docs/s3.md §9, "Replicated
+# failover"). The canary: a psql loop in a pod that inserts one row per new
+# connection through pg-rw and logs each acknowledged ID.
+const CANARY_POD = "pg-canary"
+const HEALTHY = "Cluster in healthy state"
+
+# The CNPG instance pods.
+def cnpg-pods [] {
+  kc -n $NS get pods -l $"cnpg.io/cluster=($CNPG_CLUSTER),cnpg.io/instanceName" -o json | from json | get items
+}
+
+# The instance that is not `primary`.
+def cnpg-other [primary: string] {
+  cnpg-pods | get metadata.name | where $it != $primary | first
+}
+
+# One snapshot in one kubectl call: the Cluster, the pods, the Deployment
+# jj-server, and the ready addresses of the Service pg-rw.
+def cnpg-snap [] {
+  let items = kc -n $NS get pods,endpointslices,deployments,clusters.postgresql.cnpg.io -o json | from json | get items
+  let c = $items | where kind == Cluster | get 0
+  let rw = $items | where kind == EndpointSlice and ($it.metadata.labels."kubernetes.io/service-name"? == $"($CNPG_CLUSTER)-rw")
+  {
+    current: $c.status.currentPrimary?
+    target: $c.status.targetPrimary?
+    phase: $c.status.phase?
+    timeline: $c.status.timelineID?
+    rw_ips: ($rw | each {|e| $e.endpoints? | default [] | where {|x| $x.conditions?.ready? | default false } | get addresses | flatten } | flatten)
+    pods: ($items | where kind == Pod)
+    deploy_ready: (deploy-ready-of $items)
+  }
+}
+
+# The standbys on the primary: name:sync_state/state.
+def repl-state [] {
+  "select coalesce(string_agg(application_name || ':' || sync_state || '/' || state, ','), '-') from pg_stat_replication;" | psql | str trim
+}
+
+# Wait until the replica streams as a synchronous standby (sync or quorum).
+# Only then does a commit wait for the replica's disk, so the drill can
+# claim that a failover loses no acknowledged write.
+def wait-sync [--timeout: duration = 180sec] {
+  let t0 = now-secs
+  loop {
+    let st = try { repl-state } catch { "-" }
+    if $st =~ "(sync|quorum)/streaming" { return $st }
+    if (now-secs) - $t0 > ($timeout / 1sec) { error make {msg: $"no synchronous standby after ($timeout): ($st)"} }
+    sleep 1sec
+  }
+}
+
+# Wait until the cluster is healthy: 2 ready instances, the primary is the
+# target, the replica is a synchronous standby. Seconds since `t0`.
+def cnpg-wait-healthy [t0: float, --timeout: duration = 600sec] {
+  loop {
+    let c = cnpg-cluster
+    let s = $c.status
+    if $s.phase? == $HEALTHY and ($s.readyInstances? | default 0) == 2 and $s.currentPrimary? == $s.targetPrimary? { break }
+    if (now-secs) - $t0 > ($timeout / 1sec) { error make {msg: $"cluster ($CNPG_CLUSTER) not healthy after ($timeout): ($s.phase?)"} }
+    sleep 1sec
+  }
+  let st = wait-sync
+  {healthy_secs: (secs-since $t0), sync_after: $st}
+}
+
+# The network namespace of a pod, from its sandbox on the kind node.
+def pod-netns [pod: string] {
+  let id = ^docker exec $KIND_NODE crictl pods --namespace $NS --name $"^($pod)$" --state ready -q | lines | where $it != "" | first
+  ^docker exec $KIND_NODE crictl inspectp $id | from json | get info.runtimeSpec.linux.namespaces | where type == network | get 0.path
+}
+
+# Drop (on) or allow again (off) all traffic of a pod except loopback:
+# iptables in its network namespace. The rules stay while the sandbox
+# lives, also across container restarts. Peers get no RST.
+def partition [netns: string, on: bool] {
+  let op = if $on { "-I" } else { "-D" }
+  ^docker exec $KIND_NODE nsenter $"--net=($netns)" iptables $op INPUT "!" -i lo -j DROP
+  ^docker exec $KIND_NODE nsenter $"--net=($netns)" iptables $op OUTPUT "!" -o lo -j DROP
+}
+
+def partition-file [] { s3-state | path join jj-server-partition.nuon }
+
+# Remove the partition that partition-file records, if any.
+def heal [] {
+  let f = partition-file
+  if ($f | path exists) {
+    let p = open $f
+    try { partition $p.netns false } catch {|e| print --stderr $"heal ($p.pod): ($e.msg)" }
+    rm $f
+  }
+}
+
+# A planned switchover to `target`. The same status change as
+# `kubectl cnpg promote` of CNPG_VERSION (internal/cmd/plugin/promote):
+# targetPrimary, its timestamp and the phase, with the resourceVersion as
+# an optimistic lock.
+def cnpg-switchover [target: string] {
+  let c = cnpg-cluster
+  if $c.status.phase? != $HEALTHY { error make {msg: $"switchover: cluster phase ($c.status.phase?)"} }
+  let ts = date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%S%.6fZ"
+  let p = {
+    metadata: {resourceVersion: $c.metadata.resourceVersion}
+    status: {targetPrimary: $target, targetPrimaryTimestamp: $ts, phase: "Switchover in progress", phaseReason: $"Switching over to ($target)"}
+  }
+  kc -n $NS patch $"clusters.postgresql.cnpg.io/($CNPG_CLUSTER)" --subresource=status --type=merge -p ($p | to json --raw) | ignore
+}
+
+def loadavg [] {
+  ^sysctl -n vm.loadavg | str replace --all --regex '[{}]' '' | str trim | split row " " | first | into float
+}
+
+# Seconds that the kind node clock is ahead of the host clock. Pod and
+# kubelet timestamps come from the node clock.
+def vm-clock-offset [] {
+  let a = now-secs
+  let vm = ^docker exec $KIND_NODE date +%s.%N | str trim | into float
+  let b = now-secs
+  $vm - ($a + $b) / 2 | math round --precision 3
+}
+
+# A probe lane of one event: a read and a write (bookmark set) with no
+# client retry, through one jj-server pod (workspace `ws`), until the file
+# `done` exists. For the watcher: <name>-ok has the start of the last
+# passing pair, <name>-failed the end of the last failed one.
+def probe-lane [name: string, ws: path, dir: path, tag: string] {
+  mut rows = []
+  mut k = 0
+  let t0 = now-secs
+  while not ($dir | path join done | path exists) and (now-secs) - $t0 < 420 {
+    let bm = $"probe-($tag)-($name)-($k)"
+    let r = with-env {JJ_LAYER_SERVER_RETRY_SECS: "0"} { layer-read $ws [log --no-graph -r "@-" -T commit_id] }
+    let w = with-env {JJ_LAYER_SERVER_RETRY_SECS: "0"} { layer-read $ws [bookmark set $bm -r "@-"] }
+    let end = $w.start + $w.secs
+    $rows = $rows | append {lane: $name, start: $r.start, end: $end, read_secs: $r.secs, write_secs: $w.secs, read_exit: $r.exit, write_exit: $w.exit, bookmark: $bm, error: ($r.error | default $w.error)}
+    if $r.exit == 0 and $w.exit == 0 {
+      $"($r.start)" | save --force ($dir | path join $"($name)-ok")
+    } else {
+      $"($end)" | save --force ($dir | path join $"($name)-failed")
+    }
+    $k += 1
+    sleep 100ms
+  }
+  $rows
+}
+
+# A lane has a passing pair that started after `since` and after its last
+# failure.
+def lane-settled [dir: path, name: string, since: float] {
+  try {
+    let okf = $dir | path join $"($name)-ok"
+    if not ($okf | path exists) { return false }
+    let ok = open --raw $okf | into float
+    let failf = $dir | path join $"($name)-failed"
+    let failed = if ($failf | path exists) { open --raw $failf | into float } else { 0.0 }
+    $ok > $since and $ok > $failed
+  } catch { false }
+}
+
+# The recovery of one lane: the end of the first passing pair after its
+# last failed pair, from `t0`; 0 if no pair failed.
+def lane-recovery [rows: list, t0: float] {
+  let fails = $rows | where read_exit != 0 or write_exit != 0
+  let longest = $rows | each {|r| [$r.read_secs $r.write_secs] } | flatten | append 0 | math max
+  if ($fails | is-empty) { return {recovery_secs: 0, failed_pairs: 0, pairs: ($rows | length), longest_probe_secs: $longest, errors: []} }
+  let last_fail = $fails | last | get end
+  let ok = $rows | where read_exit == 0 and write_exit == 0 and start >= $last_fail | get -o 0
+  {
+    recovery_secs: (if $ok != null { $ok.end - $t0 | math round --precision 2 })
+    failed_pairs: ($fails | length)
+    pairs: ($rows | length)
+    longest_probe_secs: $longest
+    errors: ($fails | get error | compact | each {|e| $e | str substring 0..160 } | uniq)
+  }
+}
+
+# Poll until the new primary is ready, pg-rw routes to it, the jj-server
+# replicas are in the Service, and each probe lane has settled. Seconds
+# since `t0`.
+def watch-failover [dir: path, old: string, t0: float, lanes: list<string>] {
+  mut np: any = null
+  mut rw: any = null
+  mut left = false
+  mut up: any = null
+  mut polls = 0
+  loop {
+    let s = cnpg-snap
+    let now = now-secs
+    $polls += 1
+    let cur = $s.current
+    let pod = $s.pods | where metadata.name == $cur | get -o 0
+    if $np == null and $cur != null and $cur != $old and $s.target == $cur and (ready $pod) { $np = $now }
+    if $np != null and $rw == null and $pod != null and $s.rw_ips == [$pod.status.podIP?] { $rw = $now }
+    if not $s.deploy_ready { $left = true; $up = null } else if $up == null and $rw != null { $up = $now }
+    let since = $rw
+    let settled = $since != null and ($lanes | all {|l| lane-settled $dir $l $since })
+    if $np != null and $rw != null and $up != null and $settled { break }
+    if $now - $t0 > 300 { error make {msg: $"failover watch: no recovery after 300 s: ($s | reject pods | to nuon)"} }
+    sleep 250ms
+  }
+  let rel = {|t| if $t == null { null } else { $t - $t0 | math round --precision 2 } }
+  {
+    new_primary_secs: (do $rel $np)
+    rw_switched_secs: (do $rel $rw)
+    servers_left_service: $left
+    servers_ready_secs: (if $left { do $rel $up })
+    polls: $polls
+  }
+}
+
+# One event while the client loop runs: kill (forced delete of the primary
+# pod), partition (all traffic of the primary dropped until pg-rw routes to
+# the new primary and the probes passed) or switchover (planned, to the
+# replica). Before it: the replica is a synchronous standby. After it: the
+# cluster is healthy again.
+def cnpg-event [how: string, n: int, lanes: list<record>, work: path] {
+  let s0 = cnpg-snap
+  let old = $s0.current
+  let other = cnpg-other $old
+  let sync_before = wait-sync
+  let dir = $work | path join $"ev-($n)-($how)"
+  mkdir $dir
+  let netns = if $how == partition { pod-netns $old } else { null }
+  let load = loadavg
+  let t0 = now-secs
+  match $how {
+    "kill" => { kc -n $NS delete pod $old --grace-period=0 --force --wait=false | complete | ignore }
+    "partition" => {
+      {pod: $old, netns: $netns} | to nuon | save --force (partition-file)
+      partition $netns true
+    }
+    "switchover" => { cnpg-switchover $other }
+  }
+  let names = $lanes | get name
+  let out = try {
+    [watch] ++ $names | par-each {|role|
+      if $role == watch {
+        let w = try { watch-failover $dir $old $t0 $names } catch {|e| touch ($dir | path join done); error make {msg: $e.msg} }
+        touch ($dir | path join done)
+        {role: $role, res: $w}
+      } else {
+        let l = $lanes | where name == $role | first
+        {role: $role, res: (probe-lane $role $l.ws $dir $"($n)-($how)")}
+      }
+    }
+  } catch {|e|
+    heal
+    error make {msg: $e.msg}
+  }
+  let healed = if $how == partition { let t = now-secs; heal; $t - $t0 | math round --precision 2 }
+  let h = cnpg-wait-healthy $t0
+  let s1 = cnpg-snap
+  if $s1.current == $old { error make {msg: $"($how): ($old) is still the primary"} }
+  if ($s1.timeline | default 0) <= ($s0.timeline | default 0) { error make {msg: $"($how): timeline ($s0.timeline) -> ($s1.timeline): no promotion"} }
+  let w = $out | where role == watch | get 0.res
+  let probes = $out | where role != watch | get res | flatten
+  let per = $names | each {|l| lane-recovery ($probes | where lane == $l) $t0 }
+  {
+    at: $t0
+    event: $"($n)-($how)"
+    load_1m: $load
+    primary: $"($old) -> ($s1.current)"
+    timeline: $"($s0.timeline) -> ($s1.timeline)"
+    sync_before: $sync_before
+    new_primary_secs: $w.new_primary_secs
+    rw_switched_secs: $w.rw_switched_secs
+    servers_left_service: $w.servers_left_service
+    servers_ready_secs: $w.servers_ready_secs
+    recovery_secs: ($per | get recovery_secs | each {|x| $x | default 9999 } | math max)
+    failed_probe_pairs: ($per | get failed_pairs | math sum)
+    probe_pairs: ($per | get pairs | math sum)
+    longest_probe_secs: ($per | get longest_probe_secs | math max)
+    probe_errors: ($per | get errors | flatten | uniq)
+    healed_secs: $healed
+    healthy_secs: $h.healthy_secs
+    probes: $probes
+  }
+}
+
+# Start the canary: a table, a Secret with a libpq URL (verify-full with the
+# CNPG CA, connect_timeout 2 s) and a pod with a psql loop. Each insert
+# opens a new connection through pg-rw; the log has one line per try:
+# `ack <id> <start> <end>` or `fail - <start> <end>` (node clock).
+def canary-start [] {
+  "create table if not exists drill_canary (id bigserial primary key, at timestamptz not null default now()); alter table drill_canary owner to jj;" | psql | ignore
+  {
+    apiVersion: v1
+    kind: Secret
+    metadata: {name: jj-server-pg-canary, namespace: $NS}
+    type: Opaque
+    stringData: {url: $"postgresql://jj:(pg-password)@($CNPG_URL_HOST)/jj?sslmode=verify-full&sslrootcert=/etc/canary/ca.crt&connect_timeout=2&application_name=canary"}
+  } | to yaml | kc apply -f - | ignore
+  let loop = r#'while true; do t=$(date +%s.%N); if id=$(psql "$CANARY_URL" -XAtq -c "insert into drill_canary default values returning id" 2>/dev/null); then echo "ack $id $t $(date +%s.%N)"; else echo "fail - $t $(date +%s.%N)"; fi; sleep 0.1; done'#
+  {
+    apiVersion: v1
+    kind: Pod
+    metadata: {name: $CANARY_POD, namespace: $NS, labels: {app: $TEST_POD_LABEL}}
+    spec: {
+      restartPolicy: Never
+      securityContext: {runAsNonRoot: true, runAsUser: 26, runAsGroup: 26, seccompProfile: {type: RuntimeDefault}}
+      containers: [{
+        name: canary
+        image: (cnpg-cluster).spec.imageName
+        command: [bash -c $loop]
+        env: [{name: CANARY_URL, valueFrom: {secretKeyRef: {name: jj-server-pg-canary, key: url}}}]
+        securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+        volumeMounts: [{name: ca, mountPath: /etc/canary, readOnly: true}]
+      }]
+      volumes: [{name: ca, configMap: {name: jj-server-pg-ca}}]
+    }
+  } | to json | kc apply -f - | ignore
+  wait-log $CANARY_POD "ack " 120sec
+}
+
+# The canary lines with host times.
+def canary-events [offset: float] {
+  kc -n $NS logs $CANARY_POD | lines | parse "{kind} {id} {start} {end}" | each {|r|
+    {kind: $r.kind, id: $r.id, start: (($r.start | into float) - $offset), end: (($r.end | into float) - $offset)}
+  }
+}
+
+# Canary tries that started and ended in [from, to): failures, and the end
+# of the first ack after the last failure, from `from`. (A try that ends
+# after `to` can be a failure of the next event.)
+def canary-window [events: list, from: float, to: float] {
+  let w = $events | where start >= $from and end < $to
+  let fails = $w | where kind == fail
+  let back = if ($fails | is-empty) { 0 } else {
+    let last = $fails | last | get end
+    let ack = $w | where kind == ack and start >= $last | get -o 0
+    if $ack == null { null } else { $ack.end - $from | math round --precision 2 }
+  }
+  {canary_tries: ($w | length), canary_failed: ($fails | length), canary_back_secs: $back}
+}
+
+# Acknowledged canary IDs that are missing on the instance `pod`.
+def canary-missing [events: list, pod: string] {
+  let ids = $events | where kind == ack | get id
+  if ($ids | is-empty) { return [] }
+  $"select a.id from unnest\('{($ids | str join ',')}'::bigint[]\) a\(id\) where not exists \(select 1 from drill_canary d where d.id = a.id\);" | psql --pod $pod | lines | where $it != ""
+}
+
+# Wait until the replica has replayed the WAL of the primary, then compare
+# the row digests of the jj-server tables on both instances (the canary
+# table goes on changing).
+def replica-check [] {
+  let primary = (cnpg-cluster).status.currentPrimary
+  let replica = cnpg-other $primary
+  let lsn = "select pg_current_wal_lsn();" | psql --pod $primary | str trim
+  let t0 = now-secs
+  while ($"select pg_last_wal_replay_lsn\(\) >= '($lsn)'::pg_lsn;" | psql --pod $replica | str trim) != "t" {
+    if (now-secs) - $t0 > 120 { error make {msg: $"($replica) did not replay ($lsn) in 120 s"} }
+    sleep 500ms
+  }
+  let a = pg-digest --pod $primary | where table != drill_canary
+  let b = pg-digest --pod $replica | where table != drill_canary
+  if $a != $b { error make {msg: $"digests differ: ($primary) ($a | to nuon), ($replica) ($b | to nuon)"} }
+  {primary: $primary, replica: $replica, tables: ($a | length), rows: ($a | get rows | math sum)}
+}
+
+# TLS of the CNPG backend: each TCP connection of jj-server to the primary
+# uses TLS, and a connection without TLS is refused.
+def cnpg-tls-check [] {
+  let q = "select count(*), count(*) filter (where s.ssl), coalesce(min(s.version), '-') from pg_stat_activity a join pg_stat_ssl s using (pid) where a.backend_type = 'client backend' and a.client_addr is not null and a.usename = 'jj';"
+  let f = $q | psql | str trim | split row "\t"
+  if ($f.0 | into int) == 0 or $f.1 != $f.0 { error make {msg: $"TLS: ($f.1) of ($f.0) jj-server connections use TLS"} }
+  let primary = (cnpg-cluster).status.currentPrimary
+  let plain = kc -n $NS exec $primary -c postgres -- psql -X -w "host=127.0.0.1 user=jj dbname=jj sslmode=disable" -c "select 1" | complete
+  let line = $plain.stderr | lines | where $it =~ "(?i)no encryption|pg_hba.conf rejects" | get -o 0
+  if $plain.exit_code == 0 or $line == null { error make {msg: $"TLS: a connection without TLS was not refused: ($plain.stderr)"} }
+  print $"\nTLS \(CNPG CA, sslmode=verify-full, host ($CNPG_URL_HOST)\): ($f.1) of ($f.0) jj-server connections with TLS \(($f.2)\); sslmode=disable refused: ($line | str trim)"
+}
+
+# One drill run: each event of `events` while the client loop reads and
+# writes (writes run again for up to 60 s). Then: every write that passed
+# has its bookmark, the replica has the same rows, one op head, and no
+# acknowledged canary insert is missing.
+def failover-round [ctx: record, i: int, events: list<string>, lanes: list<record>, retry_secs: int, offset: float] {
+  let tag = $"r($i)"
+  let wall0 = date now
+  let res = with-env {JJ_LAYER_SERVER_RETRY_SECS: ($retry_secs | into string)} {
+    during $ctx.ws $ctx.work $tag --reruns 60 {||
+      $events | each {|how|
+        let e = cnpg-event $how $i $lanes $ctx.work
+        # Let the client run on a healthy cluster before the next event.
+        sleep 3sec
+        $e
+      }
+    }
+  }
+  let wall1 = date now
+  let load_end = loadavg
+  let s = check-loop $"round ($i)" $res $ctx.ws $tag --allow-failed-reads
+  let probes = $res.action | get probes | flatten
+  let passed = $probes | where write_exit == 0 | get bookmark
+  let have = bookmarks $ctx.ws probe
+  let lost_probes = $passed | where $it not-in $have
+  if ($lost_probes | is-not-empty) { error make {msg: $"round ($i): probe writes lost: ($lost_probes)"} }
+  let rc = replica-check
+  # A load through the Service merges sibling op heads.
+  let r = layer-read $ctx.ws [log --no-graph -r "@-" -T commit_id]
+  if $r.exit != 0 { error make {msg: $"round ($i): read after the events failed: ($r.error)"} }
+  let heads = pg-value "select count(*) from op_heads;" | into int
+  if $heads != 1 { error make {msg: $"round ($i): ($heads) op heads"} }
+  let canary = canary-events $offset
+  let missing = canary-missing $canary $rc.primary
+  if ($missing | is-not-empty) { error make {msg: $"round ($i): acknowledged canary IDs missing on the primary: ($missing)"} }
+  let logs = server-log-events --offset $offset
+  let evs = $res.action
+  let ends = $evs | get at | skip 1 | append (($wall1 | into int) / 1e9)
+  let per = $evs | zip $ends | each {|p|
+    let e = $p.0
+    $e | reject at probes | merge (window-summary $res.rows $e.at $p.1) | merge (log-counts $logs $e.at $p.1) | merge (canary-window $canary $e.at $p.1)
+  }
+  print $"\nround ($i): ($wall0 | format date '%H:%M:%S')-($wall1 | format date '%H:%M:%S'), 1-min load at the events ($evs | get load_1m | str join ', '), at the end ($load_end)"
+  print $"client \(JJ_LAYER_SERVER_RETRY_SECS=($retry_secs)\): ($s)"
+  print $"probe writes: ($passed | length) passed, all present; replica: ($rc | to nuon); op heads: 1; canary: ($canary | where kind == ack | length) acknowledged, 0 missing on ($rc.primary)"
+  print ($per | to md)
+  {round: $i, wall: $"($wall0 | format date '%H:%M:%S')-($wall1 | format date '%H:%M:%S')", events: $per, client: $s, writes: ($res.rows | where cmd == write | get name), probe_writes: $passed}
+}
+
+# Replicated failover drill on a fresh `deploy --pg cnpg` (docs/s3.md §9,
+# "Replicated failover"): the shared auth checks and (a), TLS to the
+# primary, then `--rounds` drill runs. Each run: the events of --events
+# while one client reads and writes through the jj-server Service, a probe
+# lane per jj-server pod reads and writes with no client retry, and the
+# canary inserts through pg-rw. About 4 minutes per run.
+def "main test-failover" [
+  --server-bin: path # Directory with the jj-server CLI `jj` (host build)
+  --client-bin: path # Directory with jj-layer-server. Default: <crate target>/release
+  --bin: path # Directory with layer. Default: <cargo target>/release
+  --work: path # Work directory; must not exist. Default: .work.noindex/jj-server-env
+  --files: int = 2000 # Own files in the generated repo
+  --layers: int = 10 # Layers in the generated repo
+  --seed: int = 2
+  --rounds: int = 3 # Drill runs
+  --events: list<string> = [kill partition switchover] # kill: forced delete of the primary pod; partition: its traffic dropped; switchover: planned
+  --retry-secs: int = 10 # JJ_LAYER_SERVER_RETRY_SECS of the client loop
+  --keep # Keep the work directory
+] {
+  need-cluster
+  if (deployed-mode) != postgres or (pg-backend) != cnpg { error make {msg: "test-failover needs `mise run jj-server-deploy -- --pg cnpg`"} }
+  let bad = $events | where $it not-in [kill partition switchover]
+  if ($bad | is-not-empty) { error make {msg: $"--events ($bad): use kill, partition, switchover"} }
+  if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
+  if partition in $events {
+    let r = ^docker exec $KIND_NODE sh -c "command -v nsenter && command -v iptables && command -v crictl" | complete
+    if $r.exit_code != 0 { error make {msg: $"partition needs nsenter, iptables and crictl on ($KIND_NODE): ($r.stdout)"} }
+  }
+  let h = host-env $server_bin $client_bin $bin $work false
+  let cleanup = {||
+    stop-port-forwards
+    heal
+    kc -n $NS delete pod -l $"app=($TEST_POD_LABEL)" --ignore-not-found --wait=false | complete | ignore
+    kc -n $NS delete secret jj-server-pg-canary --ignore-not-found | complete | ignore
+    if not $keep and ($h.work | path join $MARKER | path exists) { rm -r $h.work }
+  }
+  try {
+    let ctx = prepare $h.work $h.root $h.server_bin $files $layers $seed $h.s3r
+    cnpg-wait-healthy (now-secs) | ignore
+    cnpg-tls-check
+    canary-start
+    let lanes = live-pods | get metadata.name | zip $PF_PORTS | enumerate | each {|p|
+      let name = $"p($p.index)"
+      let url = port-forward $p.item.0 $p.item.1 ($h.work | path join $"pf-probe-($p.index).log")
+      new-client $h.work $h.server_bin $url $name $ctx.layer $ctx.own $ctx.view | ignore
+      {name: $name, pod: $p.item.0, ws: ($h.work | path join $"ws-($name)")}
+    }
+    let offset = vm-clock-offset
+    print $"\nURL parameters: '(pg-params)'; probe lanes: ($lanes | select name pod | to nuon); node clock offset ($offset) s"
+    let rounds = 1..$rounds | each {|i| failover-round $ctx $i $events $lanes $retry_secs $offset }
+    # Every write that passed in any run still has its bookmark.
+    let names = $rounds | get writes | flatten
+    let probe_names = $rounds | get probe_writes | flatten
+    let have = ($rounds | each {|r| bookmarks $ctx.ws $"r($r.round)" } | flatten) ++ (bookmarks $ctx.ws probe)
+    let lost = ($names ++ $probe_names) | where $it not-in $have
+    if ($lost | is-not-empty) { error make {msg: $"writes lost by the end: ($lost)"} }
+    stop-port-forwards
+    let per_pod = trees-per-pod $ctx failover
+    let all = $rounds | get events | flatten
+    let worst = $all | get recovery_secs | math max
+    print $"\nend: ($names | length) client writes and ($probe_names | length) probe writes present; export-git through each pod: ($per_pod | to nuon)"
+    print ($all | select event new_primary_secs rw_switched_secs recovery_secs failed_reads writes_failed_first_run canary_back_secs log_create_timeouts log_deadline log_internal | to md)
+    print $"longest recovery: ($worst) s; 1.5 times, at least 30 s: ([30 ($worst * 1.5 | math ceil)] | math max) s"
   } catch {|e|
     print --stderr $e.rendered
     do $cleanup

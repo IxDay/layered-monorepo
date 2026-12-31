@@ -1,0 +1,71 @@
+# Replicated PostgreSQL for jj-server in the kind test cluster
+# (docs/s3.md §9, "Replicated failover"). A CloudNativePG (CNPG) Cluster:
+# one primary and one streaming replica, with automatic failover. The
+# operator comes from the pinned release manifest that
+# `scripts/jj-server-env.nu deploy --pg cnpg` downloads and checks
+# (CNPG_VERSION and CNPG_SHA256 in that script).
+# TEST ONLY: no backups (production: docs/s3.md §10).
+#
+# jj-server connects to the Service pg-rw (the primary) with
+# sslmode=verify-full and the CA that CNPG makes (Secret pg-ca, key
+# ca.crt; `deploy` copies only the certificate into the ConfigMap
+# jj-server-pg-ca). TCP connections without TLS are refused (pg_hba below).
+#
+# Image: the index digest that ghcr.io serves for the tag
+# 17.12-minimal-trixie (`docker buildx imagetools inspect <image>:<tag>`).
+# The same PostgreSQL version as deploy/jj-server/postgres.yaml. Bump the
+# tag and the digest together.
+#
+# Needs the Secret jj-server-pg-app (type kubernetes.io/basic-auth, user jj):
+# `deploy --pg cnpg` makes it from the test password file. This file has no
+# credential.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg
+  namespace: jj-server
+spec:
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:17.12-minimal-trixie@sha256:9f6f30c5471cb84b79178a22c199ab0849dab41f2a167d7b454678b376a5cc8e
+  # Fail over as soon as the primary is unhealthy (the default, explicit).
+  failoverDelay: 0
+  # A switchover waits at most 60 s for the old primary to stop (default
+  # 3600 s), so a hung demotion fails a drill run instead of blocking it.
+  switchoverDelay: 60
+  # A smart shutdown waits for clients to disconnect; jj-server keeps idle
+  # pooled connections open, so the default (180 s) is mostly a wait.
+  smartShutdownTimeout: 15
+  enableSuperuserAccess: false
+  postgresql:
+    # A commit returns after the replica has the WAL on disk, so a failover
+    # loses no acknowledged write. "preferred": with the replica gone, the
+    # primary goes on without it (with 2 instances, "required" stops all
+    # writes while the replica is down). Production: 3 instances and
+    # "required" (docs/s3.md §10).
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: preferred
+    parameters:
+      max_connections: "100"
+    # After the fixed rules of CNPG (local peer, streaming_replica with a
+    # client certificate): the application user only over TLS, and no TCP
+    # without TLS.
+    pg_hba:
+      - hostssl all jj all scram-sha-256
+      - hostnossl all all 0.0.0.0/0 reject
+      - hostnossl all all ::/0 reject
+  bootstrap:
+    initdb:
+      database: jj
+      owner: jj
+      secret:
+        name: jj-server-pg-app
+  storage:
+    size: 1Gi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
