@@ -6,11 +6,21 @@
 # State (kubeconfig, marker) is in .work.noindex/s3-env. `up` writes the
 # marker after it creates the cluster; `down` deletes only a cluster with
 # that marker.
+#
+# `up --workers N` adds N worker nodes (docs/s3.md §9, "Three instances").
+# SeaweedFS stays on the control plane, so the loss of a worker does not
+# take the S3 store.
+#
+# The PostgreSQL backup bucket (docs/s3.md §9, "Backups and PITR"): `up`
+# generates a second S3 identity with access to BACKUP_BUCKET only. Its
+# keys are in .work.noindex/s3-env/pg-backup-keys.nuon (mode 0600), never
+# in the repo; `down` deletes them with the cluster.
 
 const CLUSTER = "layered-s3"
 const ENDPOINT = "http://127.0.0.1:18333"
 const REGION = "us-east-1"
 const BUCKET = "layered-test"
+const BACKUP_BUCKET = "layered-pg-backup"
 # Test-only values, also in scripts/s3-env/seaweedfs.yaml. Not secrets.
 const ACCESS_KEY = "layeredtestkey"
 const SECRET_KEY = "layeredtestsecret"
@@ -24,6 +34,54 @@ def cfg [name: string] { repo | path join scripts s3-env $name }
 
 def --wrapped kc [...args] { ^kubectl --kubeconfig (kubeconfig) ...$args }
 
+def backup-keys-file [] { state | path join pg-backup-keys.nuon }
+
+# The keys of the backup identity: made once per cluster, mode 0600.
+def backup-keys [] {
+  let f = backup-keys-file
+  if not ($f | path exists) {
+    touch $f
+    ^chmod 600 $f
+    {access_key: $"pgbackup(random chars --length 12)", secret_key: (random chars --length 40)} | to nuon | save --force $f
+  }
+  open $f
+}
+
+# The kind config: scripts/s3-env/kind.yaml plus `workers` worker nodes
+# with the same node image, in the state folder.
+def kind-config [workers: int] {
+  let base = open (cfg kind.yaml)
+  if $workers == 0 { return (cfg kind.yaml) }
+  let image = $base.nodes.0.image
+  let out = state | path join kind.yaml
+  $base | upsert nodes ($base.nodes ++ (1..$workers | each { {role: worker, image: $image} })) | to yaml | save --force $out
+  $out
+}
+
+# The SeaweedFS manifest with the backup identity added to the S3 config:
+# Read, Write and List on BACKUP_BUCKET only. The config then has a
+# generated key, so it goes into a Secret instead of the ConfigMap of the
+# file. The keys go to kubectl through a pipe.
+def seaweedfs-docs [] {
+  let k = backup-keys
+  let docs = open (cfg seaweedfs.yaml)
+  $docs | each {|d|
+    if $d.kind == ConfigMap and $d.metadata.name == seaweedfs-s3 {
+      let s3 = $d.data."s3.json" | from json
+      let id = {
+        name: pg-backup
+        credentials: [{accessKey: $k.access_key, secretKey: $k.secret_key}]
+        actions: [$"Read:($BACKUP_BUCKET)" $"Write:($BACKUP_BUCKET)" $"List:($BACKUP_BUCKET)"]
+      }
+      {apiVersion: v1, kind: Secret, metadata: $d.metadata, type: Opaque, stringData: {"s3.json": ($s3 | upsert identities ($s3.identities ++ [$id]) | to json)}}
+    } else if $d.kind == Deployment {
+      $d | upsert spec.template.spec.volumes ($d.spec.template.spec.volumes | each {|v|
+        if $v.name == s3-config { {name: $v.name, secret: {secretName: $v.configMap.name}} } else { $v }
+      })
+    } else { $d }
+  }
+}
+
 def cluster-exists [] {
   ^kind get clusters | lines | any {|c| $c == $CLUSTER }
 }
@@ -32,12 +90,14 @@ def now-ms [] { date now | into int | $in / 1_000_000 }
 
 # One SigV4-signed S3 request with path-style URLs. The body goes to
 # `out`. Returns {code, out}. A connection failure is an error.
-def s3 [method: string, path: string, --upload: path, --out: path] {
+def s3 [method: string, path: string, --upload: path, --out: path, --keys: record] {
   let out = $out | default (state | path join last-body)
   let data = if $upload != null { [--data-binary $"@($upload)"] } else { [-H "Content-Length: 0"] }
+  let user = if $keys != null { $"($keys.access_key):($keys.secret_key)" } else { $"($ACCESS_KEY):($SECRET_KEY)" }
+  # The keys go to curl in a config on stdin, not in an argument.
   let r = (
-    ^curl -sS -o $out -w "%{http_code}" -X $method
-      --aws-sigv4 $"aws:amz:($REGION):s3" --user $"($ACCESS_KEY):($SECRET_KEY)"
+    $"user = \"($user)\"\n" | ^curl -sS -K - -o $out -w "%{http_code}" -X $method
+      --aws-sigv4 $"aws:amz:($REGION):s3"
       ...$data $"($ENDPOINT)/($path)"
     | complete
   )
@@ -79,8 +139,12 @@ def main [] {
   print (help main)
 }
 
-# Create the cluster, deploy SeaweedFS, wait, create the test bucket.
-def "main up" [] {
+# Create the cluster, deploy SeaweedFS, wait, create the test bucket and
+# the backup bucket. Check that the backup keys reach only the backup
+# bucket.
+def "main up" [
+  --workers: int = 0 # Worker nodes in addition to the control plane
+] {
   let t0 = now-ms
   if (cluster-exists) {
     if not (marker | path exists) {
@@ -89,16 +153,21 @@ def "main up" [] {
     print $"cluster ($CLUSTER) exists: apply the manifest again"
   } else {
     mkdir (state)
-    ^kind create cluster --name $CLUSTER --config (cfg kind.yaml) --kubeconfig (kubeconfig) --wait 120s
+    ^kind create cluster --name $CLUSTER --config (kind-config $workers) --kubeconfig (kubeconfig) --wait 180s
     touch (marker)
   }
   let t1 = now-ms
-  kc apply -f (cfg seaweedfs.yaml)
+  {apiVersion: v1, kind: List, items: (seaweedfs-docs)} | to json | kc apply -f -
   kc -n seaweedfs rollout status deployment/seaweedfs --timeout 300s
   wait-s3
   let t2 = now-ms
   expect $"create bucket ($BUCKET)" (s3 PUT $BUCKET) 200 409
-  print $"up: cluster ((($t1 - $t0) / 1000) | math round -p 1) s, SeaweedFS ready ((($t2 - $t1) / 1000) | math round -p 1) s"
+  expect $"create bucket ($BACKUP_BUCKET)" (s3 PUT $BACKUP_BUCKET) 200 409
+  let k = backup-keys
+  expect "backup keys: list the backup bucket" (s3 GET $"($BACKUP_BUCKET)?list-type=2" --keys $k) 200
+  expect "backup keys: list the blob bucket (must be refused)" (s3 GET $"($BUCKET)?list-type=2" --keys $k) 403
+  print $"up: cluster ((($t1 - $t0) / 1000) | math round -p 1) s, SeaweedFS ready ((($t2 - $t1) / 1000) | math round -p 1) s, nodes: (kc get nodes -o name | lines | length)"
+  print $"backup bucket ($BACKUP_BUCKET): keys in (backup-keys-file); refused on ($BUCKET)"
   print "env ready:"
   print (settings | to nuon --indent 2)
 }

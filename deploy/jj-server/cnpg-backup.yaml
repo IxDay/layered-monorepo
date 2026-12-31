@@ -1,0 +1,64 @@
+# Backups of the CNPG Cluster pg (deploy/jj-server/cnpg-cluster.yaml) with
+# the Barman Cloud Plugin (docs/s3.md §9, "Backups and PITR"; §10).
+#
+# The ObjectStore: WAL archive and base backups in the bucket
+# layered-pg-backup of the SeaweedFS test store, a bucket other than the
+# blob bucket of jj-server. The keys are an S3 identity with access to this
+# bucket only, generated per kind cluster by `scripts/s3-env.nu up`;
+# `scripts/jj-server-env.nu deploy --pg cnpg` puts them in the Secret
+# pg-backup-s3. This file has no credential.
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: pg-backup
+  namespace: jj-server
+spec:
+  # A recovery window: PITR to any time in the last 30 days. A base backup
+  # older than the first one that the window needs is deleted after the
+  # next backup completes.
+  retentionPolicy: "30d"
+  configuration:
+    destinationPath: s3://layered-pg-backup/
+    endpointURL: http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333
+    # SeaweedFS takes path-style requests (endpoint/bucket/key).
+    s3AddressingStyle: path
+    s3Credentials:
+      accessKeyId:
+        name: pg-backup-s3
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: pg-backup-s3
+        key: ACCESS_SECRET_KEY
+      region:
+        name: pg-backup-s3
+        key: REGION
+    wal:
+      compression: gzip
+    data:
+      compression: gzip
+  instanceSidecarConfiguration:
+    # boto3 sends extra checksums by default; some S3-compatible stores
+    # refuse them (plugin docs, "S3-Compatible Storage Providers").
+    env:
+      - name: AWS_REQUEST_CHECKSUM_CALCULATION
+        value: when_required
+      - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+        value: when_required
+---
+# A base backup each day at 03:00 (six fields: the first one is seconds),
+# and one at once when the Cluster is new. CNPG takes it from the most
+# synchronized standby (the default target).
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: pg-daily
+  namespace: jj-server
+spec:
+  schedule: "0 0 3 * * *"
+  immediate: true
+  backupOwnerReference: self
+  cluster:
+    name: pg
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

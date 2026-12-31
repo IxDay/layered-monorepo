@@ -1,5 +1,6 @@
 # kind cluster for the local S3 test environment (docs/s3.md).
-# One node. The node image is pinned by digest: kind v0.33.0 release notes
+# One node; `s3-env.nu up --workers N` adds N workers with the same image
+# (the host ports stay on the control plane). The node image is pinned by digest: kind v0.33.0 release notes
 # list it, and the docker.io index digest matches. Bump the tag, the digest
 # and the kind version in mise.toml together.
 kind: Cluster
