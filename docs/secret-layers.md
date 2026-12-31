@@ -306,7 +306,10 @@ the layers the pusher may not read, at the old tip and at the new tip.
 4. **No new errors (S1).** A public change can make a hidden layer fail
    (case "P deletes a file that S overrides"). Decided 2026-12-30
    (§9 question 2): accept the push, and notify the owners of the
-   hidden layer (built: spec §8 rule 10). Reason: a refusal, even with a redacted
+   hidden layer (built: spec §8 rule 10). The record goes to the log
+   only when the ref update lands: the pre-receive hook keeps it pending,
+   and `layer hook post-receive` confirms it. `layer notify health` shows
+   the failures of the notify step. Reason: a refusal, even with a redacted
    message (rule 3), tells the pusher that a hidden layer depends on
    the path. W1 already accepts "P changes a file that S overrides".
 5. **Identity.** The gate gives the hook the pusher's readable layers, as
@@ -917,7 +920,7 @@ about 57 from other jobs; counts from run 1):
 | B3 | PASS | A push to `layer/platform/release/9.9` (no upstream branch): `not a layer ref of this mirror`. A delete of `layer/platform/release/1.0`: `delete refused`. Nothing moves. |
 | B4 | PASS | The upstream deletes both branches: the post-receive refresh deletes every `release/` ref of both mirrors. No gc (9 unreachable, readable objects stay in `public.git`; 0 hidden). |
 | GC1 | PASS | `gc`: `public.git` 404 loose objects (9 unreachable) to 0 loose, 395 in 1 pack; `vault.git` 432 to 0 loose, 419 packed; refs unchanged. After gc: 0 hidden, 0 unreachable, and a fresh clone over HTTP works and is clean. |
-| N1 | PASS | Added 2026-12-30 (spec §8 rule 10). carol pushes, through the public mirror, the delete of a core file that only a vault override uses. The upstream accepts it; her output names nothing. Readers of vault get 2 records (E4, E8) in `layer notify list`; others get none. `layer view vault` fails, but the vault mirror refreshes and a new build of it succeeds. Putting the file back lands and adds no record. |
+| N1 | PASS | Added 2026-12-30 (spec §8 rule 10). carol pushes, through the public mirror, the delete of a core file that only a vault override uses. The upstream accepts it; her output names nothing. Readers of vault get 2 records (E4, E8) in `layer notify list`; others get none. `layer view vault` fails, but the vault mirror refreshes and a new build of it succeeds. Putting the file back lands and adds no record. Since 2027-01-01 the upstream post-receive also runs `layer hook post-receive` (first, with a copy of stdin), which writes the records of the pushes that landed. |
 
 L1 push time: run 1 median 3.3 s (min 2.0 s, max 9.7 s), as before the
 change; run 2 median 7.4 s (min 2.8 s, max 57 s), under load from other jobs.

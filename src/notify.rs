@@ -519,6 +519,300 @@ fn write_state(state: &Path, st: &CapState) -> Result<()> {
     Ok(())
 }
 
+/// Rule 10 records of pushes whose ref update has not been seen yet, in
+/// the Git directory. One line per record:
+/// `push<TAB>ref<TAB>old<TAB>new<TAB><log line>`, where `push` is the
+/// time of the pre-receive hook in nanoseconds. Only a holder of the log
+/// lock reads or writes it.
+pub const PENDING: &str = "layer-notify.pending";
+/// The most entries in the pending file. Past it, the oldest go, with a
+/// note.
+const PENDING_ENTRIES: usize = 2000;
+/// A pending entry older than this (seconds) that no post-receive hook
+/// confirmed is checked against its ref: the post-receive hook is
+/// missing, or the server stopped between the ref update and the hook.
+pub const PENDING_GRACE: u64 = 600;
+/// A pending entry older than this (seconds) whose commit is not on its
+/// ref is dropped: its push never landed.
+pub const PENDING_MAX_AGE: u64 = 86_400;
+
+/// One ref update that Git made (post-receive input).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Landed {
+    pub refname: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// One line of the pending file.
+#[derive(Debug, Clone)]
+struct Pending {
+    push: u128,
+    key: Landed,
+    line: String,
+}
+
+impl Pending {
+    fn parse(l: &str) -> Option<Self> {
+        let f: Vec<&str> = l.splitn(5, '\t').collect();
+        let [push, refname, old, new, line] = f[..] else {
+            return None;
+        };
+        Some(Pending {
+            push: push.parse().ok()?,
+            key: Landed {
+                refname: refname.into(),
+                old: old.into(),
+                new: new.into(),
+            },
+            line: line.into(),
+        })
+    }
+
+    fn text(&self) -> String {
+        let k = &self.key;
+        format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            self.push,
+            clean(&k.refname),
+            clean(&k.old),
+            clean(&k.new),
+            self.line
+        )
+    }
+
+    fn secs(&self) -> u64 {
+        (self.push / 1_000_000_000) as u64
+    }
+}
+
+/// The current time in nanoseconds: the ID of a push in the pending file.
+pub fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn read_pending(pending: &Path) -> Vec<Pending> {
+    fs::read_to_string(pending)
+        .map(|t| t.lines().filter_map(Pending::parse).collect())
+        .unwrap_or_default()
+}
+
+/// Write the pending file. The caller holds the log lock, so the temp
+/// name is fixed.
+fn write_pending(pending: &Path, entries: &[Pending]) -> Result<()> {
+    let tmp = pending.with_extension("pending.tmp");
+    let text: String = entries.iter().map(Pending::text).collect();
+    fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, pending).with_context(|| format!("rename to {}", pending.display()))?;
+    Ok(())
+}
+
+/// Rule 10, pre-receive: keep the records of an accepted push as pending,
+/// each with the ref update that must land: `(ref, old, new, log line)`.
+/// `push`: the ID of the push (`now_nanos`). Waits at most `wait` for the
+/// log lock. Returns the number of old entries dropped for the size limit.
+pub fn add_pending(
+    log: &Path,
+    pending: &Path,
+    push: u128,
+    records: &[(Landed, String)],
+    wait: Duration,
+) -> Result<usize> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let f = lock(log, Some(wait))?;
+    let mut entries = read_pending(pending);
+    entries.extend(records.iter().map(|(key, line)| Pending {
+        push,
+        key: key.clone(),
+        line: line.clone(),
+    }));
+    let over = entries.len().saturating_sub(PENDING_ENTRIES);
+    entries.drain(..over);
+    write_pending(pending, &entries)?;
+    drop(f);
+    Ok(over)
+}
+
+/// What `confirm` moved into the log.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Confirmed {
+    /// The new log lines, for `layer.notifyHook`.
+    pub lines: Vec<String>,
+    /// Of these, the lines that the sweep found on their ref, with no
+    /// post-receive hook run for them.
+    pub late: usize,
+    /// Pending entries dropped: same record already in the log.
+    pub dupes: usize,
+}
+
+/// The fields of a log line that make a record the same: all but the
+/// time (ref, commit, code, layer, path, owners, message).
+fn record_key(line: &str) -> String {
+    line.split('\t')
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(_, f)| f)
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
+/// Rule 10, post-receive: move the pending records of the ref updates
+/// that landed into the log. Then the sweep: a pending entry older than
+/// `PENDING_GRACE` whose new tip is on its ref (`on_ref(new, ref)`) moves
+/// too (counted in `late`); one older than `PENDING_MAX_AGE` that is not
+/// on its ref is dropped. A record that is already in the log (same
+/// fields but the time) is not written again: two pushes with the same
+/// ref update, or a lost race whose commit lands later. Writes the log,
+/// then the pending file, under the log lock: a crash leaves an entry
+/// pending, and the dedup drops it later.
+pub fn confirm(
+    log: &Path,
+    pending: &Path,
+    landed: &[Landed],
+    now: u64,
+    on_ref: &dyn Fn(&str, &str) -> bool,
+    wait: Option<Duration>,
+) -> Result<Confirmed> {
+    if !pending.exists() {
+        return Ok(Confirmed::default());
+    }
+    let f = lock(log, wait)?;
+    let entries = read_pending(pending);
+    if entries.is_empty() {
+        return Ok(Confirmed::default());
+    }
+    let landed: BTreeSet<&Landed> = landed.iter().collect();
+    // Sweep decisions per ref update: one Git call each.
+    let mut swept: std::collections::BTreeMap<&Landed, bool> = Default::default();
+    let mut keep = Vec::new();
+    let mut take = Vec::new();
+    let mut late = 0;
+    for e in &entries {
+        let age = now.saturating_sub(e.secs());
+        if landed.contains(&e.key) {
+            take.push(e);
+        } else if age >= PENDING_GRACE {
+            let on = *swept
+                .entry(&e.key)
+                .or_insert_with(|| on_ref(&e.key.new, &e.key.refname));
+            if on {
+                take.push(e);
+                late += 1;
+            } else if age < PENDING_MAX_AGE {
+                keep.push(e.clone());
+            }
+        } else {
+            keep.push(e.clone());
+        }
+    }
+    let mut out = Confirmed::default();
+    if !take.is_empty() {
+        // The log lock is held on another open file, so read it without
+        // the shared lock of `read`.
+        let text = match fs::read_to_string(log) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", log.display())),
+        };
+        let mut seen: BTreeSet<String> = text
+            .lines()
+            .filter(|l| l.starts_with("error\t"))
+            .map(record_key)
+            .collect();
+        for e in take {
+            if seen.insert(record_key(&e.line)) {
+                out.lines.push(e.line.clone());
+            } else {
+                out.dupes += 1;
+                late -= usize::from(!landed.contains(&e.key));
+            }
+        }
+        out.late = late;
+    }
+    write_lines(&f, &out.lines)?;
+    if keep.len() != entries.len() {
+        write_pending(pending, &keep)?;
+    }
+    drop(f);
+    Ok(out)
+}
+
+/// The pending entries older than `PENDING_GRACE`: `(count, oldest time)`.
+/// For `layer notify health`.
+pub fn stale_pending(pending: &Path, now: u64) -> (usize, u64) {
+    let old: Vec<u64> = read_pending(pending)
+        .iter()
+        .map(Pending::secs)
+        .filter(|s| now.saturating_sub(*s) >= PENDING_GRACE)
+        .collect();
+    (old.len(), old.iter().copied().min().unwrap_or(0))
+}
+
+/// The open cap windows of one layer: `(layer, pushers, written,
+/// dropped)`. For `layer notify health`.
+pub fn cap_layers(state: &Path) -> Vec<(String, usize, usize, usize)> {
+    let st = read_state(state);
+    let mut out: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
+    for ((_, slot), w) in &st.map {
+        if let Slot::Layer(l) = slot {
+            let e = out.entry(l.clone()).or_default();
+            *e = (e.0 + 1, e.1 + w.written, e.2 + w.dropped);
+        }
+    }
+    out.into_iter().map(|(l, (p, w, d))| (l, p, w, d)).collect()
+}
+
+/// The prefix of the notify hook failures in the error file.
+pub const HOOK_FAILED: &str = "notifyHook: ";
+
+/// Run `layer.notifyHook` and wait for it, with stdin inherited (the
+/// records) and its output to /dev/null: its text can name a hidden
+/// layer. A failure (exit status, signal, timeout after `timeout` seconds,
+/// 0: none) goes to `err` with `HOOK_FAILED` first. For the helper
+/// process that `spawn` starts.
+pub fn run_hook(cmd: &str, err: &Path, records: usize, timeout: u64) {
+    let child = std::process::Command::new("sh")
+        .args(["-c", cmd])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let what = format!("{records} record{}", if records == 1 { "" } else { "s" });
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return note(err, &format!("{HOOK_FAILED}cannot run sh: {e} ({what})")),
+    };
+    let end = (timeout > 0).then(|| Instant::now() + Duration::from_secs(timeout));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if end.is_some_and(|e| Instant::now() >= e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return note(
+                    err,
+                    &format!("{HOOK_FAILED}killed after a timeout of {timeout} s ({what})"),
+                );
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return note(err, &format!("{HOOK_FAILED}wait: {e} ({what})")),
+        }
+    };
+    if status.success() {
+        return;
+    }
+    use std::os::unix::process::ExitStatusExt;
+    let why = match (status.code(), status.signal()) {
+        (Some(c), _) => format!("exit status {c}"),
+        (None, Some(s)) => format!("killed by signal {s}"),
+        _ => "failed".to_string(),
+    };
+    note(err, &format!("{HOOK_FAILED}{why} ({what})"));
+}
+
 /// The current time in Unix seconds.
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -536,22 +830,42 @@ pub fn note(file: &Path, text: &str) {
         .and_then(|mut f| writeln!(f, "{}\t{}", now(), clean(text)));
 }
 
-/// Run `cmd` with `sh -c`, with `input` on stdin. Does not wait for it,
-/// and its output goes nowhere: the push must not wait for it, and its
-/// text can name a hidden layer. `tmp` holds the input; it is deleted
-/// once the command has it open.
-pub fn spawn(cmd: &str, input: &str, tmp: &Path, dir: &Path) -> Result<()> {
+/// Start `layer notify run-hook` (this program) for `cmd`, with `input`
+/// on stdin: it runs `cmd` with `sh -c`, waits for it and writes a
+/// failure to the error file (`run_hook`). Does not wait for it, and its
+/// output goes nowhere: the push must not wait for it, and its text can
+/// name a hidden layer. It has its own process group, so a hangup of the
+/// push session does not stop it. `tmp` holds the input; it is deleted
+/// once the helper has it open.
+pub fn spawn(
+    cmd: &str,
+    input: &str,
+    tmp: &Path,
+    dir: &Path,
+    records: usize,
+    timeout: u64,
+) -> Result<()> {
+    use std::os::unix::process::CommandExt;
     fs::write(tmp, input)?;
     let stdin = File::open(tmp);
     fs::remove_file(tmp)?;
-    std::process::Command::new("sh")
-        .args(["-c", cmd])
+    let exe = std::env::current_exe().context("find the layer program")?;
+    std::process::Command::new(exe)
+        .arg("--repo")
+        .arg(dir)
+        .args(["notify", "run-hook", "--records"])
+        .arg(records.to_string())
+        .arg("--timeout")
+        .arg(timeout.to_string())
+        .arg("--")
+        .arg(cmd)
         .current_dir(dir)
         // Git sets these in a pre-receive hook for the quarantine of the
         // push. The command runs on after the hook, so it reads the repo.
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_QUARANTINE_PATH")
+        .process_group(0)
         .stdin(stdin?)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -858,6 +1172,177 @@ mod tests {
         let want = format!("({} more refusals", threads * each - 1);
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.lines().last().unwrap().contains(&want), "{text}");
+    }
+
+    fn key(r: &str, new: &str) -> Landed {
+        Landed {
+            refname: r.into(),
+            old: "o".into(),
+            new: new.into(),
+        }
+    }
+
+    fn error_line(commit: &str, path: &str) -> String {
+        Record {
+            time: rfc3339(0),
+            refname: "refs/heads/main".into(),
+            commit: commit.into(),
+            code: "E4".into(),
+            layer: "vault".into(),
+            path: path.into(),
+            owners: "@o".into(),
+            msg: "m".into(),
+        }
+        .line()
+    }
+
+    #[test]
+    fn confirm_moves_only_landed_updates_and_drops_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, pend) = (tmp.path().join("log"), tmp.path().join("pending"));
+        let w = Duration::from_secs(1);
+        let s = 1_000_000_000u128;
+        let main = key("refs/heads/main", "n");
+        let lost = key("refs/heads/main", "m");
+        add_pending(
+            &log,
+            &pend,
+            100 * s,
+            &[(main.clone(), error_line("c", "a"))],
+            w,
+        )
+        .unwrap();
+        // The same update again (a retry): the same record.
+        add_pending(
+            &log,
+            &pend,
+            101 * s,
+            &[(main.clone(), error_line("c", "a"))],
+            w,
+        )
+        .unwrap();
+        add_pending(
+            &log,
+            &pend,
+            102 * s,
+            &[(lost.clone(), error_line("d", "b"))],
+            w,
+        )
+        .unwrap();
+        let never = |_: &str, _: &str| -> bool { panic!("no sweep before the grace time") };
+        let c = confirm(
+            &log,
+            &pend,
+            std::slice::from_ref(&main),
+            110,
+            &never,
+            Some(w),
+        )
+        .unwrap();
+        assert_eq!(c.lines, [error_line("c", "a")]);
+        assert_eq!((c.late, c.dupes), (0, 1));
+        assert_eq!(read(&log).unwrap(), format!("{}\n", error_line("c", "a")));
+        // Nothing landed: no change.
+        let c = confirm(&log, &pend, &[], 110, &never, Some(w)).unwrap();
+        assert_eq!(c, Confirmed::default());
+        assert_eq!(read_pending(&pend).len(), 1);
+        assert_eq!(stale_pending(&pend, 110), (0, 0));
+        assert_eq!(stale_pending(&pend, 102 + PENDING_GRACE), (1, 102));
+
+        // After the grace time, a commit that is not on its ref stays
+        // pending, until the max age drops it.
+        let off = |_: &str, _: &str| false;
+        let t = 102 + PENDING_GRACE;
+        assert_eq!(
+            confirm(&log, &pend, &[], t, &off, Some(w)).unwrap(),
+            Confirmed::default()
+        );
+        assert_eq!(read_pending(&pend).len(), 1);
+        let t = 102 + PENDING_MAX_AGE;
+        assert_eq!(
+            confirm(&log, &pend, &[], t, &off, Some(w)).unwrap(),
+            Confirmed::default()
+        );
+        assert_eq!(read_pending(&pend).len(), 0);
+        assert_eq!(read(&log).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn confirm_sweeps_landed_records_that_no_post_receive_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, pend) = (tmp.path().join("log"), tmp.path().join("pending"));
+        let w = Duration::from_secs(1);
+        let s = 1_000_000_000u128;
+        let a = key("refs/heads/a", "n1");
+        let b = key("refs/heads/b", "n2");
+        let lines = [
+            (a.clone(), error_line("c1", "p")),
+            (a.clone(), error_line("c1", "q")),
+        ];
+        add_pending(&log, &pend, 10 * s, &lines, w).unwrap();
+        add_pending(
+            &log,
+            &pend,
+            20 * s,
+            &[(b.clone(), error_line("c2", "p"))],
+            w,
+        )
+        .unwrap();
+        // b's commit landed later through another push that logged it.
+        append(&log, &[error_line("c2", "p")]).unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let on = |new: &str, r: &str| {
+            calls.borrow_mut().push((new.to_string(), r.to_string()));
+            true
+        };
+        let c = confirm(&log, &pend, &[], 20 + PENDING_GRACE, &on, None).unwrap();
+        assert_eq!(c.lines, [error_line("c1", "p"), error_line("c1", "q")]);
+        assert_eq!((c.late, c.dupes), (2, 1));
+        // One Git call per ref update.
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(read_pending(&pend).len(), 0);
+        assert_eq!(read(&log).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn pending_file_keeps_the_newest_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, pend) = (tmp.path().join("log"), tmp.path().join("pending"));
+        let w = Duration::from_secs(1);
+        let many: Vec<(Landed, String)> = (0..PENDING_ENTRIES + 5)
+            .map(|i| {
+                (
+                    key("refs/heads/main", "n"),
+                    error_line("c", &format!("p{i}")),
+                )
+            })
+            .collect();
+        assert_eq!(add_pending(&log, &pend, 1, &many, w).unwrap(), 5);
+        let e = read_pending(&pend);
+        assert_eq!(e.len(), PENDING_ENTRIES);
+        assert_eq!(e[0].line, error_line("c", "p5"));
+    }
+
+    #[test]
+    fn run_hook_logs_a_failure_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = tmp.path().join("err");
+        run_hook("exit 0", &err, 1, 0);
+        assert!(!err.exists());
+        run_hook("exit 4", &err, 1, 0);
+        run_hook("kill -9 $$", &err, 3, 0);
+        let text = fs::read_to_string(&err).unwrap();
+        let msgs: Vec<&str> = text
+            .lines()
+            .map(|l| l.split_once('\t').unwrap().1)
+            .collect();
+        assert_eq!(
+            msgs,
+            [
+                "notifyHook: exit status 4 (1 record)",
+                "notifyHook: killed by signal 9 (3 records)"
+            ]
+        );
     }
 
     #[test]

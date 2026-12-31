@@ -389,10 +389,12 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer leave [<path>]` | In a tree clone: undo `layer enter` of the layer of the path (§3.5). Prints the layers that went out. |
 | `layer ls [<path>]` | In a tree clone: one `<state>\t<layer>` line for each layer at or below the path (default: the current directory). State: `entered`, `closure` or `out` (§3.5). |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
-| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. A new error in a layer that the pusher may not read does not refuse the push: it goes to the notify log (§8 rule 10). The full text of a redacted refusal goes to the notify log (§8 rule 12). Warn with W2 (§8 rule 11). |
+| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. A new error in a layer that the pusher may not read does not refuse the push: it becomes a pending notify record (§8 rule 10). The full text of a redacted refusal goes to the notify log (§8 rule 12). Warn with W2 (§8 rule 11). |
 | `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3). Reader names of the author come from `--author-readers` or `--readers-from-env`; without them the author reads no secret layer. Rule 10 applies; `--notify-out <file>` appends its records to a file. Exit 1 on any error that rule 10 does not accept. |
 | `layer notify list [--layer L] [--all] [--kind broken\|refused]` | Server side. Proposed (§8 rules 10, 12). Print the records of the notify log that are not acknowledged (`--all`: all records), one `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message` line each. A record of a refused push (rule 12) adds `<TAB>refused`. Only records of layers at `--rev` that the names in `LAYER_READERS` may read show. `--kind` shows one kind only. |
+| `layer hook post-receive` | Server side. Proposed (§8 rule 10). Move the pending notify records of the ref updates that landed to the notify log, and run `layer.notifyHook`. Prints nothing, never fails. |
 | `layer notify ack [--layer L] [--upto <id>]` | Server side. Proposed. Acknowledge the records that `list` shows (up to `<id>`), so that `list` does not show them again. Prints `layer<TAB>count` per layer. The same reader filter as `list`. |
+| `layer notify health [--since <secs>]` | Server side. Proposed (§8 rule 10). Report the notify step: `err`, `hook` and `pending` lines for a principal who may read every layer at `--rev`, `cap` lines for the readers of their layer. Error lines of the last `--since` seconds (default 86400; 0: all). Exit 1 if an `err` or `hook` line shows. |
 | `layer acl <names> [--url <base>] [--ids]` | Proposed. Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. With `--ids`, prefix each line with the layer ID and a tab (for audience mirrors, `docs/secret-layers.md` §8). |
 
 ## 7. Known limits of v0
@@ -511,17 +513,52 @@ A server that receives a push of ref R from old tip O to new tip N:
     - Each other error keeps rule 1. A push that also adds an error in
       a layer that the pusher may read is refused, and the output shows
       only that error. A pusher who may read the layer is refused.
-    - When the whole push is accepted, the server appends one record
-      per error to the **notify log**: the file `layer-notify.log` in the
-      Git directory, one line per record (time, ref, commit, code,
-      layer, path, owners of the layer at N, message). Git does not
-      serve this file, so no fetch shows it. Each write holds an
-      exclusive lock on the file, so concurrent pushes append whole
-      lines. Then the server runs the command in the Git setting
+    - A record names only a commit that landed on its ref. When the
+      whole push is accepted, the pre-receive hook keeps one **pending**
+      record per error, with the update (R, O, N) of its ref, in the file
+      `layer-notify.pending` in the Git directory. Git can still refuse
+      the ref update after this hook: another hook refuses, or a
+      concurrent push moved R first.
+    - The post-receive hook (`layer hook post-receive`) gets the ref
+      updates that landed. It moves the pending records of each such
+      update (same R, O and N) to the **notify log**: the file
+      `layer-notify.log` in the Git directory, one line per record (time,
+      ref, commit, code, layer, path, owners of the layer at N, message).
+      Each recorded commit is new in N, so it is on R. A record that is
+      already in the log (same fields, the time excluded) is not written
+      again: two pushes of the same update, or a lost race whose commit
+      lands later.
+    - Git does not serve these files, so no fetch shows them. Each write
+      holds an exclusive lock on the log, so concurrent pushes append
+      whole lines. A hook waits at most 2 seconds for the lock; then the
+      records stay pending (post-receive) or go nowhere (pre-receive),
+      with a line in `layer-notify.err`. The log is written before the
+      pending file, so a crash leaves a pending record, never a lost one.
+    - Then the post-receive hook runs the command in the Git setting
       `layer.notifyHook`, if set, with the new lines on stdin. The push
-      does not wait for the command, and its output goes nowhere.
+      does not wait for the command, and its output goes nowhere. A
+      helper process waits for it: an exit status other than 0, a signal
+      or the timeout `layer.notifyHookTimeout` (seconds, default 600; 0:
+      none) gives a line `notifyHook: <reason> (<n> records)` in
+      `layer-notify.err`.
+    - **Sweep.** The post-receive hook and `layer notify` also check
+      each pending record older than 10 minutes. If N is on R (`git
+      merge-base --is-ancestor N R`), the record moves to the log, and
+      `layer-notify.err` gets a line: no post-receive hook ran for it (the
+      hook is missing, or the server stopped between the ref update and
+      the hook). Else, after 24 hours, the record is dropped: its push
+      never landed. The file keeps at most 2000 records; past that, the
+      oldest go, with a line in `layer-notify.err`.
     - The notify step never fails the push and prints nothing. Its
       errors go to `layer-notify.err` in the Git directory.
+    - `layer notify health` reports the notify step. Only a principal
+      who may read every layer at the current tip sees the lines of
+      `layer-notify.err` (count, last time, last text; hook failures
+      apart) and the count of pending records older than 10 minutes: the
+      text can name any layer, and a count tells that a push broke a
+      hidden layer. A reader of a layer sees the open cap windows of that
+      layer (rule 12). For other principals the output is the same as
+      for a healthy server. Exit 1 if an error or hook line shows.
     - `layer notify list` shows a record only to a principal who may
       read its layer at the current tip (`LAYER_READERS`; missing: no
       secret layer). For a layer the principal may not read, the output
@@ -529,10 +566,30 @@ A server that receives a push of ref R from old tip O to new tip N:
       acknowledgement to the log; the log is never rewritten.
     - A later commit whose parent has the same error adds no record. A
       commit that removes the error adds no record.
-    - Limit: the pre-receive hook writes the records before Git updates
-      the refs. If the ref update then fails (a concurrent push holds the
-      ref lock, or another hook refuses), a record names a commit that is
-      not on its ref.
+    - Decision (review of 2027-01-01, landed records): pending records
+      in their own file, confirmed by post-receive. The log keeps its
+      meaning (a line is a landed record), so `list`, `ack`, the record
+      IDs and the records written before this change do not change.
+      Rejected: pending lines in the log (an ack up to a later ID hides
+      a record that is confirmed after it); a reachability filter in
+      `list` (a later force push or ref delete hides records of commits
+      that did land, and the hook already ran); a second check in
+      post-receive (the new commits are then on refs, and the check runs
+      twice); the `reference-transaction` hook (it also runs for local
+      ref changes). The sweep covers a missing post-receive hook, and its
+      note makes the gap visible. A missing post-receive hook delays the
+      records by 10 minutes and the notify hook runs from the next
+      `layer notify` or post-receive. Health shows only to a principal
+      who reads all layers: it fails closed, and an operator runs it
+      with the reader names of all teams.
+    - Limits: a record waits for the next post-receive or `layer notify`
+      when its post-receive did not get the lock. A commit that one push
+      sends to two refs gets its records under the first ref only; if
+      only the other ref lands, the records are lost. A host that
+      changes the ref names for post-receive (`proc-receive`, for
+      example `refs/for/*`) confirms nothing; the sweep then decides.
+      A principal who does not read every layer gets no health line for
+      the error file, even when it is not empty.
 11. **Commit messages across a secret layer (W2, decision 2026-12-30).**
     A commit that changes a secret layer and a layer that is not secret
     (or a path in no layer) gets a warning, never a refusal: all readers
