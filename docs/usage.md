@@ -341,7 +341,10 @@ jj layer-leave org/c
 public repos of the GitHub org DHHwasRight, at the commits that
 `fixtures/dhh/repos.toml` pins. `scripts/dhh-fixture.nu` builds it: one
 snapshot commit, no history. The first run fetches the pinned commits
-into `.work.noindex/dhh/cache.git`. Later runs are offline.
+into `.work.noindex/dhh/cache.git`. Later runs are offline. With
+`--history` it also builds `mono-history.git`: the same tip tree with
+the real history of each repo (1,327 commits, `docs/josh.md` §10). The
+full histories are cached in `.work.noindex/dhh/history.git`.
 
 ## 4. Refused edits and how to clear them
 
@@ -693,6 +696,7 @@ view update and the check-out path.
 | `release` | Build the release binaries for the scripts. | `mise run release` |
 | `dhh-fixture` | Build the DHHwasRight tree monorepo from the pins. | `mise run dhh-fixture -- --offline` |
 | `e2e-dhh` | Tree clone e2e on the DHHwasRight monorepo. Not in `ci`. | `mise run e2e-dhh` |
+| `josh-real` | Josh filter cost through josh-proxy on the DHHwasRight monorepo, snapshot and history. Not in `ci`. | `mise run josh-real -- --runs 5` |
 | `tree-scale` | Tree clone timings on a generated tree of 5,001 layers and 1M files; `--before <bin>` compares a second binary. | `mise run tree-scale -- --before /tmp/layer-main` |
 | `jj-scale` | jj-layer timings on a generated repo. | `mise run jj-scale -- --files 100000 --fsmonitor` |
 | `cross-client` | Phase 1, Josh and jj agree on the fixture. | `mise run cross-client -- --only platform` |
