@@ -3,9 +3,10 @@
 # loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
 # killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
 # (GC1), a public push that breaks only a hidden layer (N1), review
-# topics with approvals and merges (RV1-RV12, docs/secret-layers.md §10),
-# revocation (A1-A2) and a throughput run (T1, `--bench`). Tools: `mise install`
-# (josh-filter), `cargo build --release` (layer, example git-http).
+# topics with approvals, merges, policy, topic CI and gc (RV1-RV18,
+# docs/secret-layers.md §10), revocation (A1-A2) and a throughput run
+# (T1, `--bench`). Tools: `mise install` (josh-filter), `cargo build
+# --release` (layer, example git-http).
 #
 # Upstream: a bare fixture repo on disk with `layer hook pre-receive` and
 # the refresh as post-receive. Two audiences: `public` (readers "") and
@@ -153,9 +154,9 @@ def main [
   for m in [$pub $vlt] {
     print $"  ($m | path basename): (^git -C $m for-each-ref '--format=%(refname:short)' | lines | str join ', ')"
   }
-  "user\towners\nalice\t@platform-team\ncarol\t@core-team\nbob\t@vault-team\ndave\t@platform-team,@core-team\nvic\t@vault-team\n" | save --force ($state | path join users.tsv)
+  "user\towners\nalice\t@platform-team\ncarol\t@core-team\nbob\t@vault-team\ndave\t@platform-team,@core-team\nvic\t@vault-team\nerin\t@platform-team\n" | save --force ($state | path join users.tsv)
   let auth = $work | path join auth.txt
-  "alice /public.git\ncarol /public.git\nbob /vault.git\ndave /public.git\nvic /vault.git\n" | save $auth
+  "alice /public.git\ncarol /public.git\nbob /vault.git\ndave /public.git\nvic /vault.git\nerin /public.git\n" | save $auth
 
   let job = job spawn { try { ^git-http $mirrors $port --auth $auth o+e> ($work | path join git-http.log) } }
   let base = $"127.0.0.1:($port)"
@@ -705,9 +706,44 @@ def merge-topic [dir: path, url: string, topic: string] {
   $r
 }
 
-def last-ci [state: path] {
+# Rows of review/ci.tsv: `time audience topic author head result kind ms`.
+def ci-lines [state: path] {
   let f = $state | path join review ci.tsv
-  if ($f | path exists) { open --raw $f | lines | last | split row "\t" | last } else { "" }
+  if ($f | path exists) { open --raw $f | lines | where ($it | is-not-empty) | each { split row "\t" } } else { [] }
+}
+
+# Result of the last trusted CI run (a merge).
+def last-ci [state: path] {
+  ci-lines $state | where {|c| ($c | get -o 6 | default merge) == merge } | last 1 | get -o 0.5 | default ""
+}
+
+# The audience CI result of a topic tip (kind `topic`) and its time in ms,
+# waiting up to 60 s for the background run.
+def topic-ci [state: path, topic: string, head: string] {
+  for i in 1..600 {
+    let r = ci-lines $state | where {|c| ($c | length) > 7 and $c.2 == $topic and $c.4 == $head and $c.6 == topic }
+    if ($r | is-not-empty) { return {result: ($r | last | get 5), ms: ($r | last | get 7 | into int)} }
+    sleep 100ms
+  }
+  {result: none, ms: 0}
+}
+
+def creator-path [state: path, audience: string, topic: string] {
+  let enc = {|n| $n | str replace --all "%" "%25" | str replace --all "/" "%2F" }
+  $state | path join review (do $enc $audience) (do $enc $topic)
+}
+
+# Make the creator record of a topic look unused since 2020 (`review gc`).
+def age-topic [state: path, topic: string] {
+  ^touch -h -t 202001010000 (creator-path $state public $topic)
+}
+
+# Push HEAD of the current directory to a topic, with --force.
+def force-push [ref: string] {
+  let r = ^git push -f origin $"HEAD:($ref)" | complete
+  print $"  push -f: exit ($r.exit_code)"
+  print-lines "  push -f: " ($r.stderr | lines | where ($it =~ 'mirror:|rejected') | str join "\n")
+  $r
 }
 
 # RV1-RV12 (group R, docs/secret-layers.md §10, option a2): review topics
@@ -891,9 +927,179 @@ def review-cases [work: path, base: string, mono: path, state: path, pub: path, 
   print $"  upstream: ($up_refs | length); builder: ($b_refs | length); public: ($pub_refs | str join ', '); vault: ($vlt_refs | str join ', ')"
   let ok = ($up_refs | is-empty) and ($b_refs | is-empty) and ($pub_refs | where ($it =~ 'layer/vault/') | is-empty) and ($vlt_refs | all {|r| $r =~ 'layer/vault/main/r11' })
   $results = $results | append {id: "RV12 isolation", result: (verdict $ok)}
-  # The deleted topic r9 leaves readable, unreachable objects; gc removes
+  $results = $results | append (review-policy-cases $work $base $mono $state $pub $vlt $clone $cc $dd)
+  # The deleted topics leave readable, unreachable objects; gc removes
   # them, so later store checks stay strict.
   ^nu $script gc --state $state | ignore
+  $results
+}
+
+# RV13-RV18 (group R, docs/secret-layers.md §10.7): an approval per
+# changed layer, the policy (count, keepOnSamePatch), audience CI on topic
+# pushes and `review gc`. erin (@platform-team) is a second platform owner
+# next to dave.
+def review-policy-cases [work: path, base: string, mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, dd: path] {
+  let alice = $"http://alice:x@($base)/public.git"
+  let carol = $"http://carol:x@($base)/public.git"
+  let dave = $"http://dave:x@($base)/public.git"
+  let erin = $"http://erin:x@($base)/public.git"
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let cfg = {|args| ^nu $script review config --state $state --audience public ...$args | complete }
+  mut results = []
+
+  title "RV13 dave's topic changes platform and core: it needs an approval of each layer"
+  let t13 = "refs/review/layer/platform/main/r13"
+  cd $dd
+  ^git fetch -q origin
+  ^git reset -q --hard origin/layer/platform/main
+  write platform/r13.txt 'r13'
+  write core/r13.txt 'r13'
+  let r = push $t13 "platform, core: r13"
+  let a1 = approve $clone $alice $t13 alice
+  let m1 = merge-topic $dd $dave $t13
+  let only_core = ($m1.stderr =~ "no approval by an owner of layer core") and not ($m1.stderr =~ "layer platform")
+  let list = ^nu $script review list --state $state --audience public --nuon | complete
+  let need = $list.stdout | from nuon | get -o 0.approvals
+  print $"  review list: approvals \(have/need\): ($need | to nuon)"
+  let a2 = approve $cc $carol $t13 carol
+  let m2 = merge-topic $dd $dave $t13
+  let landed = (git-out -C $mono show main:core/r13.txt) == "r13" and (git-out -C $mono show main:platform/r13.txt) == "r13"
+  print $"  alice approves: exit ($a1.exit_code); merge refused for core only: ($only_core); list: ($need == ["platform 1/1" "core 0/1"]); carol \(core\) approves: exit ($a2.exit_code); merge: exit ($m2.exit_code); landed: ($landed); CI: (last-ci $state)"
+  let ok = $r.exit_code == 0 and $a1.exit_code == 0 and $m1.exit_code != 0 and $only_core and $list.exit_code == 0 and $need == ["platform 1/1" "core 0/1"] and $a2.exit_code == 0 and $m2.exit_code == 0 and $landed and (last-ci $state) == pass and (tips-ok $state [$pub $vlt]) and (review-refs $pub | is-empty)
+  $results = $results | append {id: "RV13 approval per layer", result: (verdict $ok)}
+
+  title "RV14 policy: platform needs 2 approvals"
+  let c = do $cfg ["--layer" "platform" "--required-approvals" "2"]
+  print-lines "  config: " ($c.stdout | str trim)
+  let t14 = "refs/review/layer/platform/main/r14"
+  cd $clone
+  ^git fetch -q origin
+  ^git reset -q --hard origin/layer/platform/main
+  write platform/r14.txt 'r14'
+  let r = push $t14 "platform: r14"
+  let a1 = approve $dd $dave $t14 dave
+  let m1 = merge-topic $clone $alice $t14
+  let one = $m1.stderr =~ "layer platform needs 2 approvals by owners who are not the author; it has 1"
+  let a2 = approve $dd $erin $t14 erin
+  let m2 = merge-topic $clone $alice $t14
+  let landed = (git-out -C $mono show main:platform/r14.txt) == "r14"
+  let cl = do $cfg ["--clear"]
+  print $"  config: exit ($c.exit_code); 1 of 2: ($one); erin approves: exit ($a2.exit_code); merge: exit ($m2.exit_code); landed: ($landed); config cleared: exit ($cl.exit_code)"
+  let ok = $c.exit_code == 0 and $r.exit_code == 0 and $a1.exit_code == 0 and $m1.exit_code != 0 and $one and $a2.exit_code == 0 and $m2.exit_code == 0 and $landed and $cl.exit_code == 0 and (review-refs $pub | is-empty)
+  $results = $results | append {id: "RV14 two approvals", result: (verdict $ok)}
+
+  title "RV15 policy keepOnSamePatch: off drops the approval of a rebased topic, on keeps it while the patch-id stays"
+  let t15 = "refs/review/layer/platform/main/r15"
+  let aref = approval-ref $t15 dave
+  ^git fetch -q origin
+  ^git reset -q --hard origin/layer/platform/main
+  write platform/r15.txt 'r15'
+  let r = push $t15 "platform: r15"
+  let a1 = approve $dd $dave $t15 dave
+  with-env {GIT_COMMITTER_DATE: "2026-06-01T00:00:00Z"} { ^git commit -q --amend --no-edit }
+  let p1 = force-push $t15
+  let off_gone = (review-refs $pub | where $it == $aref | is-empty)
+  let c = do $cfg ["--keep-on-same-patch" "true"]
+  let a2 = approve $dd $dave $t15 dave
+  # The layer ref moves, then alice rebases the topic onto it.
+  let topic = git-out rev-parse HEAD
+  ^git switch -q --detach origin/layer/platform/main
+  write platform/r15b.txt 'r15b'
+  let up = push layer/platform/main "platform: r15b"
+  ^git fetch -q origin
+  ^git switch -q --detach $topic
+  ^git rebase -q origin/layer/platform/main
+  let p2 = force-push $t15
+  let tip = git-out rev-parse HEAD
+  let kept = (git-out -C $pub rev-parse $aref) == $tip
+  let said = $p2.stderr =~ "approval of dave stays"
+  write platform/r15.txt 'r15 v2'
+  ^git commit -qam "platform: r15 v2"
+  let p3 = force-push $t15
+  let on_gone = (review-refs $pub | where $it == $aref | is-empty)
+  let d = ^git push origin $":($t15)" | complete
+  let cl = do $cfg ["--clear"]
+  print $"  off: amended push exit ($p1.exit_code), approval gone: ($off_gone); on: config exit ($c.exit_code), layer ref moved: exit ($up.exit_code), rebased push exit ($p2.exit_code), approval kept at the new tip: ($kept), message: ($said); changed patch: approval gone: ($on_gone)"
+  let ok = $r.exit_code == 0 and $a1.exit_code == 0 and $p1.exit_code == 0 and $off_gone and $c.exit_code == 0 and $a2.exit_code == 0 and $up.exit_code == 0 and $p2.exit_code == 0 and $kept and $said and $p3.exit_code == 0 and $on_gone and $d.exit_code == 0 and $cl.exit_code == 0 and (review-refs $pub | is-empty)
+  $results = $results | append {id: "RV15 keepOnSamePatch", result: (verdict $ok)}
+
+  title "RV16 audience CI on topic pushes: pass and fail per tip, in the background"
+  let good = "refs/review/layer/platform/main/r16a"
+  let bad = "refs/review/layer/platform/main/r16b"
+  ^git fetch -q origin
+  ^git reset -q --hard origin/layer/platform/main
+  write platform/r16.txt 'r16'
+  let t0 = date now
+  let r1 = push $good "platform: r16a"
+  let ms1 = ((date now) - $t0) / 1ms | math round
+  let h1 = git-out rev-parse HEAD
+  ^git reset -q --hard origin/layer/platform/main
+  write core/LICENSE 'license by alice r16'
+  let r2 = push --no-verify $bad "platform: r16b edit sealed"
+  let h2 = git-out rev-parse HEAD
+  let c1 = topic-ci $state $good $h1
+  let c2 = topic-ci $state $bad $h2
+  let list = ^nu $script review list --state $state --audience public --nuon | complete
+  let shown = $list.stdout | from nuon | select topic topic_ci
+  print ($shown | table --width 160)
+  let listed = ($shown | where topic =~ r16a | get -o 0.topic_ci) == pass and (($shown | where topic =~ r16b | get -o 0.topic_ci) starts-with fail)
+  let d = ^git push origin $":($good)" $":($bad)" | complete
+  ^git reset -q --hard origin/layer/platform/main
+  print $"  push of r16a: ($ms1) ms; CI of r16a: ($c1.result) in ($c1.ms) ms; CI of r16b: ($c2.result) in ($c2.ms) ms; review list shows both: ($listed)"
+  let ok = $r1.exit_code == 0 and $r2.exit_code == 0 and $c1.result == pass and ($c2.result starts-with fail) and $list.exit_code == 0 and $listed and $d.exit_code == 0 and (review-refs $pub | is-empty)
+  $results = $results | append {id: "RV16 topic CI", result: (verdict $ok)}
+
+  title "RV17 review gc deletes a topic unused for 7 days with its approval and record; a fresh topic stays; a second run deletes nothing"
+  let old = "refs/review/layer/platform/main/r17old"
+  let new = "refs/review/layer/platform/main/r17new"
+  let gone = "refs/review/layer/platform/main/r17gone"
+  write platform/r17.txt 'r17 old'
+  let r1 = push $old "platform: r17 old"
+  let a1 = approve $dd $dave $old dave
+  ^git reset -q --hard origin/layer/platform/main
+  write platform/r17.txt 'r17 new'
+  let r2 = push $new "platform: r17 new"
+  ^git reset -q --hard origin/layer/platform/main
+  age-topic $state $old
+  # A record of no topic, as a killed push leaves it.
+  ^ln -s alice (creator-path $state public $gone)
+  age-topic $state $gone
+  let g1 = ^nu $script review gc --state $state --older-than 7 --audience public | complete
+  print-lines "  gc: " ($g1.stdout | str trim)
+  let refs = review-refs $pub
+  let removed = ($refs | where ($it =~ 'r17old') | is-empty) and (creator-of $state public $old) == "" and (creator-of $state public $gone) == ""
+  let fresh = ($new in $refs) and (creator-of $state public $new) == alice
+  let g2 = ^nu $script review gc --state $state --older-than 7 --audience public | complete
+  let again = (review-refs $pub) == $refs and not ($g2.stdout =~ r17)
+  print $"  gc: exit ($g1.exit_code); old topic, approval and records gone: ($removed); fresh topic and record kept: ($fresh); second run: exit ($g2.exit_code), nothing deleted: ($again); vault refs kept: ((review-refs $vlt | length))"
+  let ok = $r1.exit_code == 0 and $a1.exit_code == 0 and $r2.exit_code == 0 and $g1.exit_code == 0 and $removed and $fresh and $g2.exit_code == 0 and $again and (review-refs $vlt | length) == 2
+  $results = $results | append {id: "RV17 review gc", result: (verdict $ok)}
+
+  title "RV18 review gc while alice moves her old topic: the push holds the mirror lock and marks the topic, gc keeps it"
+  age-topic $state $new
+  ^git fetch -q origin $new
+  ^git reset -q --hard FETCH_HEAD
+  write platform/r17.txt 'r17 new v2'
+  ^git commit -qam "platform: r17 new v2"
+  let tip = git-out rev-parse HEAD
+  let log = $work | path join rv18-push.nuon
+  rm -f ($state | path join test-delayed) $log
+  "review-locked 3" | save --force ($state | path join test-delay)
+  job spawn { ^git -C $clone push origin $"HEAD:($new)" | complete | to nuon | save --force $log } | ignore
+  wait-file ($state | path join test-delayed)
+  let t0 = date now
+  let g = ^nu $script review gc --state $state --older-than 7 --audience public | complete
+  let waited = ((date now) - $t0) / 1ms | math round
+  wait-file $log
+  sleep 200ms
+  let p = open $log
+  let kept = (git-out -C $pub rev-parse $new) == $tip and (creator-of $state public $new) == alice and not ($g.stdout =~ r17new)
+  # Then gc with no lock in the way: 0 days deletes every public topic.
+  let g0 = ^nu $script review gc --state $state --older-than 0 --audience public | complete
+  let all_gone = (review-refs $pub | is-empty) and (creator-of $state public $new) == ""
+  print $"  push: exit ($p.exit_code); gc waited ($waited) ms for the lock, exit ($g.exit_code); topic at the pushed tip with its record: ($kept); gc --older-than 0: exit ($g0.exit_code), all public topics gone: ($all_gone); lock left: (lock-left $state)"
+  let ok = $p.exit_code == 0 and $g.exit_code == 0 and $waited >= 1000 and $kept and $g0.exit_code == 0 and $all_gone and not (lock-left $state)
+  $results = $results | append {id: "RV18 gc during a push", result: (verdict $ok)}
   $results
 }
 
