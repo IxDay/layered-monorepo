@@ -180,6 +180,10 @@ def main [
   stop $job $work
   title "Results"
   print ($res | table --width 160)
+  let failed = $res | where ($it.result | str starts-with "FAIL")
+  if ($failed | is-not-empty) {
+    error make {msg: $"failed cases: ($failed | get id | str join ', ')"}
+  }
 }
 
 # Stop the git-http job of this run, then any git-http left on this work
@@ -561,7 +565,8 @@ def concurrency-cases [work: path, alice: string, mono: path, state: path, pub: 
   let log = $work | path join c4-refresh.nuon
   rm -f ($state | path join test-delayed) $log
   "refresh-before-push 4" | save --force ($state | path join test-delay)
-  job spawn { ^nu $script refresh --state $state | complete | to nuon | save --force $log } | ignore
+  # Write, then rename: wait-file must not see a half-written log.
+  job spawn { ^nu $script refresh --state $state | complete | to nuon | save --force $"($log).tmp"; mv -f $"($log).tmp" $log } | ignore
   wait-file ($state | path join test-delayed)
   cd $clone
   ^git pull -q --ff-only
