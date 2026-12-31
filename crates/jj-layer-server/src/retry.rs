@@ -184,18 +184,40 @@ pub fn is_transient(err: &(dyn Error + 'static)) -> bool {
             // A connect failure has a source; an invalid URI has none.
             return transport.source().is_some();
         }
-        // `#[error(transparent)]` hides the inner error from `source()`.
-        cur = match (
-            e.downcast_ref::<BackendError>(),
-            e.downcast_ref::<OpStoreError>(),
-        ) {
-            (Some(BackendError::Other(inner)), _) | (_, Some(OpStoreError::Other(inner))) => {
-                Some(inner.as_ref())
-            }
-            _ => e.source(),
-        };
+        cur = next_cause(e);
     }
     false
+}
+
+/// The next error in the chain of `e`.
+fn next_cause<'a>(e: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    // `#[error(transparent)]` hides the inner error from `source()`.
+    match (
+        e.downcast_ref::<BackendError>(),
+        e.downcast_ref::<OpStoreError>(),
+    ) {
+        (Some(BackendError::Other(inner)), _) | (_, Some(OpStoreError::Other(inner))) => {
+            Some(inner.as_ref())
+        }
+        _ => e.source(),
+    }
+}
+
+/// The gRPC code and message, or the transport error, in the chain of
+/// `err`, for the debug log. The top error of jj-lib often hides it (for
+/// example "Failed to read operation heads").
+pub fn cause(err: &(dyn Error + 'static)) -> Option<String> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(status) = e.downcast_ref::<tonic::Status>() {
+            return Some(format!("{:?}: {}", status.code(), status.message()));
+        }
+        if let Some(transport) = e.downcast_ref::<tonic::transport::Error>() {
+            return Some(format!("transport: {transport}"));
+        }
+        cur = next_cause(e);
+    }
+    None
 }
 
 /// The state of one retried call.
@@ -228,10 +250,11 @@ impl Retry {
         let first = *self.first_failure.get_or_insert_with(Instant::now);
         let delay = self.policy.delay(self.retries, first.elapsed())?;
         self.retries += 1;
+        let cause = cause(err).map(|c| format!("; {c}")).unwrap_or_default();
         tracing::debug!(
             retry = self.retries,
             ?delay,
-            "jj-server {what} failed ({err}); retrying"
+            "jj-server {what} failed ({err}{cause}); retrying"
         );
         Some(delay)
     }
@@ -733,6 +756,28 @@ mod tests {
         ];
         for (name, err) in cases {
             assert!(!is_transient(err.as_ref()), "{name}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn cause_names_the_grpc_status() {
+        let cases: Vec<(Box<dyn Error>, Option<&str>)> = vec![
+            (
+                Box::new(OpHeadsStoreError::Read(Box::new(store_exhausted()))),
+                Some("ResourceExhausted: storage backend resource exhausted"),
+            ),
+            (
+                Box::new(backend_other(tonic::Status::unavailable("db down"))),
+                Some("Unavailable: db down"),
+            ),
+            (
+                Box::new(OpStoreError::Other(Box::new(transport_status()))),
+                Some("Unknown: connection reset"),
+            ),
+            (Box::new(std::io::Error::other("token file")), None),
+        ];
+        for (err, want) in cases {
+            assert_eq!(cause(err.as_ref()).as_deref(), want, "{err:?}");
         }
     }
 
