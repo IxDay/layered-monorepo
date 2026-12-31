@@ -416,11 +416,13 @@ def psql [--pod: string] {
 def pg-value [sql: string] { $sql | psql | str trim }
 
 # Row count and a digest of the rows of each table (with --pod: on that
-# CNPG instance, also a replica).
+# CNPG instance, also a replica). The digest is the MD5 of the sorted MD5s
+# of the rows: the server never holds a whole table as one text value
+# (that ran the instance out of memory).
 def pg-digest [--pod: string] {
   let q = {|sql| if $pod != null { $sql | psql --pod $pod } else { $sql | psql } }
   let tables = do $q "select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1;" | lines | where $it != ""
-  let one = r#'select 'TABLE', count(*), md5(coalesce(string_agg(x::text, E'\n' order by x::text), '')) from "TABLE" x'#
+  let one = r#'select 'TABLE', count(*), md5(coalesce(string_agg(h, '' order by h), '')) from (select md5(x::text) h from "TABLE" x) s'#
   do $q ($tables | each {|t| $one | str replace --all TABLE $t } | str join " union all " | $in + ";") | lines | where $it != "" | each {|l|
     let f = $l | split row "\t"
     {table: $f.0, rows: ($f.1 | into int), md5: ($f.2 | str substring 0..<16)}
@@ -508,6 +510,12 @@ def port-forward [pod: string, port: int, log: path] {
     sleep 200ms
   }
   $"http://127.0.0.1:($port)"
+}
+
+# Stop the port-forward of this script on one host port, if it still runs.
+def pf-stop [port: int] {
+  let cfg = kubeconfig
+  ps --long | where name == kubectl and ($it.command | str contains "port-forward") and ($it.command | str contains $cfg) and ($it.command | str contains $" ($port):8080") | each {|p| kill $p.pid } | ignore
 }
 
 # Stop the port-forward processes of this script (matched by its kubeconfig).
@@ -2589,6 +2597,7 @@ def cnpg-event [how: string, n: int, lanes: list<record>, work: path, hold: int]
   }
   # A lane through a jj-server pod on the lost node cannot recover before
   # the node is back: leave it out of that event.
+  let all_lanes = $lanes
   let lanes = if $how == node { $lanes | where {|l| (node-of $l.pod) != $victim_node } } else { $lanes }
   if ($lanes | is-empty) { error make {msg: $"($how): no probe lane left"} }
   let victims = match $how {
@@ -2641,6 +2650,14 @@ def cnpg-event [how: string, n: int, lanes: list<record>, work: path, hold: int]
   let node_back = if $how == node { let t = now-secs; let b = node-back; {at: ($t - $t0 | math round --precision 2), ready_secs: $b} }
   let h = cnpg-wait-healthy $t0
   wait-deploy | ignore
+  # The pods on the lost node run in new sandboxes: their port-forwards
+  # broke. Start them again on the same ports.
+  if $how == node {
+    for l in ($all_lanes | where name not-in ($lanes | get name)) {
+      pf-stop $l.port
+      port-forward $l.pod $l.port ($work | path join $"pf-($l.name)-($n).log") | ignore
+    }
+  }
   let s1 = cnpg-snap
   let w = $out | where role == watch | get 0.res
   if $failover {
@@ -2657,7 +2674,7 @@ def cnpg-event [how: string, n: int, lanes: list<record>, work: path, hold: int]
   # (a cancelled wait for synchronous replication).
   let failed_names = $hold_rows | where write_exit != 0 | get bookmark
   let have = if ($failed_names | is-empty) { [] } else { bookmarks ($lanes | first | get ws) probe }
-  {
+  let r = {
     at: $t0
     event: $"($n)-($how)"
     load_1m: $load
@@ -2685,6 +2702,8 @@ def cnpg-event [how: string, n: int, lanes: list<record>, work: path, hold: int]
     healthy_secs: $h.healthy_secs
     probes: $probes
   }
+  print $"event: ($r | reject probes | to nuon)"
+  $r
 }
 
 # Start the canary: a table, a Secret with a libpq URL (verify-full with the
@@ -2813,6 +2832,9 @@ def failover-round [ctx: record, i: int, events: list<string>, lanes: list<recor
   let lost_probes = $passed | where $it not-in $have
   if ($lost_probes | is-not-empty) { error make {msg: $"round ($i): probe writes lost: ($lost_probes)"} }
   let rc = replica-check
+  # An OOM kill restarts PostgreSQL like a crash: it would blur the events.
+  let oom = cnpg-pods | where {|p| $p.status.containerStatuses? | default [] | any {|c| $c.lastState?.terminated?.reason? == OOMKilled } } | get metadata.name
+  if ($oom | is-not-empty) { error make {msg: $"round ($i): OOM kills of ($oom | str join ', ')"} }
   # A load through the Service merges sibling op heads.
   let r = layer-read $ctx.ws [log --no-graph -r "@-" -T commit_id]
   if $r.exit != 0 { error make {msg: $"round ($i): read after the events failed: ($r.error)"} }
@@ -3108,7 +3130,7 @@ def "main test-failover" [
       let name = $"p($p.index)"
       let url = port-forward $p.item.0 $p.item.1 ($h.work | path join $"pf-probe-($p.index).log")
       new-client $h.work $h.server_bin $url $name $ctx.layer $ctx.own $ctx.view | ignore
-      {name: $name, pod: $p.item.0, ws: ($h.work | path join $"ws-($name)")}
+      {name: $name, pod: $p.item.0, port: $p.item.1, ws: ($h.work | path join $"ws-($name)")}
     }
     let offset = vm-clock-offset
     let placement = cnpg-pods | each {|p| $"($p.metadata.name)@($p.spec.nodeName)" } | str join ", "

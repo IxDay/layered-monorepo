@@ -80,9 +80,11 @@ spec:
         name: jj-server-pg-app
   storage:
     size: 1Gi
+  # A 512Mi limit gave OOM kills of PostgreSQL in the drills (docs/s3.md
+  # §9, "Three instances, node loss, backups and PITR").
   resources:
     requests:
       cpu: 50m
-      memory: 256Mi
-    limits:
       memory: 512Mi
+    limits:
+      memory: 1Gi
