@@ -419,6 +419,22 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     instances, one op head. Recommended `JJ_LAYER_SERVER_RETRY_SECS` for
     production clients with this setup: 130 s (1.5 times the longest
     failover); a drill run with 130 s had no failed read.
+    The last kind tests are done (2026-12-31, `docs/s3.md` §9, "Three
+    instances, node loss, backups and PITR"), on kind with 3 worker
+    nodes: 3 instances, `ANY 1`, `dataDurability: required`, failover
+    quorum. Recovery: switchover 6.7-8.2 s, kill 24.1-24.5 s, partition
+    59.5-84.8 s, loss of the node of the primary (`docker kill`) 72.4-80.7 s;
+    one standby cut off: no failed write; both standbys cut off: writes
+    stop (reads go on) and one write fails with `DeadlineExceeded` while
+    its commit stays on the primary only. 0 lost writes, the same rows on
+    all instances. Backups with the Barman Cloud Plugin to their own
+    bucket with their own keys: a restore to a time T into a new cluster
+    equals the recorded state at T (all rows, refs and trees through
+    jj-server), and a restore to the end of the archive has the later
+    writes. A physical restore keeps the `system_identifier`, so
+    clients must do a full index sync after it. The retry budget stays
+    130 s. The production checklist (instances, durability, backup
+    schedule, retention, PITR runbook, alerts) is in `docs/s3.md` §10.
     Production itself still waits for users.
     The plan for then is `docs/s3.md` §10: a dedicated cloud-managed
     PostgreSQL, or a Kubernetes PostgreSQL operator, with PITR,
