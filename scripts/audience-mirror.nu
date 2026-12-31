@@ -47,8 +47,9 @@
 #                 its mtime the last push to the topic or an approval
 #                 (`review gc`); `ci.tsv` (CI runs: trusted at merge, audience
 #                 on topic pushes), `ci-run.log` (output of background runs)
-#                 and `ci-notify.tsv` (errors in hidden layers, spec §8
-#                 rule 10)
+#                 and `ci-notify.tsv` (errors in hidden layers and the full
+#                 text of redacted errors, spec §8 rules 10 and 12; never
+#                 served: it names hidden layers)
 #
 # Tools on PATH: git, josh-filter (mise), layer (`mise run release`).
 
@@ -1400,7 +1401,9 @@ def ms-since [t0: datetime] { ((date now) - $t0) / 1ms | math round }
 # Trusted CI on the upstream candidate (§10): `layer hook ci` in the
 # builder with the author's identity. Errors that the candidate adds in a
 # layer that the audience cannot read do not fail it; they go to
-# `review/ci-notify.tsv` (spec §8 rule 10). Each run adds a `merge` line
+# `review/ci-notify.tsv` (spec §8 rule 10). An error that the output
+# shows redacted fails it, and its full text goes to the same file (kind
+# `refused`, rule 12). Each run adds a `merge` line
 # to `review/ci.tsv`. The output drops the commit column: it holds
 # upstream commit IDs. Returns the refusal messages.
 def review-ci [state: path, a: record, topic: string, author: string, up: string, cand: string] {

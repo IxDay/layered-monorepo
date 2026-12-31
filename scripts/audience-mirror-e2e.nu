@@ -3,7 +3,7 @@
 # loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
 # killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
 # (GC1), a public push that breaks only a hidden layer (N1), review
-# topics with approvals, merges, policy, topic CI and gc (RV1-RV18,
+# topics with approvals, merges, policy, topic CI and gc (RV1-RV18, RV9b,
 # docs/secret-layers.md §10), revocation (A1-A2) and a throughput run
 # (T1, `--bench`). Tools: `mise install` (josh-filter), `cargo build
 # --release` (layer, example git-http).
@@ -862,6 +862,28 @@ def review-cases [work: path, base: string, mono: path, state: path, pub: path, 
   print $"  refused by CI: ($refused); nothing pushed: ($same); CI: ($ci); alice deletes the topic: exit ($d.exit_code), refs and record gone: ($cleaned)"
   let ok = $r.exit_code == 0 and $a9.exit_code == 0 and $refused and $same and ($ci starts-with fail) and $d.exit_code == 0 and $cleaned
   $results = $results | append {id: "RV9 merge, CI fails", result: (verdict $ok)}
+
+  title "RV9b carol's core topic includes the hidden vault layer: trusted CI fails redacted, the full text goes to ci-notify.tsv"
+  let t9b = "refs/review/layer/core/main/r9b"
+  let notify_file = $state | path join review ci-notify.tsv
+  let ci_before = if ($notify_file | path exists) { open --raw $notify_file | lines | length } else { 0 }
+  cd $cc
+  ^git pull -q --ff-only
+  open --raw core/LAYER.toml | str replace 'include  = []' 'include  = ["vault"]' | save --force core/LAYER.toml
+  let r = push $t9b "core: r9b includes vault"
+  let a9b = approve $dd $dave $t9b dave
+  let up = git-out -C $mono rev-parse main
+  let m = merge-topic $cc $"http://carol:x@($base)/public.git" $t9b
+  let rec = if ($notify_file | path exists) { open --raw $notify_file | lines | skip $ci_before } else { [] }
+  let full = $rec | where ($it starts-with "refused\t") | each { split row "\t" }
+  let failed = $m.exit_code != 0 and ($m.stderr =~ "trusted CI failed") and ($m.stderr =~ "E11") and not ($m.stderr =~ 'vault')
+  let same = (git-out -C $mono rev-parse main) == $up
+  let logged = ($full | length) == 1 and ($full | all {|f| $f.4 == E11 and $f.5 == core and ($f.8 =~ 'vault') and ($f | get -o 9) == vault })
+  let d = ^git push origin $":($t9b)" | complete
+  ^git reset -q --hard origin/layer/core/main
+  print $"  refused by CI, redacted: ($failed); nothing pushed: ($same); CI: (last-ci $state); new CI notify lines: ($rec | length), refused: ($full | length), full text: ($logged); topic deleted: exit ($d.exit_code)"
+  let ok = $r.exit_code == 0 and $a9b.exit_code == 0 and $failed and $same and ((last-ci $state) starts-with fail) and $logged and $d.exit_code == 0
+  $results = $results | append {id: "RV9b merge, CI fails redacted, refused record", result: (verdict $ok)}
 
   title "RV10 carol's core topic breaks only the hidden vault layer: bob cannot see it, CI passes, vault owners get a record"
   let vault_id = {LAYER_READERS: "@vault-team", LAYER_OWNERS: "@vault-team"}
