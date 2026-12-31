@@ -9,9 +9,10 @@
 # SQLite mode; jj-server has all stores in one binary). `kind load` puts it
 # on the node, so imagePullPolicy is Never.
 # Needs the cluster of scripts/s3-env.nu (SeaweedFS, bucket layered-test),
-# and the Secrets jj-server-auth (key `tokens`, docs/s3.md §8) and
-# jj-server-postgres (key `url`). `scripts/jj-server-env.nu deploy --mode
-# postgres` generates both at deploy time. This file has no credential.
+# the Secrets jj-server-auth (key `tokens`, docs/s3.md §8) and
+# jj-server-postgres (key `url`), and the ConfigMap jj-server-pg-ca.
+# `scripts/jj-server-env.nu deploy --mode postgres` generates them at
+# deploy time. This file has no credential.
 #
 # Auth (docs/s3.md §8, "TokenReview and TLS"): Kubernetes TokenReview with
 # the private audience `jj-server` and an allowlist of one ServiceAccount
@@ -159,6 +160,12 @@ spec:
             # 3 pods during a rollout use at most 60.
             - name: POSTGRES_MAX_CONNS
               value: "20"
+            # TLS to PostgreSQL: the URL has sslmode=verify-full. This test
+            # CA (from `deploy`, ConfigMap jj-server-pg-ca) must sign the
+            # server certificate, and the certificate must name the host
+            # of the URL.
+            - name: POSTGRES_CA_CERT
+              value: /etc/jj-server/pg-ca/ca.crt
             # Each start applies the schema if it is missing, under an
             # advisory lock, so replicas can start at the same time.
             - name: POSTGRES_AUTO_MIGRATE
@@ -220,7 +227,16 @@ spec:
             - name: auth
               mountPath: /etc/jj-server/auth
               readOnly: true
+            - name: pg-ca
+              mountPath: /etc/jj-server/pg-ca
+              readOnly: true
       volumes:
+        # `scripts/jj-server-env.nu deploy` creates this ConfigMap: the
+        # test CA (ca.crt) and an unrelated CA for a refusal test
+        # (wrong-ca.crt). No keys.
+        - name: pg-ca
+          configMap:
+            name: jj-server-pg-ca
         - name: tmp
           emptyDir:
             sizeLimit: 1Gi
