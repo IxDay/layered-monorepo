@@ -1022,7 +1022,7 @@ def "main undeploy" [
   --rmi # Also remove the server and client images from Docker
 ] {
   need-cluster
-  kc delete namespace $SANDBOX_NS $NS --ignore-not-found --wait --timeout 120s
+  kc delete namespace $SANDBOX_NS $NS --ignore-not-found --wait --timeout 600s
   kc delete clusterrolebinding,clusterrole jj-server-tokenreview --ignore-not-found
   if $rmi {
     for i in [$IMAGE $CLIENT_IMAGE] {
@@ -2440,6 +2440,19 @@ def loadavg [] {
   ^sysctl -n vm.loadavg | str replace --all --regex '[{}]' '' | str trim | split row " " | first | into float
 }
 
+# On a shared machine: wait until the 1-minute load is under `max` (env
+# DRILL_MAX_LOAD, default 12), polled each 60 s, so that the timings of an
+# event do not measure the load of other work.
+def wait-load [] {
+  let max = $env.DRILL_MAX_LOAD? | default "12" | into float
+  mut l = loadavg
+  while $l >= $max {
+    print $"load ($l) >= ($max): wait 60 s"
+    sleep 60sec
+    $l = loadavg
+  }
+}
+
 # Seconds that the kind node clock is ahead of the host clock. Pod and
 # kubelet timestamps come from the node clock (all nodes share the clock
 # of the Docker VM).
@@ -2607,6 +2620,7 @@ def cnpg-event [how: string, n: int, lanes: list<record>, work: path, hold: int]
     _ => []
   }
   let cuts = $victims | each {|p| pod-netns $p }
+  wait-load
   let cancels0 = if $how in [standby standbys] { syncrep-cancels $old } else { 0 }
   let load = loadavg
   let t0 = now-secs
@@ -3007,6 +3021,7 @@ def pitr-test [ctx: record] {
   let archive_secs = secs-since $t5
   let size = backup-size $server
   # 6. Restore to T.
+  wait-load
   let restore_t = restore-cluster pg-pitr $t
   let pod_t = cnpg-pods pg-pitr | get 0.metadata.name
   let got_t = pg-digest --pod $pod_t | where table != drill_canary
@@ -3049,6 +3064,7 @@ def pitr-test [ctx: record] {
   kc -n $NS delete pod jj-server-pitr --ignore-not-found --wait=false | ignore
   kc -n $NS delete $"clusters.postgresql.cnpg.io/pg-pitr" --wait=true --timeout=120s | ignore
   # 8. Control: restore to the end of the archive: set B must be there.
+  wait-load
   let restore_end = restore-cluster pg-latest null
   let pod_e = cnpg-pods pg-latest | get 0.metadata.name
   let got_e = pg-digest --pod $pod_e | where table != drill_canary
