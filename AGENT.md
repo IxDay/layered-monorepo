@@ -16,7 +16,16 @@ the goal and `spec/layers.md` for the layer model first.
 - Cargo tools build from source with their own `Cargo.lock`
   (`cargo.binstall = false`, `locked = true`).
 - Run project commands through mise tasks (`mise tasks` lists them):
-  `mise run test`, `mise run lint`, `mise run ci`. CI runs `mise run ci`.
+  `mise run test`, `mise run lint`, `mise run ci`.
+- CI (`.github/workflows/ci.yml`) has three parallel jobs, each one mise
+  task. `test` runs `mise run ci` (root workspace, script tests).
+  `server` runs `mise run ci-server` (fmt, clippy and tests of `crates/jj-layer-server`,
+  its own workspace). `e2e` runs `mise run audience-mirror-e2e` (all
+  groups but the forge group F; josh-filter from mise). `mise run ci-all`
+  runs all three locally. Each job installs only its own tools
+  (`MISE_TASK_RUN_AUTO_INSTALL=false`). Only main saves the caches of
+  `server` and `e2e`. The e2e mise cache key hashes `mise.lock`, so a task
+  edit in `mise.toml` does not rebuild josh-filter.
 
 ## Scripts: nushell
 

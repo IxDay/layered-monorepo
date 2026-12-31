@@ -783,7 +783,9 @@ view update and the check-out path.
 |---|---|---|
 | `test` | All tests, one process per test binary. | `mise run test -- --filter cli` |
 | `lint` | `cargo fmt --check` and clippy. | `mise run lint` |
-| `ci` | `lint` and `test`: what CI runs. | `mise run ci` |
+| `ci` | `lint`, `test` and `test-scripts`: the CI job `test`. | `mise run ci` |
+| `ci-server` | fmt, clippy and tests of `crates/jj-layer-server`: the CI job `server`. | `mise run ci-server` |
+| `ci-all` | `ci`, `ci-server` and `audience-mirror-e2e`: all CI jobs. | `mise run ci-all` |
 | `verify-branches` | Lint and test branches in parallel worktrees. | `mise run verify-branches -- feat/a feat/b --jobs 2` |
 | `fixture` | Build the small fixture repo. | `mise run fixture` |
 | `gen-large` | Generate a large repo. | `mise run gen-large -- .work.noindex/r100k --files 100000 --layers 50` |
@@ -799,7 +801,7 @@ view update and the check-out path.
 | `josh-scale` | Josh timings on a large repo. | `mise run josh-scale -- <repo> <layer>` |
 | `josh-proxy-e2e` | josh-proxy clone and push, with the pre-receive hook. | `mise run josh-proxy-e2e` |
 | `josh-proxy-repro` | josh-proxy pack-limit repro. | `mise run josh-proxy-repro` |
-| `audience-mirror-e2e` | Mirror per audience, end to end. | `mise run audience-mirror-e2e` |
+| `audience-mirror-e2e` | Mirror per audience, end to end: the CI job `e2e` (no group F). | `mise run audience-mirror-e2e` |
 | `audience-mirror-forge-e2e` | Forge mode with Forgejo (group F, macOS). Builds Forgejo once. Not in `ci`. | `mise run audience-mirror-forge-e2e` |
 | `audience-mirror-scale` | Mirror refresh timings. | `mise run audience-mirror-scale -- --files 100000 --layers 50` |
 | `jj-server-spike` | jj-layer on a local jj-server. | `mise run jj-server-spike -- --server-bin <dir>` |

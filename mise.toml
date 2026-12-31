@@ -44,8 +44,21 @@ description = "Lint and test branches in parallel, each in its own worktree: <br
 run = "nu scripts/verify-branches.nu"
 
 [tasks.ci]
-description = "Everything CI runs"
+description = "Lint, tests of the root workspace and script tests: the CI job test"
 depends = ["lint", "test", "test-scripts"]
+
+# crates/jj-layer-server is its own workspace with its own Cargo.lock.
+[tasks.ci-server]
+description = "Format, lints and tests of crates/jj-layer-server: the CI job server"
+run = [
+  "cargo fmt --manifest-path crates/jj-layer-server/Cargo.toml --check",
+  "cargo clippy --locked --manifest-path crates/jj-layer-server/Cargo.toml --all-targets -- -D warnings",
+  "cargo test --locked --manifest-path crates/jj-layer-server/Cargo.toml",
+]
+
+[tasks.ci-all]
+description = "All three CI jobs in one run: ci, ci-server and audience-mirror-e2e"
+depends = ["ci", "ci-server", "audience-mirror-e2e"]
 
 [tasks.fixture]
 description = "Build the small fixture repo in .work.noindex/fixture"
@@ -93,9 +106,8 @@ depends = ["release"]
 run = "nu scripts/josh-proxy-e2e.nu"
 
 [tasks.audience-mirror-e2e]
-description = "Mirror per audience, cases G1'-G6', C, K, B, GC, N, RV, A, T (docs/secret-layers.md §8, §10): [work] [--port N] [--loop N] [--only G,L,C,K,B,GC,N,R,A,F] [--bench N]; group F: audience-mirror-forge-e2e"
-depends = ["release"]
-run = "nu scripts/audience-mirror-e2e.nu"
+description = "Mirror per audience, cases G1'-G6', C, K, B, GC, N, RV, A, T (docs/secret-layers.md §8, §10): [work] [--port N] [--loop N] [--only G,L,C,K,B,GC,N,R,A,F] [--bench N]; group F: audience-mirror-forge-e2e; the CI job e2e"
+run = "cargo build --release --locked --bin layer --example git-http && nu scripts/audience-mirror-e2e.nu"
 
 [tasks.audience-mirror-forge-e2e]
 description = "Forge mode with Forgejo (macOS, sandbox-exec), cases FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1 (docs/review-forge.md); builds Forgejo once; not in ci"

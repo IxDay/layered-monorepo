@@ -8,9 +8,20 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# `mise run` installs every missing tool of mise.toml first. Each job
+# installs only its own tools in the mise-action step, so skip that.
+env:
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # actions/checkout v7.0.1; bump the tag and the SHA together.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -21,8 +32,45 @@ jobs:
           install_args: rust nushell
       # Swatinem/rust-cache v2.9.3; bump the tag and the SHA together.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      # `mise run` installs every missing tool of mise.toml first. CI needs
-      # only rust and nushell, so skip the josh and watchman installs.
       - run: mise run ci
-        env:
-          MISE_TASK_RUN_AUTO_INSTALL: "false"
+
+  # crates/jj-layer-server: its own workspace, Cargo.lock and cache.
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1; bump the tag and the SHA together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # jdx/mise-action v5.6.0; bump the tag and the SHA together.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          install_args: rust
+      # Swatinem/rust-cache v2.9.3; bump the tag and the SHA together.
+      # Only main saves: pull request entries would push main's out of the
+      # 10 GB repo cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: crates/jj-layer-server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: mise run ci-server
+
+  # Audience mirror e2e, all groups but the forge group F.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # actions/checkout v7.0.1; bump the tag and the SHA together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # jdx/mise-action v5.6.0; bump the tag and the SHA together.
+      # josh-filter builds from source (minutes). The key hashes mise.lock,
+      # not mise.toml, so a task edit keeps the cached build.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          install_args: rust nushell cargo:https://github.com/josh-project/josh.git
+          cache_key: "mise-v1-{{platform}}-{{install_args_hash}}-p{{cache_period}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      # Swatinem/rust-cache v2.9.3; bump the tag and the SHA together.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: mise run audience-mirror-e2e
