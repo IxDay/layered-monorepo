@@ -4006,3 +4006,181 @@ fn pre_receive_warns_only_readers_of_the_secret_layer() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stderr(&out).contains("W2"), "{}", stderr(&out));
 }
+
+/// The whole stderr of a push, with the remote URL as `MONO`: the bytes
+/// that the pusher sees.
+fn pusher_sees(work: &Path, out: &Output) -> String {
+    let url = stdout(&git(work, &["remote", "get-url", "origin"]));
+    stderr(out).replace(url.trim(), "MONO")
+}
+
+/// One line of hook output, as the pusher sees it.
+fn remote(line: &str) -> String {
+    format!("remote: {line}        \n")
+}
+
+/// The end of the output of a push that the hook refused.
+fn refused_tail(n: usize, update: &str) -> String {
+    format!(
+        "{}To MONO\n ! [remote rejected] {update} (pre-receive hook declined)\n\
+         error: failed to push some refs to 'MONO'\n",
+        remote(&format!("layer: push refused: {n} errors (spec §8)"))
+    )
+}
+
+const E12_LINE: &str = "E12\t\t\tpush changes a layer the pusher may not read";
+
+/// Commit `vault/LAYER.toml` without its readers: E10 and E12.
+fn open_vault(work: &Path) -> String {
+    let toml = fs::read_to_string(work.join("vault/LAYER.toml")).unwrap();
+    fs::write(work.join("vault/LAYER.toml"), toml.replace("readers", "#")).unwrap();
+    assert!(
+        git(work, &["commit", "-qam", "open vault"])
+            .status
+            .success()
+    );
+    rev(work, "HEAD")
+}
+
+#[test]
+fn parity_redacted_e10_and_e12_output_is_unchanged() {
+    for readers in [None, Some(""), Some("@platform-team")] {
+        let (_tmp, _mono, work) = server();
+        let c = open_vault(&work);
+        let out = push_reader(&work, "HEAD:main", "@platform-team", readers);
+        assert!(!out.status.success());
+        let want = format!(
+            "{}{}{}",
+            remote("E10\t\t\terror in a hidden layer; in refs/heads/main"),
+            remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &c[..12])),
+            refused_tail(2, "HEAD -> main")
+        );
+        assert_eq!(pusher_sees(&work, &out), want, "{readers:?}");
+    }
+}
+
+/// Commit a change to `vault/keys.txt` and `platform/server.txt`.
+fn edit_vault_and_platform(work: &Path) -> String {
+    fs::write(work.join("vault/keys.txt"), "leaked\n").unwrap();
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    assert!(git(work, &["add", "-A"]).status.success());
+    assert!(git(work, &["commit", "-qm", "edit"]).status.success());
+    rev(work, "HEAD")
+}
+
+#[test]
+fn parity_hidden_change_output_is_unchanged_for_restricted_and_reader() {
+    for readers in [None, Some(""), Some("@platform-team")] {
+        let (_tmp, _mono, work) = server();
+        let c = edit_vault_and_platform(&work);
+        let out = push_reader(&work, "HEAD:main", "@platform-team", readers);
+        assert!(!out.status.success());
+        let want = format!(
+            "{}{}",
+            remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &c[..12])),
+            refused_tail(1, "HEAD -> main")
+        );
+        assert_eq!(pusher_sees(&work, &out), want, "{readers:?}");
+        // A reader of vault: accepted, with W2 only.
+        let out = push_reader(&work, "HEAD:main", "@platform-team", Some("@vault-team"));
+        assert!(out.status.success());
+        let want = remote(&format!(
+            "W2\t\t\tCommit {} in refs/heads/main changes a secret layer and a public \
+             layer. All readers of the public layer can read the message, the author and the \
+             date of this commit.",
+            &c[..12]
+        ));
+        assert_eq!(pusher_sees(&work, &out), want);
+    }
+}
+
+#[test]
+fn parity_merge_and_force_push_output_is_unchanged() {
+    let (_tmp, _mono, work) = server();
+    let (main, b) = hidden_fork(&work);
+    let tree = rev(&work, "b^{tree}");
+    let m = merge_commit(&work, &tree, &[&main, &b]);
+    let out = push_reader(&work, &format!("{m}:main"), "", None);
+    let want = format!(
+        "{}{}",
+        remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &m[..12])),
+        refused_tail(1, &format!("{m} -> main"))
+    );
+    assert_eq!(pusher_sees(&work, &out), want);
+    // No new commit: main~1 is on the server.
+    let out = push_reader(&work, &format!("+{main}~1:main"), "", None);
+    let want = format!(
+        "{}{}",
+        remote(&format!(
+            "{E12_LINE}\t(net change of refs/heads/main, not a fast-forward)"
+        )),
+        refused_tail(1, &format!("{main}~1 -> main"))
+    );
+    assert_eq!(pusher_sees(&work, &out), want);
+}
+
+/// Make the root layer secret (pushed by a reader of all), then commit
+/// the delete of `core/legacy.txt`. Returns the commit.
+fn secret_root_drop_legacy(work: &Path) -> String {
+    fs::write(
+        work.join("LAYER.toml"),
+        "owners = [\"@root-team\"]\nreaders = [\"@root-team\"]\n",
+    )
+    .unwrap();
+    assert!(git(work, &["add", "-A"]).status.success());
+    assert!(git(work, &["commit", "-qm", "root"]).status.success());
+    let all = Some("@root-team @vault-team");
+    assert!(
+        push_reader(work, "HEAD:main", "@root-team", all)
+            .status
+            .success()
+    );
+    assert!(git(work, &["rm", "-q", "core/legacy.txt"]).status.success());
+    assert!(
+        git(work, &["commit", "-qm", "drop legacy"])
+            .status
+            .success()
+    );
+    rev(work, "HEAD")
+}
+
+/// Commit an include of vault in core: E11 in core (its text names
+/// vault) and an include cycle (E8 in core).
+fn core_includes_vault(work: &Path) -> String {
+    let toml = fs::read_to_string(work.join("core/LAYER.toml")).unwrap();
+    let cyc = toml.replace("include  = []", "include  = [\"vault\"]");
+    assert_ne!(cyc, toml);
+    fs::write(work.join("core/LAYER.toml"), cyc).unwrap();
+    assert!(git(work, &["commit", "-qam", "cycle"]).status.success());
+    rev(work, "HEAD")
+}
+
+#[test]
+fn parity_secret_root_and_include_cycle_output_is_unchanged() {
+    let (_tmp, _mono, work) = server();
+    let c = secret_root_drop_legacy(&work);
+    let out = push_reader(&work, "HEAD:main", "", Some("@vault-team"));
+    let want = format!(
+        "{}{}",
+        remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &c[..12])),
+        refused_tail(1, "HEAD -> main")
+    );
+    assert_eq!(pusher_sees(&work, &out), want);
+
+    let (_tmp, _mono, work) = server();
+    let c = core_includes_vault(&work);
+    let out = push_reader(&work, "HEAD:main", "@core-team", None);
+    let want = format!(
+        "{}{}{}",
+        remote(&format!(
+            "E11\t\t\terror in a hidden layer\t({} in refs/heads/main)",
+            &c[..12]
+        )),
+        remote(&format!(
+            "E8\tcore\tcore/LAYER.toml\tinclude cycle\t({} in refs/heads/main)",
+            &c[..12]
+        )),
+        refused_tail(2, "HEAD -> main")
+    );
+    assert_eq!(pusher_sees(&work, &out), want);
+}
