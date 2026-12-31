@@ -35,13 +35,17 @@ run = [
 description = "Run all tests: one process per test binary, in parallel [--filter NAME]"
 run = "nu scripts/test.nu"
 
+[tasks.test-scripts]
+description = "Tests of nushell script helpers that need no cluster (scripts/pg-url-test.nu)"
+run = "nu scripts/pg-url-test.nu"
+
 [tasks.verify-branches]
 description = "Lint and test branches in parallel, each in its own worktree: <branch>... [--jobs N]"
 run = "nu scripts/verify-branches.nu"
 
 [tasks.ci]
 description = "Everything CI runs"
-depends = ["lint", "test"]
+depends = ["lint", "test", "test-scripts"]
 
 [tasks.fixture]
 description = "Build the small fixture repo in .work.noindex/fixture"
@@ -152,7 +156,7 @@ description = "Build the jj-server + Litestream image in Docker (docs/s3.md §7,
 run = "nu scripts/jj-server-env.nu build"
 
 [tasks.jj-server-deploy]
-description = "Deploy jj-server into the S3 kind cluster; builds the image if missing: [--mode postgres|sqlite] [--pg single|cnpg] [--pg-params P] (docs/s3.md §7, §9)"
+description = "Deploy jj-server into the S3 kind cluster; builds the image if missing: [--mode postgres|sqlite] [--pg single|cnpg] [--pg-params P] [--pg-no-tuning] (docs/s3.md §7, §9)"
 run = "nu scripts/jj-server-env.nu deploy"
 
 [tasks.jj-server-test]

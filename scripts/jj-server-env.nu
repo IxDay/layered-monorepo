@@ -49,10 +49,13 @@
 # pg-rw with the CA of the operator. `test-failover` fails the primary
 # (kill, partition, switchover, node loss) or cuts off standbys while a
 # client reads and writes, and with --pitr restores new clusters from the
-# bucket. `deploy --pg-params` adds connection parameters to the URL (both
-# backends), for example connect_timeout=5.
+# bucket. Each URL has target_session_attrs=read-write and the tested
+# timing parameters (scripts/pg-url.nu); `deploy --pg-params` overrides
+# timing keys and `--pg-no-tuning` drops them (both backends). The script
+# refuses a URL that it writes or reads without target_session_attrs.
 
 use jj-server-spike.nu [own-files biggest branch jj view-tree steps s3-keys s3-check new-client db-digest txid]
+use pg-url.nu [check-pg-url pg-query PG_READ_WRITE]
 
 const CLUSTER = "layered-s3"
 const IMAGE = "layered-jj-server:44ce9be"
@@ -172,11 +175,11 @@ def apply-pg-secret [host_port: string = $PG_URL_HOST] {
   } | to yaml | kc apply -f - | ignore
 }
 
-# The extra URL parameters of `deploy --pg-params` (a file, so that the
-# test pods of test-pg get the same URL). Empty: none.
+# The URL parameters of the last `deploy` (a file, so that the test pods
+# of test-pg get the same URL; no password in it). No file: the defaults.
 def pg-params-file [] { s3-state | path join jj-server-pg-params }
 def pg-params [] {
-  if (pg-params-file | path exists) { open --raw (pg-params-file) | str trim } else { "" }
+  if (pg-params-file | path exists) { open --raw (pg-params-file) | str trim } else { pg-query "" false }
 }
 
 def pg-password [] {
@@ -185,10 +188,20 @@ def pg-password [] {
 }
 
 # The connection URL for jj-server, with the password. Never printed.
+# Refused without target_session_attrs=read-write (a parameter file of an
+# older script has none).
 def pg-url [host_port: string] {
-  let extra = pg-params
-  let tail = if $extra == "" { "" } else { $"&($extra)" }
-  $"postgres://jj:(pg-password)@($host_port)/jj?sslmode=verify-full($tail)"
+  let url = $"postgres://jj:(pg-password)@($host_port)/jj?(pg-params)"
+  check-pg-url $url $"URL parameters in (pg-params-file) \(run `mise run jj-server-deploy` again\)"
+  $url
+}
+
+# Refuse to test a cluster whose Secret jj-server-postgres has a URL that
+# can reach a standby (a deploy of an older script). The test pods copy
+# that URL. The URL stays in memory.
+def check-deployed-pg-url [] {
+  let url = kc -n $NS get secret jj-server-postgres -o "jsonpath={.data.url}" | decode base64 | decode
+  check-pg-url $url "Secret jj-server-postgres (run `mise run jj-server-deploy` again)"
 }
 
 # The TLS files of PostgreSQL: the Secret postgres-tls (server certificate
@@ -946,11 +959,14 @@ def "main build" [
 def "main deploy" [
   --mode: string = "postgres" # postgres (Deployment, 2 replicas, docs/s3.md §9) or sqlite (StatefulSet, Litestream, §7)
   --pg: string = "single" # postgres mode: single (one PostgreSQL pod) or cnpg (CNPG operator, 3 instances, backups to S3)
-  --pg-params: string = "" # postgres mode: extra URL parameters, for example "connect_timeout=5&keepalives_idle=5"
+  --pg-params: string = "" # postgres mode: URL parameters that override the timing defaults, for example "connect_timeout=10"
+  --pg-no-tuning # postgres mode: no timing defaults (a control run); target_session_attrs=read-write stays
   --jobs: int = 2 # CARGO_BUILD_JOBS if the image is built
 ] {
   if $mode not-in [postgres sqlite] { error make {msg: $"--mode ($mode): use postgres or sqlite"} }
   if $pg not-in [single cnpg] { error make {msg: $"--pg ($pg): use single or cnpg"} }
+  # Check the URL parameters before any change.
+  let query = if $mode == postgres { pg-query $pg_params $pg_no_tuning } else { "" }
   need-cluster
   let other = deployed-mode
   if $other != null and $other != $mode {
@@ -962,7 +978,7 @@ def "main deploy" [
   let t1 = now-secs
   apply-auth-secret
   if $mode == postgres {
-    if $pg_params == "" { rm --force (pg-params-file) } else { $pg_params | save --force (pg-params-file) }
+    $query | save --force (pg-params-file)
     apply-pg-tls
     if $pg == cnpg {
       cnpg-install
@@ -1158,6 +1174,7 @@ def "main test" [
     if (which litestream | is-empty) { error make {msg: "litestream not found: run through mise (mise.toml)"} }
   } else {
     if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
+    check-deployed-pg-url
     if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready \(with `deploy --pg cnpg`, run test-failover\)"} }
   }
   let h = host-env $server_bin $client_bin $bin $work $verify
@@ -1762,6 +1779,7 @@ def "main test-auth" [
   need-cluster
   if (deployed-mode) != postgres { error make {msg: "test-auth needs jj-server in postgres mode: run `mise run jj-server-deploy`"} }
   if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
+  check-deployed-pg-url
   if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready \(with `deploy --pg cnpg`, run test-failover\)"} }
   let h = host-env $server_bin $client_bin $bin $work false
   let cleanup = {||
@@ -2262,6 +2280,7 @@ def "main test-pg" [
   need-cluster
   if (deployed-mode) != postgres { error make {msg: "test-pg needs jj-server in postgres mode: run `mise run jj-server-deploy`"} }
   if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
+  check-deployed-pg-url
   if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready \(with `deploy --pg cnpg`, run test-failover\)"} }
   let h = host-env $server_bin $client_bin $bin $work false
   let cleanup = {||
@@ -2720,10 +2739,18 @@ def cnpg-event [how: string, n: int, lanes: list<record>, work: path, hold: int]
   $r
 }
 
+# The libpq URL of the canary, with the password. Never printed.
+def canary-url [] {
+  let url = $"postgresql://jj:(pg-password)@($CNPG_URL_HOST)/jj?sslmode=verify-full&sslrootcert=/etc/canary/ca.crt&connect_timeout=2&application_name=canary&($PG_READ_WRITE)"
+  check-pg-url $url "canary URL"
+  $url
+}
+
 # Start the canary: a table, a Secret with a libpq URL (verify-full with the
-# CNPG CA, connect_timeout 2 s) and a pod with a psql loop. Each insert
-# opens a new connection through pg-rw; the log has one line per try:
-# `ack <id> <start> <end>` or `fail - <start> <end>` (node clock).
+# CNPG CA, connect_timeout 2 s, target_session_attrs=read-write) and a pod
+# with a psql loop. Each insert opens a new connection through pg-rw; the
+# log has one line per try: `ack <id> <start> <end>` or `fail - <start>
+# <end>` (node clock).
 def canary-start [] {
   "create table if not exists drill_canary (id bigserial primary key, at timestamptz not null default now()); alter table drill_canary owner to jj;" | psql | ignore
   {
@@ -2731,7 +2758,7 @@ def canary-start [] {
     kind: Secret
     metadata: {name: jj-server-pg-canary, namespace: $NS}
     type: Opaque
-    stringData: {url: $"postgresql://jj:(pg-password)@($CNPG_URL_HOST)/jj?sslmode=verify-full&sslrootcert=/etc/canary/ca.crt&connect_timeout=2&application_name=canary"}
+    stringData: {url: (canary-url)}
   } | to yaml | kc apply -f - | ignore
   let loop = r#'while true; do t=$(date +%s.%N); if id=$(psql "$CANARY_URL" -XAtq -c "insert into drill_canary default values returning id" 2>/dev/null); then echo "ack $id $t $(date +%s.%N)"; else echo "fail - $t $(date +%s.%N)"; fi; sleep 0.1; done'#
   {
@@ -3123,6 +3150,7 @@ def "main test-failover" [
   let bad = $events | where $it not-in $EVENTS
   if ($bad | is-not-empty) { error make {msg: $"--events ($bad): use ($EVENTS | str join ', ')"} }
   if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
+  check-deployed-pg-url
   for node in (kc get nodes -o name | lines | each { str replace "node/" "" }) {
     let r = ^docker exec $node sh -c "command -v nsenter && command -v iptables && command -v crictl" | complete
     if $r.exit_code != 0 { error make {msg: $"the drills need nsenter, iptables and crictl on ($node): ($r.stdout)"} }
