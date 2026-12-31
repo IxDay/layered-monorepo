@@ -1405,7 +1405,8 @@ lower than §8.7 because the load was lower.
 
 Status: decided 2026-12-30 by the project owner: build option (a2),
 review refs on the audience mirror (§10.6). It is built and tested
-(§10.7, e2e RV1-RV18). §10.1-§10.6 keep the proposal text
+(§10.7, e2e RV1-RV18). Option (a1), a forge web UI on top of it, is
+built too (§10.7, `docs/review-forge.md`, e2e group F). §10.1-§10.6 keep the proposal text
 as the record of the decision. It answers the open point of `PLAN.md`
 §5 question 3 and §8.6 item 6.
 
@@ -1764,22 +1765,44 @@ the gc (§10.5 rule 2). This covers a layer that leaves an allowlist
 | RV17 | `review gc --older-than 7` deletes an old topic with its approval and record, and an old record of no topic; a fresh topic stays; a second run deletes nothing; the other mirror keeps its topic. |
 | RV18 | A push to an old topic holds the mirror lock (test delay of 3 s) while `review gc` runs: gc waits for the lock, the push lands, and the topic stays with its record. `--older-than 0` then deletes every topic of the mirror. |
 
+**Forge mode, option (a1) (built 2026-12-31).** A forge (Forgejo
+17.0.5) serves one audience mirror as a web UI with pull requests. The
+spike (`docs/review-forge-spike.md`) gave a conditional go; the build of
+its conditions is `docs/review-forge.md`. Summary:
+
+- An AGit push (`git push origin
+  HEAD:refs/for/layer/<id>/<branch>/<topic>`) makes the pull request.
+  Reviews in the web UI are the approvals; only reviews at the pushed
+  head count.
+- A fast-forward merge in Forgejo runs the (a2) merge policy
+  (`merge-policy`, the same function as `review=merge`): owners per
+  changed layer, counts, trusted CI, then the push-back with the author's
+  identity and M1. A direct push or a web edit of a layer ref is a
+  push-back with the pusher's identity.
+- Two processes. The forge side (`forge hook`, a `#!/bin/sh` shim in the
+  forge repo, the Forgejo OS user) never opens the state. It sends each
+  push and merge as a request with a pack of the pushed objects through a
+  spool directory. The mirror service (`forge serve`, the mirror user)
+  runs one `forge handle` per request in a clean environment.
+- The inflight marker of a forge merge names the layer ref, so a refresh
+  between the upstream push and the forge's ref update leaves it.
+- Every upstream push of a push-back runs under `env -i` with an
+  allowlist: no inherited `core.hooksPath`, `GIT_CONFIG_*` or forge
+  variable can skip the upstream hook.
+- Users are keyed on the Forgejo user ID (`users.tsv` column
+  `forge_id`); a rename is refused.
+- Tests: `mise run audience-mirror-forge-e2e` (macOS; builds Forgejo
+  once), group F of the e2e: FG0-FG11, FG7b, FR1 (race, with a negative
+  control), FE1 (hostile env), FI1-FI2 (isolation: Forgejo and its hooks
+  run under `sandbox-exec` with the state denied). Not in `mise run ci`.
+- Production step: Forgejo and the mirror service as two OS users
+  (`docs/review-forge.md` §6).
+
 **Later (not built).**
 
 - The full trusted build and the tests of all layers on the candidate.
   Only `layer hook ci` runs today, on the topic and at the merge.
 - Comments stay out of band.
-- (a1): a web UI on the same refs. Spike done 2026-12-31
-  (`docs/review-forge-spike.md`): conditional go with Forgejo 17.0.5.
-  An AGit push (`refs/for/layer/<id>/<branch>/<topic>`) makes the pull
-  request. A fast-forward merge in Forgejo runs a glue hook that turns
-  the merge into an (a2) merge: owners per changed layer from the
-  reviews at the head, policy, trusted CI, push-back with the PR
-  author's identity, M1. Cases FG0-FG10 pass; the forge store has no
-  hidden object. Found: Forgejo's global `core.hooksPath` must not reach
-  the push-back, or the upstream hook does not run. Conditions before
-  production: a forge mode in `audience-mirror.nu`, a clean environment for the
-  push-back, and a Forgejo that cannot read `builder.git`.
 - A topic push that runs during the revocation of its layer can keep
   its ref until the next refresh of the branch. That refresh deletes it
   and runs the gc.

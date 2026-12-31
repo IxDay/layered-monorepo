@@ -323,13 +323,16 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
      history stay. Trusted CI (`layer hook ci`) runs on the
      reverse-filtered candidate before the upstream push; audience CI
      runs on each topic push in the background. `review gc` deletes old
-     topics from a timer. Left: a full trusted build, a web UI (a1).
-     The (a1) spike (2026-12-31, `docs/review-forge-spike.md`) gives a
-     conditional go: Forgejo shows topics as AGit pull requests, and
-     its merge runs the (a2) merge with the author's identity. The
-     conditions: a forge mode in `audience-mirror.nu`, a clean
-     environment for the push-back, and a Forgejo that cannot read the
-     builder.
+     topics from a timer. Left: a full trusted build.
+     Web UI (a1), built 2026-12-31 (`docs/review-forge.md`) after a
+     spike with a conditional go (`docs/review-forge-spike.md`):
+     Forgejo shows topics as AGit pull requests, and its merge runs the
+     (a2) merge policy with the author's identity. The forge mode of
+     `audience-mirror.nu` splits the forge side (no state access) from
+     the mirror service through a spool; the push-back runs in a clean
+     environment; users are keyed on the Forgejo ID. Tests: e2e group F
+     (`mise run audience-mirror-forge-e2e`). Production step: two OS
+     users.
 4. ~~Target scale~~ Decided 2026-12-28: like the 1M test repo, about
    1M files, views of about 400k files, a few agents. Reason: at this
    scale the current work is enough, so Phase 4 needs no VFS (stage 3

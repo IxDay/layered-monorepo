@@ -22,6 +22,12 @@
 #     refresh, delete.
 #   Each topic push starts audience CI on the topic tip in the background.
 #
+# Forge mode (option a1, docs/review-forge.md): a forge (Forgejo) serves
+# one audience mirror with pull requests. Its hooks (`forge hook`, forge
+# OS user, no state access) send each push and merge through a spool to
+# the mirror service (`forge serve` / `forge handle`, owns the state). A
+# merge runs the same policy as `review=merge` (`merge-policy`).
+#
 # State directory (trusted, never served), one per upstream:
 #   builder.git   copy of the mirrored upstream branches, the josh cache,
 #                 and `refs/filtered/<layer id>/heads/<branch>`
@@ -29,7 +35,10 @@
 #                 review?}]}; `review` is the review policy of that mirror
 #                 (`review-policy`, `review config`)
 #   users.tsv     columns `user owners`: the owner names (E10) of each
-#                 mirror user, as the host would map them
+#                 mirror user, as the host would map them; optional
+#                 `forge_id`: the forge user ID (forge mode)
+#   home/, gitconfig  HOME and global git config of the clean env
+#                 (`clean-env`) of the upstream push and the forge handler
 #   filtered/     one record per mirrored branch of its last filter runs
 #                 (`filter-rows`)
 #   locks/        symlink locks; a target records the holder (`with-lock`):
@@ -46,10 +55,10 @@
 #   review/       `<audience>/<topic ref>`: symlink to the topic creator,
 #                 its mtime the last push to the topic or an approval
 #                 (`review gc`); `ci.tsv` (CI runs: trusted at merge, audience
-#                 on topic pushes), `ci-run.log` (output of background runs)
-#                 and `ci-notify.tsv` (errors in hidden layers and the full
-#                 text of redacted errors, spec §8 rules 10 and 12; never
-#                 served: it names hidden layers)
+#                 on topic pushes), `forge.tsv` (forge merges), `ci-run.log`
+#                 (output of background runs) and `ci-notify.tsv` (errors in
+#                 hidden layers and the full text of redacted errors, spec §8
+#                 rules 10 and 12; never served: it names hidden layers)
 #
 # Tools on PATH: git, josh-filter (mise), layer (`mise run release`).
 
@@ -69,9 +78,53 @@ const REVIEW = "refs/review/"
 const APPROVALS = "refs/review-approvals/"
 const MERGE_OPTION = "review=merge"
 
-def builder [state: path] { $state | path join builder.git }
+# Path guard of the forge side (`forge hook`): it runs as the forge user,
+# which must never open the state (builder.git holds the whole monorepo).
+# Every accessor of a state path calls this.
+def guard-state [] {
+  if ($env.AUDIENCE_MIRROR_SIDE? | default "") == forge {
+    error make {msg: "forge side: refused to open a path of the mirror state"}
+  }
+}
 
-def config [state: path] { open ($state | path join config.nuon) }
+def builder [state: path] { guard-state; $state | path join builder.git }
+
+def config [state: path] { guard-state; open ($state | path join config.nuon) }
+
+# The environment of a git call that must not inherit any setting: the
+# upstream push (its receive-pack must run the upstream hook) and the forge
+# handler. HOME and the global config are files of the state; no system
+# config. `vars`: added variables.
+def clean-env [state: path, vars: record] {
+  guard-state
+  let home = $state | path join home
+  mkdir $home
+  let gc = $state | path join gitconfig
+  if not ($gc | path exists) { touch $gc }
+  let keep = $env | columns | where ($it starts-with AUDIENCE_MIRROR_) | each {|k| {k: $k, v: ($env | get $k | into string)} }
+  let path = if ($env.PATH | describe) =~ "^list" { $env.PATH | str join (char esep) } else { $env.PATH }
+  let base = {PATH: $path, HOME: $home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $gc}
+  $keep | reduce --fold $base {|it, acc| $acc | upsert $it.k $it.v } | merge $vars | transpose k v | each {|r| $"($r.k)=($r.v)" }
+}
+
+# Git in a mirror from the service side. The mirror may belong to a forge
+# user who controls its hooks and config, so no hook runs (`-c` beats the
+# repo config) and a mirror with alternates is refused (receive-pack would
+# run `core.alternateRefsCommand`, and gc could pack foreign objects).
+def --wrapped git-mirror [mirror: path, ...args] {
+  mirror-safe $mirror
+  ^git -C $mirror -c core.hooksPath=/dev/null ...$args
+}
+
+def mirror-safe [mirror: path] {
+  if ($mirror | path join objects info alternates | path exists) {
+    error make {msg: $"($mirror): the mirror has objects/info/alternates; refused"}
+  }
+}
+
+# `--receive-pack` of a push from the builder into a mirror: a local
+# transport drops the `-c` options of the client, so they go here.
+const MIRROR_RECEIVE_PACK = "--receive-pack=git -c core.hooksPath=/dev/null receive-pack"
 
 # Write config.nuon in one step. Call it with the lock `refresh` held.
 def save-config [state: path, cfg: record] {
@@ -141,7 +194,7 @@ def take-over [lock: path, holder: string, why: string] {
   rm -f $guard
 }
 
-def locks [state: path] { $state | path join locks }
+def locks [state: path] { guard-state; $state | path join locks }
 
 # Ref and file name part for a branch name (`/` is not allowed in a file
 # name; `release/1.0` and `release/1.0/x` must not clash as refs).
@@ -261,6 +314,7 @@ def request-refresh [state: path, branch?: string] {
 }
 
 def inflight-file [state: path, mirror: path, ref: string] {
+  guard-state
   $state | path join inflight ($"($mirror)\t($ref)" | hash sha256)
 }
 
@@ -568,7 +622,7 @@ def filter-rows [state: path, branch: string, rows: list] {
 
 # The layer refs of a mirror as {ref, oid}.
 def mirror-refs [mirror: path] {
-  ^git -C $mirror for-each-ref '--format=%(refname) %(objectname)' refs/heads/layer | lines | parse "{ref} {oid}"
+  git-mirror $mirror for-each-ref '--format=%(refname) %(objectname)' refs/heads/layer | lines | parse "{ref} {oid}"
 }
 
 # Refresh one mirrored branch: fetch it into the builder, filter it for
@@ -653,7 +707,7 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
   let push = $mine | each {|r| {src: $r.src, dst: $r.dst} } | append ($gone | each {|g| {src: "", dst: $g} }) | where {|r| $"($a.mirror)\t($r.dst)" not-in $busy }
   if ($push | is-not-empty) {
     let args = ($push | each {|r| do $lease $r.dst }) ++ ($push | each {|r| $"($r.src):($r.dst)" })
-    let p = with-env {LAYER_MIRROR_REFRESH: "1"} { ^git -C $b push --porcelain $a.mirror ...$args | complete }
+    let p = with-env {LAYER_MIRROR_REFRESH: "1"} { ^git -C $b push --porcelain $MIRROR_RECEIVE_PACK $a.mirror ...$args | complete }
     if $p.exit_code != 0 {
       # A rejected ref that a push changed since the read is a race that
       # this refresh loses on purpose; any other rejection is an error.
@@ -675,8 +729,8 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
   # gone ref of a branch that stays (a layer left the allowlist) does: its
   # objects must leave the store too.
   if $exists and (($gone | is-not-empty) or ($stale | is-not-empty)) {
-    ^git -C $a.mirror reflog expire --expire=now --all
-    ^git -C $a.mirror gc -q --prune=now
+    git-mirror $a.mirror reflog expire --expire=now --all
+    git-mirror $a.mirror gc -q --prune=now
   }
   $gone | where {|g| $"($a.mirror)\t($g)" in $busy } | length
 }
@@ -712,7 +766,7 @@ def refresh-all [state: path] {
     if ($orphans | is-empty) { continue }
     let args = ($orphans | each {|r| $"--force-with-lease=($r.ref):($r.oid)" }) ++ ($orphans | each {|r| $":($r.ref)" })
     let p = with-lock (mirror-lock $state $s.a.name) {
-      with-env {LAYER_MIRROR_REFRESH: "1"} { ^git -C (builder $state) push --porcelain $s.a.mirror ...$args | complete }
+      with-env {LAYER_MIRROR_REFRESH: "1"} { ^git -C (builder $state) push --porcelain $MIRROR_RECEIVE_PACK $s.a.mirror ...$args | complete }
     }
     if $p.exit_code != 0 { print -e $"mirror: refresh: delete of refs of no branch in ($s.a.name): ($p.stderr | str trim)" }
   }
@@ -726,6 +780,7 @@ def "main build" [
   --state: path # State directory, one per upstream, shared by its mirrors
   --out: path # The bare mirror repo
   --branches: string # Mirrored upstream branches, comma separated, `*` at the end (default: main,release/*)
+  --forge # The mirror is the repo of a forge (`forge hook`, `forge serve`); kept on a rebuild
 ] {
   if $readers == null or $upstream == null or $state == null or $out == null {
     error make {msg: "build needs --readers, --upstream, --state and --out"}
@@ -765,9 +820,11 @@ def "main build" [
   with-lock (refresh-lock $state) {
     let cfg = config $state
     let cfg = if $branches == null { $cfg } else { $cfg | upsert branches ($branches | split row "," | str trim | compact --empty) }
-    # A rebuild keeps the review policy of the mirror.
-    let old = $cfg.audiences | where name == $audience | get -o 0.review
-    let entry = {name: $audience, readers: $readers, mirror: $out} | merge (if $old == null { {} } else { {review: $old} })
+    # A rebuild keeps the review policy and the forge flag of the mirror.
+    let prev = $cfg.audiences | where name == $audience | get -o 0 | default {}
+    let old = $prev.review?
+    let fg = $forge or ($prev.forge? | default false)
+    let entry = {name: $audience, readers: $readers, mirror: $out} | merge (if $old == null { {} } else { {review: $old} }) | merge (if $fg { {forge: true} } else { {} })
     save-config $state ($cfg | update audiences ($cfg.audiences | where name != $audience | append $entry))
   }
   request-refresh $state
@@ -818,8 +875,12 @@ def "main gc" [
       let repos = $cfg.audiences | each {|a| {name: $a.name, dir: $a.mirror, prune: "now"} } | append {name: builder, dir: (builder $state), prune: "2.weeks.ago"}
       $repos | each {|r|
         let before = do $count $r.dir
-        if $r.prune == now { ^git -C $r.dir reflog expire --expire=now --all }
-        ^git -C $r.dir gc -q $"--prune=($r.prune)"
+        if $r.prune == now {
+          git-mirror $r.dir reflog expire --expire=now --all
+          git-mirror $r.dir gc -q --prune=now
+        } else {
+          ^git -C $r.dir gc -q $"--prune=($r.prune)"
+        }
         let after = do $count $r.dir
         {repo: $r.name, loose_before: $before.count, packed_before: $before.in-pack, loose_after: $after.count, packed_after: $after.in-pack}
       }
@@ -857,18 +918,7 @@ def "main mirror-post-receive" [state: path, audience?: string] {
   let mirror = $env.PWD
   hide-env --ignore-errors ...$QUARANTINE
   let cmds = $input | lines | where ($it | is-not-empty) | each { split row " " } | each {|p| {new: $p.1, ref: $p.2} }
-  let marked = $cmds | each {|c| {ref: $c.ref, branch: (inflight-branch $state $mirror $c.ref)} }
-  for c in $cmds { inflight-remove $state $mirror $c.ref }
-  let marked = $marked | where {|m| $m.branch != null or not (is-review $m.ref) }
-  if ($marked | is-not-empty) {
-    let known = if ($marked | any {|m| $m.branch == null }) { upstream-branches (config $state) } else { [] }
-    let bs = $marked | each {|m| if $m.branch != null { $m.branch } else { ref-branch $m.ref $known | default "" } }
-    if ($bs | any {|br| $br == "" }) {
-      request-refresh $state
-    } else {
-      for br in ($bs | uniq) { request-refresh $state $br }
-    }
-  }
+  post-receive-refresh $state $mirror $cmds
   let topics = $cmds | where ($it.ref | str starts-with $REVIEW)
   if ($topics | is-empty) { return }
   let a = if $audience == null { null } else { config $state | get audiences | where name == $audience | get -o 0 }
@@ -882,6 +932,23 @@ def "main mirror-post-receive" [state: path, audience?: string] {
   }
 }
 
+# The refresh part of a mirror post-receive, for the commands `cmds`
+# ({new, ref}) that receive-pack has set.
+def post-receive-refresh [state: path, mirror: path, cmds: list] {
+  let marked = $cmds | each {|c| {ref: $c.ref, branch: (inflight-branch $state $mirror $c.ref)} }
+  for c in $cmds { inflight-remove $state $mirror $c.ref }
+  let marked = $marked | where {|m| $m.branch != null or not (is-review $m.ref) }
+  if ($marked | is-not-empty) {
+    let known = if ($marked | any {|m| $m.branch == null }) { upstream-branches (config $state) } else { [] }
+    let bs = $marked | each {|m| if $m.branch != null { $m.branch } else { ref-branch $m.ref $known | default "" } }
+    if ($bs | any {|br| $br == "" }) {
+      request-refresh $state
+    } else {
+      for br in ($bs | uniq) { request-refresh $state $br }
+    }
+  }
+}
+
 # keepOnSamePatch (§10.5 rule 3): move each approval ({ref, oid, user}) of
 # an older tip whose patch-id equals the patch-id of the new tip to the
 # new tip. Returns the refs that moved.
@@ -890,7 +957,7 @@ def review-keep [mirror: path, topic: string, new: string, stale: list] {
   let want = topic-patch $mirror $lref $new
   if $want == null { return [] }
   $stale | where {|p| (topic-patch $mirror $lref $p.oid) == $want } | each {|p|
-    let u = ^git -C $mirror update-ref $p.ref $new $p.oid | complete
+    let u = git-mirror $mirror update-ref $p.ref $new $p.oid | complete
     if $u.exit_code != 0 { return null }
     print -e $"mirror: review: the approval of ($p.user) stays: same patch-id"
     $p.ref
@@ -921,29 +988,29 @@ def "main pre-receive" [state: path, audience: string] {
   let n = $env.GIT_PUSH_OPTION_COUNT? | default "0" | into int
   let opts = if $n == 0 { [] } else { 0..($n - 1) | each {|i| $env | get -o $"GIT_PUSH_OPTION_($i)" | default "" } }
   let cmds = $input | lines | where ($it | is-not-empty) | each { split row " " }
-  mut errors = []
-  mut refresh = []
-  mut claims = []
-  for p in $cmds {
-    let r = if (is-review $p.2) {
+  let rs = $cmds | each {|p|
+    if (is-review $p.2) {
       review-cmd $state $audience $mirror $user $quarantine $opts $p.0 $p.1 $p.2
     } else {
       push-back $state $audience $mirror $user $quarantine $p.0 $p.1 $p.2
     }
-    $errors = $errors ++ $r.errors
-    if $r.refresh { $refresh = $refresh | append $r.branch }
-    if ($r.claim? | is-not-empty) { $claims = $claims | append $r.claim }
   }
+  if not (receive-end $state $mirror ($cmds | each { get 2 }) $rs) { exit 1 }
+}
+
+# Print the refusals of the results `rs` of one push (refs `refs`). If there
+# is one, Git sets no ref and runs no post-receive: a ref of this push that
+# reached the upstream comes from the refresh of its branch, and a topic
+# that this push created does not exist (its creator record goes). Returns
+# whether the push is accepted.
+def receive-end [state: path, mirror: path, refs: list, rs: list] {
+  let errors = $rs | each { get errors } | flatten
   for e in $errors { print -e $"mirror: ($e)" }
-  if ($errors | is-not-empty) {
-    # Git sets no ref and runs no post-receive. A ref of this push that
-    # reached the upstream comes from the refresh of its branch. A topic
-    # that this push created does not exist: its creator record goes.
-    for c in $claims { rm -f $c }
-    for p in $cmds { inflight-remove $state $mirror $p.2 }
-    for br in ($refresh | uniq) { request-refresh $state $br }
-    exit 1
-  }
+  if ($errors | is-empty) { return true }
+  for c in ($rs | each { get -o claim } | compact) { rm -f $c }
+  for r in $refs { inflight-remove $state $mirror $r }
+  for br in ($rs | where refresh | each { get branch } | uniq) { request-refresh $state $br }
+  false
 }
 
 # With AUDIENCE_MIRROR_TIMING: print `timing: <label>: <stage> <ms> ms,
@@ -977,8 +1044,9 @@ def upstream-branches [cfg: record] {
 #
 # A review merge passes `--mark` (the topic ref: the ref that this push's
 # receive-pack sets, so the inflight marker and the post-receive refresh
-# go with it) and `--ci` (trusted CI on the upstream candidate).
-def push-back [state: path, audience: string, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string, --mark: string, --ci: closure] {
+# go with it) and `--ci` (trusted CI on the upstream candidate). A forge
+# merge passes no `--mark`: the forge's receive-pack sets the layer ref.
+def push-back [state: path, audience: string, mirror: path, user: string, quarantine: record, old: string, new: string, ref: string, --mark: string, --ci: closure, --imported: string] {
   if $new == $ZERO {
     return {errors: [$"($ref): delete refused: a mirror ref cannot delete an upstream branch, which holds other layers too"], refresh: false}
   }
@@ -997,10 +1065,15 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
   # private to this push (pushes of one branch copy at the same time) and
   # keeps the objects from a gc until the push-back ends; nothing reads
   # it. No auto gc: it cannot write refs inside the quarantine environment.
+  # `imported`: the forge handler already put the objects in the builder,
+  # kept by that ref (`forge-import`).
   let b = builder $state
   let tc = date now
-  let keep = $"refs/pushback-in/($nu.pid)-(random int 0..1000000000)"
-  with-env $quarantine { ^git push -q "--receive-pack=git -c receive.autogc=false receive-pack" $b $"($new):($keep)" }
+  let keep = if $imported != null { $imported } else {
+    let k = $"refs/pushback-in/($nu.pid)-(random int 0..1000000000)"
+    with-env $quarantine { ^git push -q "--receive-pack=git -c receive.autogc=false receive-pack" $b $"($new):($k)" }
+    $k
+  }
   mut res: any = null
   for c in $cands {
     let tw = date now
@@ -1086,14 +1159,15 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
     let errs = do $ci $up_tip (git-out -C $b rev-parse $base)
     if ($errs | is-not-empty) { return {errors: $errs, refresh: false} }
   }
-  let users = open ($state | path join users.tsv)
-  let owners = $users | where user == $user | get owners.0? | default ""
-  let env_id = {LAYER_READERS: $a.readers, LAYER_OWNERS: $owners, LAYER_MIRROR_PUSHBACK: "1"}
+  let env_id = {LAYER_READERS: $a.readers, LAYER_OWNERS: (user-owners $state $user), LAYER_MIRROR_PUSHBACK: "1"}
   # From here a refresh can see the new upstream tip: it must leave the
   # mirror ref to this push's receive-pack.
+  let mark = test-mark $state $mark
   inflight-add $state $mirror $mark $branch
   $ts = $ts | append {stage: upstream, t: (date now)}
-  let p = with-env $env_id { ^git -C $b push $cfg.upstream $"($base):refs/heads/($branch)" | complete }
+  # The upstream hook (S1, E10, E12) must run: no inherited setting
+  # (core.hooksPath, GIT_CONFIG_*, a forge env) may reach receive-pack.
+  let p = ^env -i ...(clean-env $state $env_id) git -C $b push $cfg.upstream $"($base):refs/heads/($branch)" | complete
   $p.stderr | lines | where ($it | str starts-with "remote:") | each { print -e ($in | str replace "remote: " "upstream: ") } | ignore
   if $p.exit_code != 0 {
     inflight-remove $state $mirror $mark
@@ -1101,7 +1175,16 @@ def push-back-branch [state: path, cfg: record, a: record, mirror: path, user: s
   }
   timing-line $"push-back ($branch)" ($ts | append {stage: end, t: (date now)})
   pause-point $state after-upstream-push
+  delay-point $state after-upstream-push
   {errors: [], refresh: false}
+}
+
+# Test hook for the e2e (negative control of the race test): if the file
+# `test-mark-ref` holds a ref name, the inflight marker names that ref
+# instead of `mark`.
+def test-mark [state: path, mark: string] {
+  let f = $state | path join test-mark-ref
+  if ($f | path exists) { open --raw $f | str trim } else { $mark }
 }
 
 def is-review [ref: string] { ($ref | str starts-with $REVIEW) or ($ref | str starts-with $APPROVALS) }
@@ -1136,14 +1219,14 @@ def ref-oid [repo: path, ref: string] {
 # The approval refs of a topic as {ref, oid, user}.
 def approvals [mirror: path, topic: string] {
   let prefix = $"($APPROVALS)($topic | str substring ($REVIEW | str length)..)/"
-  ^git -C $mirror for-each-ref '--format=%(refname) %(objectname)' $prefix | lines | parse "{ref} {oid}"
+  git-mirror $mirror for-each-ref '--format=%(refname) %(objectname)' $prefix | lines | parse "{ref} {oid}"
   | where {|r| not ($r.ref | str substring ($prefix | str length).. | str contains "/") }
   | insert user {|r| $r.ref | split row "/" | last }
 }
 
 # All review refs of a mirror as {ref, oid, lref}.
 def review-refs [mirror: path] {
-  ^git -C $mirror for-each-ref '--format=%(refname) %(objectname)' $REVIEW $APPROVALS | lines | parse "{ref} {oid}" | each {|r|
+  git-mirror $mirror for-each-ref '--format=%(refname) %(objectname)' $REVIEW $APPROVALS | lines | parse "{ref} {oid}" | each {|r|
     let p = if ($r.ref | str starts-with $REVIEW) { parse-topic $r.ref } else { parse-approval $r.ref }
     $r | insert lref ($p.lref? | default "")
   }
@@ -1153,7 +1236,7 @@ def review-refs [mirror: path] {
 # a deleted topic loses its creator record.
 def review-drop [state: path, audience: any, mirror: path, refs: list] {
   for r in $refs {
-    let d = ^git -C $mirror update-ref -d $r.ref $r.oid | complete
+    let d = git-mirror $mirror update-ref -d $r.ref $r.oid | complete
     if $d.exit_code != 0 { print -e $"mirror: review: ($r.ref) not deleted: ($d.stderr | str trim)" }
     if $audience != null and ($r.ref | str starts-with $REVIEW) { rm -f (creator-file $state $audience $r.ref) }
   }
@@ -1163,6 +1246,7 @@ def review-drop [state: path, audience: any, mirror: path, refs: list] {
 # state is trusted and never served, so no user can forge it; the commit
 # metadata of the topic could be forged.
 def creator-file [state: path, audience: string, topic: string] {
+  guard-state
   $state | path join review (enc $audience) (enc $topic)
 }
 
@@ -1170,6 +1254,7 @@ def creator [state: path, audience: string, topic: string] { read-lock (creator-
 
 # The owner names (E10) of a mirror user, as `users.tsv` maps them.
 def user-owners [state: path, user: string] {
+  guard-state
   open ($state | path join users.tsv) | where user == $user | get owners.0? | default ""
 }
 
@@ -1351,15 +1436,28 @@ def review-merge-check [state: path, a: record, mirror: path, user: string, old:
   if $owner == null { return (refuse $ref "the topic has no creator record") }
   let lb = layer-branch $state $t.lref
   if $lb == null { return (refuse $ref "the branch of the topic is not mirrored") }
+  let valid = approvals $mirror $ref | where {|p| $p.oid == $old } | get user
+  let errs = merge-policy $state $a $mirror $user $owner $t.lref $lb $old $valid
+  if ($errs | is-not-empty) { return {errors: ($errs | each {|m| $"($ref): ($m)" }), refresh: false} }
+  review-touch $state $a.name $ref
+  accept | insert merge {owner: $owner, lref: $t.lref}
+}
+
+# The merge policy, shared by the (a2) merge and the forge merge: `user`
+# (the merger) is the author or an owner of the topic layer; for each layer
+# of `review-layers`, `required-approvals` approvers who own that layer and
+# are not the author. `approvers`: users who approved commit `tip`. Returns
+# the refusal messages.
+def merge-policy [state: path, a: record, repo: path, user: string, owner: string, lref: string, lb: record, tip: string, approvers: list] {
   if $user != $owner and not (owns $state $user $lb.id $lb.branch) {
-    return (refuse $ref $"only the author or an owner of layer ($lb.id) can merge")
+    return [$"only the author or an owner of layer ($lb.id) can merge"]
   }
-  let ids = review-layers $state $a $mirror $t.lref $lb $old
-  if $ids == null { return (refuse $ref "the layers of the topic branch cannot be read; try again later") }
+  let ids = review-layers $state $a $repo $lref $lb $tip
+  if $ids == null { return ["the layers of the topic branch cannot be read; try again later"] }
   let policy = review-policy $a
-  let valid = approvals $mirror $ref | where {|p| $p.oid == $old and $p.user != $owner }
-  let at = $old | str substring 0..11
-  let missing = $ids | each {|id|
+  let valid = $approvers | uniq | where {|u| $u != $owner } | each {|u| {user: $u} }
+  let at = $tip | str substring 0..11
+  $ids | each {|id|
     let need = required-approvals $policy $id
     let have = $valid | where {|p| owns $state $p.user $id $lb.branch } | length
     if $have >= $need {
@@ -1370,9 +1468,6 @@ def review-merge-check [state: path, a: record, mirror: path, user: string, old:
       $"layer ($id) needs ($need) approvals by owners who are not the author; it has ($have) at commit ($at)"
     }
   } | compact
-  if ($missing | is-not-empty) { return {errors: ($missing | each {|m| $"($ref): ($m)" }), refresh: false} }
-  review-touch $state $a.name $ref
-  accept | insert merge {owner: $owner, lref: $t.lref}
 }
 
 # Append one CI run to `review/ci.tsv`: `time audience topic author head
@@ -1587,6 +1682,369 @@ def "main review config" [
   }
 }
 
+# ---------------------------------------------------------------------------
+# Forge mode (docs/review-forge.md, docs/secret-layers.md §10.7, option a1):
+# a forge (Forgejo) serves one audience mirror as its repo, with pull
+# requests and reviews. Two processes with separate state:
+#
+#   forge side    `forge hook pre-receive|post-receive <forge.nuon>`, run by
+#                 a shim in the forge repo's `hooks/<name>.d/layer` as the
+#                 forge OS user. It runs the forge's own check, reads the
+#                 pull request and its reviews by API, packs the pushed
+#                 objects, and sends a request to the spool. It never opens
+#                 the state (`guard-state`).
+#   service side  `forge serve --state S --spool P`, the mirror service
+#                 (owns the state): it takes each request and runs `forge
+#                 handle` for it in a clean environment. The handler does
+#                 the push-back, the merge policy and the refresh.
+#
+# Spool `P`: `req/<id>.nuon` (+ `req/<id>.pack`) written by the forge side,
+# taken by `serve` with a rename to `work/`, answered in `res/<id>.nuon`
+# ({code, stderr}). `heartbeat` is touched by `serve` on each poll.
+# forge.nuon (forge side): {url, repo, token (file of a read:repository
+# token), spool, audience}. users.tsv gets a column `forge_id`: the forge
+# user ID of each user (a rename is refused).
+
+# Forgejo env of a push (modules/repository/env.go). None of it may reach
+# the service.
+const FORGE_ENV = [SSH_ORIGINAL_COMMAND GITEA_REPO_NAME GITEA_REPO_USER_NAME GITEA_REPO_ID GITEA_REPO_IS_WIKI GITEA_PUSHER_NAME GITEA_PUSHER_EMAIL GITEA_PUSHER_ID GITEA_KEY_ID GITEA_DEPLOY_KEY_ID GITEA_PR_ID GITEA_PUSH_TRIGGER GITEA_INTERNAL_PUSH GITEA_ROOT_URL GITEA_ACTION_PERM]
+# A request that `serve` has not taken after this long is withdrawn.
+const FORGE_TAKE_TIMEOUT = 30sec
+# `forge hook` refuses at once when the heartbeat is older than this.
+const FORGE_HEARTBEAT_MAX = 15sec
+
+def parse-cmds [input: string] {
+  $input | lines | where ($it | is-not-empty) | each { split row " " } | each {|p| {old: $p.0, new: $p.1, ref: $p.2} }
+}
+
+# AGit refs: the forge's proc-receive makes or updates the pull request.
+def is-agit [ref: string] { ($ref | str starts-with "refs/for/") or ($ref | str starts-with "refs/pull/") }
+
+# Forgejo REST GET with the hook token.
+def forge-api [c: record, path: string] {
+  let tok = open --raw $c.token | str trim
+  let r = http get --full --allow-errors -H [Authorization $"token ($tok)"] $"($c.url)api/v1/($path)"
+  if $r.status != 200 { error make {msg: $"forge API ($path): HTTP ($r.status)"} }
+  $r.body
+}
+
+# Test hook for the e2e (isolation): if AUDIENCE_MIRROR_FORGE_PROBE names
+# a file, report whether this forge-side process can read it.
+def forge-probe [] {
+  let p = $env.AUDIENCE_MIRROR_FORGE_PROBE? | default ""
+  if $p == "" { return }
+  let ok = try { open --raw $p | ignore; true } catch { false }
+  print -e $"forge: probe: (if $ok { 'readable' } else { 'denied' })"
+}
+
+# Forgejo's own pre-receive check. Forgejo runs every hook of
+# `pre-receive.d` and does not stop at the first failure, so the layer
+# hook runs it first and stops before any side effect when it fails.
+def forgejo-check [input: string] {
+  let hooks = ^git config --get core.hooksPath | complete | get stdout | str trim
+  if $hooks == "" { print -e "forge: refused: core.hooksPath is not set (not a Forgejo push?)"; exit 1 }
+  let g = $input | ^($hooks | path join pre-receive.d gitea) | complete
+  if $g.exit_code != 0 {
+    print -e ($g.stdout + $g.stderr | str trim)
+    print -e "forge: Forgejo's own check refused the push; the layer hook did nothing"
+    exit 1
+  }
+}
+
+# A Forgejo merge of pull request id `pr`: the pull request, and the
+# approvers of the pushed commit (APPROVED, not dismissed, at that commit,
+# not the poster).
+def forge-pr [c: record, pr: int, mine: list] {
+  if ($mine | length) != 1 or not ($mine.0.ref | str starts-with "refs/heads/layer/") {
+    print -e "forge: refused: a merge must move one layer ref"
+    exit 1
+  }
+  let x = $mine.0
+  mut found = []
+  for page in 1..20 {
+    let ps = forge-api $c $"repos/($c.repo)/pulls?state=open&limit=50&page=($page)"
+    $found = $ps | where id == $pr
+    if ($found | is-not-empty) or ($ps | length) < 50 { break }
+  }
+  if ($found | is-empty) { print -e $"forge: refused: pull request id ($pr) not found"; exit 1 }
+  let p = $found.0
+  let reviews = forge-api $c $"repos/($c.repo)/pulls/($p.number)/reviews?limit=50"
+  let ok = $reviews | where {|v| $v.state == APPROVED and not ($v.dismissed? | default false) and $v.commit_id == $x.new and $v.user.id != $p.user.id }
+  {
+    kind: merge
+    pr: {number: $p.number, base: $p.base.ref, head: $p.head.sha, poster: {id: $p.user.id, login: $p.user.login}}
+    approvers: ($ok | each {|v| {id: $v.user.id, login: $v.user.login} } | uniq-by id)
+  }
+}
+
+# Pack the objects of the pushed commits that the layer refs of the forge
+# repo do not have, from the push quarantine (the hook env). The service
+# never reads the forge repo for them. Returns the pack file, or null.
+def forge-pack [cmds: list, file: path] {
+  let news = $cmds | where new != $ZERO | get new
+  if ($news | is-empty) { return null }
+  let tips = ^git for-each-ref '--format=%(objectname)' refs/heads/layer | lines
+  let olds = $cmds | where old != $ZERO | get old
+  let revs = $news ++ ($tips ++ $olds | uniq | each {|t| $"^($t)" })
+  $revs | str join "\n" | ^git pack-objects --revs --stdout -q | save --raw --force $file
+  $file
+}
+
+# Send one request to the mirror service and wait for its answer
+# ({code, stderr}). A request that `serve` has not taken in time is
+# withdrawn. A taken request is always waited for: the service may push to
+# the upstream, so the answer must come back.
+def forge-send [c: record, req: record, pack: any] {
+  let sp = $c.spool
+  let hb = $sp | path join heartbeat
+  let alive = ($hb | path exists) and ((date now) - (ls $hb | get 0.modified)) < $FORGE_HEARTBEAT_MAX
+  if not $alive {
+    if $pack != null { rm -f $pack }
+    return {code: 1, stderr: "forge: refused: the mirror service does not run (no heartbeat)"}
+  }
+  let id = $req.id
+  if $pack != null { mv --force $pack ($sp | path join req $"($id).pack") }
+  let rq = $sp | path join req $"($id).nuon"
+  $req | to nuon | save --force $"($rq).tmp"
+  mv --force $"($rq).tmp" $rq
+  let res = $sp | path join res $"($id).nuon"
+  let t0 = date now
+  loop {
+    if ($res | path exists) { return (open $res) }
+    if ((date now) - $t0) > $FORGE_TAKE_TIMEOUT and ($rq | path exists) {
+      if (^rm $rq | complete).exit_code == 0 {
+        rm -f ($sp | path join req $"($id).pack")
+        return {code: 1, stderr: "forge: refused: the mirror service did not take the request"}
+      }
+    }
+    sleep 50ms
+  }
+}
+
+# Forge-side hook (the forge OS user). A direct push to a layer ref and a
+# merge of a pull request go to the mirror service; AGit refs stay with the
+# forge. The post-receive waits for the refresh (M1).
+def "main forge hook" [
+  name: string # pre-receive or post-receive
+  conf: path # forge.nuon of the forge side
+] {
+  $env.AUDIENCE_MIRROR_SIDE = "forge"
+  let input = $in
+  if ($env.LAYER_MIRROR_REFRESH? | is-not-empty) { return }
+  let c = open $conf
+  forge-probe
+  if $name == pre-receive { forgejo-check $input }
+  let mine = parse-cmds $input | where {|x| not (is-agit $x.ref) }
+  if ($mine | is-empty) { return }
+  let pusher = {id: ($env.GITEA_PUSHER_ID? | default "0" | into int), login: ($env.GITEA_PUSHER_NAME? | default "")}
+  let pr = $env.GITEA_PR_ID? | default "0" | into int
+  let id = $"($nu.pid)-(random chars --length 16)"
+  let req = if $name == post-receive { {kind: post-receive} } else if $pr == 0 { {kind: push} } else { forge-pr $c $pr $mine }
+  let req = $req | merge {id: $id, audience: $c.audience, cmds: $mine, pusher: $pusher}
+  let pack = if $name == pre-receive { forge-pack $mine ($c.spool | path join req $"($id).pack.tmp") } else { null }
+  let r = forge-send $c $req $pack
+  if ($r.stderr | is-not-empty) { print -e $r.stderr }
+  if $r.code != 0 and $name == pre-receive { exit 1 }
+}
+
+# Write the forge-side shims into the forge repo: `hooks/<name>.d/layer`
+# for pre-receive and post-receive.
+def "main forge install" [
+  --repo: path # The forge repo (the audience mirror that the forge adopted)
+  --conf: path # forge.nuon of the forge side
+] {
+  for name in [pre-receive post-receive] {
+    let d = $repo | path join hooks $"($name).d"
+    mkdir $d
+    let f = $d | path join layer
+    $"#!/bin/sh\nexec '($nu.current-exe)' --stdin '($env.CURRENT_FILE)' forge hook ($name) '($conf | path expand)'\n" | save --force $f
+    chmod +x $f
+  }
+}
+
+# The mirror service of a forge: take each request of the spool and run
+# `forge handle` for it, one process per request (in parallel), in a clean
+# environment (`clean-env`: PATH of this process, HOME and git config of
+# the state, nothing else). One `serve` per spool (`serve.lock`). Requests
+# left in `work/` by a killed `serve` are answered with a refusal, never
+# run again. The file `stop` in the spool ends it.
+def "main forge serve" [
+  --state: path # State directory
+  --spool: path # Spool directory shared with the forge side
+  --poll: duration = 50ms # Poll interval
+] {
+  let state = $state | path expand
+  let sp = $spool | path expand
+  for d in [req work res] { mkdir ($sp | path join $d) }
+  let lock = $sp | path join serve.lock
+  let me = lock-try $lock (holder-prefix) 0
+  if $me == null { error make {msg: $"another forge serve holds ($lock)"} }
+  for f in (glob ($sp | path join work "*.nuon")) {
+    let id = $f | path basename | str replace ".nuon" ""
+    forge-answer $sp $id {code: 1, stderr: "mirror: forge: the mirror service stopped during this request; check the upstream before you push again"}
+  }
+  let script = $env.CURRENT_FILE
+  let envs = clean-env $state {}
+  mut swept = date now
+  loop {
+    touch ($sp | path join heartbeat)
+    if ($sp | path join stop | path exists) { rm -f ($sp | path join stop); break }
+    for f in (glob ($sp | path join req "*.nuon")) {
+      let id = $f | path basename | str replace ".nuon" ""
+      let w = $sp | path join work $"($id).nuon"
+      if (^mv $f $w | complete).exit_code != 0 { continue }
+      let pk = $sp | path join req $"($id).pack"
+      if ($pk | path exists) { ^mv $pk ($sp | path join work $"($id).pack") }
+      job spawn {
+        let r = ^env -i ...$envs $nu.current-exe $script forge handle --state $state $w | complete
+        forge-answer $sp $id {code: $r.exit_code, stderr: ($r.stderr | str trim)}
+      } | ignore
+    }
+    if ((date now) - $swept) > 10sec {
+      ls ($sp | path join res) | where {|r| ((date now) - $r.modified) > 2min } | each {|r| rm -f $r.name } | ignore
+      $swept = date now
+    }
+    sleep $poll
+  }
+  lock-release $lock $me
+}
+
+def forge-answer [sp: path, id: string, r: record] {
+  let f = $sp | path join res $"($id).nuon"
+  $r | to nuon | save --force $"($f).tmp"
+  mv --force $"($f).tmp" $f
+  rm -f ($sp | path join work $"($id).nuon") ($sp | path join work $"($id).pack")
+}
+
+# The mirror user of a forge user {id, login}: the users.tsv row with that
+# `forge_id`. Returns {user} or {error}. A login that differs from the row
+# (a rename) is refused.
+def forge-user [state: path, who: record] {
+  guard-state
+  let id = try { $who.id | into int } catch { 0 }
+  if $id <= 0 { return {error: "no forge user ID (an internal or deploy-key push)"} }
+  let rows = open ($state | path join users.tsv)
+  if "forge_id" not-in ($rows | columns) { return {error: "users.tsv has no forge_id column"} }
+  let row = $rows | where {|r| ($r.forge_id | default "" | into string) == ($id | into string) }
+  if ($row | is-empty) { return {error: $"unknown forge user ID ($id) \(login ($who.login)\)"} }
+  if $row.0.user != $who.login {
+    return {error: $"forge user ID ($id) is now ($who.login), users.tsv names ($row.0.user): renames are refused"}
+  }
+  {user: $row.0.user}
+}
+
+# Index the pack of a request into the builder (fsck checks, no hook) and
+# keep each pushed commit with a private ref. Returns the keep refs, one
+# per command ("" for a delete).
+def forge-import [state: path, pack: path, cmds: list] {
+  let b = builder $state
+  if ($pack | path exists) {
+    let r = open --raw $pack | ^git -C $b index-pack --stdin --strict | complete
+    if $r.exit_code != 0 { error make {msg: $"the pushed pack is not valid: ($r.stderr | lines | first 1 | str join)"} }
+  }
+  $cmds | each {|x|
+    if $x.new == $ZERO { "" } else {
+      let c = ^git -C $b rev-list --objects $x.new --not --all | complete
+      if $c.exit_code != 0 { error make {msg: $"($x.ref): the mirror service lacks objects of the push; fetch and push again"} }
+      let k = $"refs/pushback-in/($nu.pid)-(random int 0..1000000000)"
+      ^git -C $b update-ref $k $x.new
+      $k
+    }
+  }
+}
+
+# One line of `review/forge.tsv`: `time audience pr author merger
+# approvers head result`.
+def forge-log [state: path, audience: string, pr: int, author: string, merger: string, approvers: list, head: string, result: string] {
+  let dir = $state | path join review
+  mkdir $dir
+  let at = date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ"
+  $"($at)\t($audience)\t($pr)\t($author)\t($merger)\t($approvers | str join ',')\t($head)\t($result)\n" | save --append ($dir | path join forge.tsv)
+}
+
+def valid-cmds [cmds: list] {
+  $cmds | all {|x| ($x.old? | default "") =~ '^[0-9a-f]{40}$' and ($x.new? | default "") =~ '^[0-9a-f]{40}$' and ($x.ref? | default "") =~ '^refs/[A-Za-z0-9._/-]+$' and not ($x.ref | str contains "..") }
+}
+
+# The merge of a forge pull request (service side). As the (a2) merge:
+# the merger is the author or an owner of the layer; `merge-policy` with
+# the approvers of the pushed commit; trusted CI and the push-back with the
+# author's identity. The inflight marker names the layer ref, the ref that
+# the forge's receive-pack sets (a refresh between the upstream push and
+# that update must leave it).
+def forge-merge [state: path, a: record, q: record, keeps: list] {
+  let n = $q.pr.number | into int
+  let label = $"refs/pull/($n)/head"
+  if ($q.cmds | length) != 1 { return (refuse $label "a merge must move one layer ref") }
+  let x = $q.cmds.0
+  if $x.new != $q.pr.head or $x.ref != $"refs/heads/($q.pr.base)" {
+    return (refuse $label "the merge must be a fast-forward of the layer ref to the head of the pull request")
+  }
+  let author = forge-user $state $q.pr.poster
+  let merger = forge-user $state $q.pusher
+  if ($author.error? | is-not-empty) { return (refuse $label $"author: ($author.error)") }
+  if ($merger.error? | is-not-empty) { return (refuse $label $"merger: ($merger.error)") }
+  let mapped = $q.approvers | each {|v| forge-user $state $v | insert login $v.login }
+  for v in ($mapped | where {|m| $m.error? | is-not-empty }) { print -e $"mirror: forge: the approval of ($v.login) does not count: ($v.error)" }
+  let approvers = $mapped | where {|m| $m.error? | is-empty } | get -o user | default []
+  let lb = layer-branch $state $x.ref
+  if $lb == null { return (refuse $label "the branch of the pull request is not mirrored") }
+  let flt = $"refs/filtered/($lb.id)/heads/($lb.branch)"
+  let errs = merge-policy $state $a (builder $state) $merger.user $author.user $flt $lb $x.new $approvers
+  if ($errs | is-not-empty) {
+    forge-log $state $a.name $n $author.user $merger.user $approvers $x.new "refused"
+    return {errors: ($errs | each {|m| $"($label): ($m)" }), refresh: false}
+  }
+  let ci = {|up, cand| review-ci $state $a $label $author.user $up $cand }
+  let r = push-back $state $a.name $a.mirror $author.user {} $x.old $x.new $x.ref --ci $ci --imported $keeps.0
+  forge-log $state $a.name $n $author.user $merger.user $approvers $x.new (if ($r.errors | is-empty) { "merged" } else { "refused" })
+  $r
+}
+
+# Run one spool request (started by `serve`). Prints the messages for the
+# forge user; exit 1 refuses the push.
+def "main forge handle" [
+  --state: path # State directory
+  req: path # The request file in the spool's `work/`
+] {
+  let state = $state | path expand
+  hide-env --ignore-errors ...($env | columns | where {|k| ($k starts-with GIT_) or ($k starts-with GITEA_) or $k in $FORGE_ENV })
+  let q = open $req
+  let a = config $state | get audiences | where name == ($q.audience? | default "") | get -o 0
+  if $a == null or not ($a.forge? | default false) { print -e "mirror: forge: refused: the audience has no forge"; exit 1 }
+  mirror-safe $a.mirror
+  if not (valid-cmds ($q.cmds? | default [])) { print -e "mirror: forge: refused: malformed request"; exit 1 }
+  let cmds = $q.cmds
+  if $q.kind == post-receive {
+    post-receive-refresh $state $a.mirror ($cmds | each {|x| {new: $x.new, ref: $x.ref} })
+    return
+  }
+  let pack = $req | str replace --regex '\.nuon$' '.pack'
+  let keeps = try { forge-import $state $pack $cmds } catch {|e| print -e $"mirror: ($e.msg)"; exit 1 }
+  let rs = if $q.kind == merge {
+    [(forge-merge $state $a $q $keeps)]
+  } else if $q.kind == push {
+    let who = forge-user $state $q.pusher
+    if ($who.error? | is-not-empty) {
+      [(refuse "push" $who.error)]
+    } else {
+      $cmds | enumerate | each {|e|
+        let x = $e.item
+        if not ($x.ref | str starts-with "refs/heads/layer/") {
+          refuse $x.ref "only layer refs; for review open a pull request: git push origin HEAD:refs/for/<layer ref without refs/heads/>/<topic>"
+        } else {
+          push-back $state $a.name $a.mirror $who.user {} $x.old $x.new $x.ref --imported ($keeps | get $e.index)
+        }
+      }
+    }
+  } else {
+    [(refuse "request" $"unknown kind ($q.kind)")]
+  }
+  let b = builder $state
+  for k in ($keeps | where ($it | is-not-empty)) { ^git -C $b update-ref -d $k | complete | ignore }
+  if not (receive-end $state $a.mirror ($cmds | get ref) $rs) { exit 1 }
+}
+
 def main [] {
-  print "usage: nu scripts/audience-mirror.nu build|refresh|gc|review list|review config|review gc --help"
+  print "usage: nu scripts/audience-mirror.nu build|refresh|gc|review list|review config|review gc|forge hook|forge install|forge serve|forge handle --help"
 }

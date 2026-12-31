@@ -4,6 +4,12 @@ Status: spike done on the fixture. Result: **conditional go** for (a1)
 with Forgejo (§6). The forge can be the review UI. It needs the build
 steps of §7 before production use.
 
+Update 2026-12-31: the owner took the go. §7 items 1, 2, 4 and 6 are
+built as the forge mode of `scripts/audience-mirror.nu`
+(`docs/review-forge.md`). The spike script is gone: its build step is
+`scripts/review-forge.nu build`, and its cases are group F of
+`scripts/audience-mirror-e2e.nu`. The commands below are the spike's.
+
 Question (`docs/secret-layers.md` §10.3, option a1): can a self-hosted
 open-source forge be the review web UI for ONE audience mirror, and keep
 the rules of option (a2)? The rules: approvals by the owners of each
