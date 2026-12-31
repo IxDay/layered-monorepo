@@ -11,9 +11,10 @@
 # `mise install` (josh-filter), `cargo build --release` (layer, example
 # git-http); for F also `nu scripts/review-forge.nu build`.
 #
-# Upstream: a bare fixture repo on disk with `layer hook pre-receive` and
-# the refresh as post-receive. Two audiences: `public` (readers "") and
-# `vault` (readers "@vault-team"). examples/git-http serves only the
+# Upstream: a bare fixture repo on disk with `layer hook pre-receive`,
+# and `layer hook post-receive` plus the refresh as post-receive. Two
+# audiences: `public` (readers "") and `vault` (readers "@vault-team").
+# examples/git-http serves only the
 # mirrors, with Basic auth per mirror. No josh-proxy runs.
 
 def title [text: string] { print $"\n### ($text)" }
@@ -144,7 +145,7 @@ def main [
   ^git clone -q --bare ($work | path join fixture) $mono
   let state = $work | path join state
   write ($mono | path join hooks pre-receive) "#!/bin/sh\nexec layer hook pre-receive"
-  write ($mono | path join hooks post-receive) $"#!/bin/sh\nexec '($nu.current-exe)' --stdin '($script)' post-receive '($state)'"
+  write ($mono | path join hooks post-receive) $"#!/bin/sh\nin=`cat`\necho \"$in\" | layer hook post-receive\necho \"$in\" | exec '($nu.current-exe)' --stdin '($script)' post-receive '($state)'"
   chmod +x ($mono | path join hooks pre-receive) ($mono | path join hooks post-receive)
 
   title "M0 build the mirrors of two audiences"
@@ -1967,7 +1968,7 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   # A push-back's post-receive does nothing and already runs in that
   # sandbox (a nested sandbox-exec fails), so it exits first.
   write ($mono | path join hooks pre-receive) "#!/bin/sh\nexec layer hook pre-receive"
-  write ($mono | path join hooks post-receive) $"#!/bin/sh\n[ -n \"$LAYER_MIRROR_PUSHBACK\" ] && exit 0\nTMPDIR='($state)/tmp' exec sandbox-exec -f '($svc_sb)' '($nu.current-exe)' --stdin '($am)' post-receive '($state)'"
+  write ($mono | path join hooks post-receive) $"#!/bin/sh\nin=`cat`\necho \"$in\" | layer hook post-receive\n[ -n \"$LAYER_MIRROR_PUSHBACK\" ] && exit 0\necho \"$in\" | TMPDIR='($state)/tmp' exec sandbox-exec -f '($svc_sb)' '($nu.current-exe)' --stdin '($am)' post-receive '($state)'"
   chmod +x ($mono | path join hooks pre-receive) ($mono | path join hooks post-receive)
   let b = svc-run $x0 build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt
   if $b.exit_code != 0 { error make {msg: $"build vault in the service sandbox: ($b.stderr)"} }

@@ -516,13 +516,8 @@ fn server() -> (tempfile::TempDir, PathBuf, PathBuf) {
         .status
         .success()
     );
-    let hook = mono.join("hooks/pre-receive");
-    fs::write(&hook, "#!/bin/sh\nexec layer hook pre-receive\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    install_hook(&mono, "pre-receive", "exec layer hook pre-receive");
+    install_hook(&mono, "post-receive", "exec layer hook post-receive");
     assert!(
         git(tmp.path(), &["clone", "-q", "mono.git", "work"])
             .status
@@ -532,6 +527,17 @@ fn server() -> (tempfile::TempDir, PathBuf, PathBuf) {
     git(&work, &["config", "user.email", "t@example.invalid"]);
     git(&work, &["config", "commit.gpgsign", "false"]);
     (tmp, mono, work)
+}
+
+/// Write the Git hook `name` of the bare repo `mono`: a shell script.
+fn install_hook(mono: &Path, name: &str, script: &str) {
+    let hook = mono.join("hooks").join(name);
+    fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 /// Commit all changes and push them as a pusher who owns `owners`.
@@ -3857,6 +3863,196 @@ fn pre_receive_runs_the_notify_hook_and_never_fails_on_it() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_quiet(&out);
     assert_eq!(vault_records(&mono, false).len(), 4);
+}
+
+#[test]
+fn notify_has_no_record_when_another_hook_refuses_the_push() {
+    let (tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let got = tmp.path().join("hook-input");
+    let cmd = format!("cat >> '{}'", got.display());
+    assert!(
+        git(&mono, &["config", "layer.notifyHook", &cmd])
+            .status
+            .success()
+    );
+    // The layer hook accepts the push, then another check refuses it.
+    install_hook(
+        &mono,
+        "pre-receive",
+        "layer hook pre-receive || exit; exit 1",
+    );
+    let before = rev(&mono, "main");
+    let bad = break_vault(&work, "drop extra");
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert_eq!(rev(&mono, "main"), before);
+    assert_eq!(vault_records(&mono, true), Vec::<String>::new());
+    assert_no_broken_record(&mono);
+
+    // A non-atomic push of two refs: the update hook refuses one. Only
+    // the ref that lands gets records.
+    install_hook(&mono, "pre-receive", "exec layer hook pre-receive");
+    install_hook(
+        &mono,
+        "update",
+        "[ \"$1\" = refs/heads/x ] && exit 1; exit 0",
+    );
+    let out = push_refs(&work, &["HEAD:main", "HEAD:refs/heads/x"], "", None);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert_eq!(rev(&mono, "main"), bad);
+    let lines = vault_records(&mono, false);
+    let refs: Vec<(&str, &str)> = lines
+        .iter()
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f[2], f[3])
+        })
+        .collect();
+    // One record per error: the refused push of the same update left
+    // pending records, and they do not show twice.
+    assert_eq!(
+        refs,
+        [("refs/heads/main", bad.as_str()), ("refs/heads/main", &bad)],
+        "{lines:?}"
+    );
+    // The notify hook got the records of the push that landed only.
+    for _ in 0..100 {
+        if fs::read_to_string(&got).is_ok_and(|t| t.lines().count() == 2) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let text = fs::read_to_string(&got).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+}
+
+#[test]
+fn notify_has_no_record_when_the_ref_update_loses_a_race() {
+    let (tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let old = rev(&mono, "main");
+    let other = rev(&mono, "main~1");
+    // After the layer hook accepts the push, another push moves main
+    // (once): the ref update of this push then fails.
+    let flag = tmp.path().join("race");
+    fs::write(&flag, "").unwrap();
+    install_hook(
+        &mono,
+        "pre-receive",
+        &format!(
+            "layer hook pre-receive || exit\n\
+             if [ -e '{f}' ]; then rm '{f}'; env -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY \
+             -u GIT_ALTERNATE_OBJECT_DIRECTORIES git update-ref refs/heads/main {other}; fi",
+            f = flag.display()
+        ),
+    );
+    let bad = break_vault(&work, "drop extra");
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert!(!flag.exists());
+    assert_eq!(rev(&mono, "main"), other);
+    assert_eq!(vault_records(&mono, true), Vec::<String>::new());
+
+    // The other push goes away; the same update lands now: one record per
+    // error, not two.
+    assert!(
+        git(&mono, &["update-ref", "refs/heads/main", &old])
+            .status
+            .success()
+    );
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    assert_eq!(rev(&mono, "main"), bad);
+    let lines = vault_records(&mono, true);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|l| l.split('\t').nth(3) == Some(&bad)));
+}
+
+/// `layer notify health` on `mono` for these reader names.
+fn health(mono: &Path, readers: Option<&str>) -> Output {
+    notify(mono, &["health"], readers)
+}
+
+#[test]
+fn notify_health_shows_hook_failures_to_admins_only() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    let out = health(&mono, Some("@vault-team"));
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), String::new()));
+    assert!(
+        git(&mono, &["config", "layer.notifyHook", "echo noise; exit 3"])
+            .status
+            .success()
+    );
+    break_vault(&work, "drop extra");
+    let out = push_reader(&work, "HEAD:main", "", None);
+    // The push succeeds and shows nothing of the hook.
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    assert!(!stderr(&out).contains("noise"));
+    assert_eq!(vault_records(&mono, false).len(), 2);
+    // The hook runs on after the push: wait for its failure.
+    let mut out = health(&mono, Some("@vault-team"));
+    for _ in 0..100 {
+        if out.status.code() == Some(1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        out = health(&mono, Some("@vault-team"));
+    }
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    let f: Vec<&str> = text.trim_end().split('\t').collect();
+    assert_eq!(f.len(), 4, "{text}");
+    assert_eq!(
+        [f[0], f[1], f[3]],
+        ["hook", "1", "notifyHook: exit status 3 (2 records)"]
+    );
+    assert_eq!(text.lines().count(), 1, "{text}");
+    // Others may not read vault: the same output as a healthy server.
+    for r in [None, Some(""), Some("@platform-team @core-team")] {
+        let out = health(&mono, r);
+        assert_eq!(out.status.code(), Some(0), "{r:?}");
+        assert_eq!(stdout(&out), "", "{r:?}");
+        assert_eq!(stderr(&out), "", "{r:?}");
+    }
+    // `--since` leaves out old lines.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let out = notify(&mono, &["health", "--since", "1"], Some("@vault-team"));
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), String::new()));
+
+    // A hook that hangs is killed after the timeout, and the push still
+    // succeeds.
+    for (k, v) in [
+        ("layer.notifyHook", "sleep 30"),
+        ("layer.notifyHookTimeout", "1"),
+    ] {
+        assert!(git(&mono, &["config", k, v]).status.success());
+    }
+    fs::write(work.join("core/extra.txt"), "extra\n").unwrap();
+    assert!(git(&work, &["add", "-A"]).status.success());
+    assert!(git(&work, &["commit", "-qm", "back"]).status.success());
+    assert!(push_reader(&work, "HEAD:main", "", None).status.success());
+    break_vault(&work, "drop extra again");
+    let start = std::time::Instant::now();
+    let out = push_reader(&work, "HEAD:main", "", None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = stdout(&health(&mono, Some("@vault-team")));
+        if text.contains("timeout") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        text.contains("hook\t2\t")
+            && text.contains("notifyHook: killed after a timeout of 1 s (2 records)"),
+        "{text}"
+    );
 }
 
 #[test]

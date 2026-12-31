@@ -420,7 +420,19 @@ it in the bare monorepo:
 
 ```sh
 printf '#!/bin/sh\nexec layer hook pre-receive\n' > mono.git/hooks/pre-receive
-chmod +x mono.git/hooks/pre-receive
+printf '#!/bin/sh\nexec layer hook post-receive\n' > mono.git/hooks/post-receive
+chmod +x mono.git/hooks/pre-receive mono.git/hooks/post-receive
+```
+
+The post-receive hook writes the notify records of the pushes that
+landed (spec §8 rule 10). If the repo already has a post-receive hook,
+give a copy of its stdin to each command:
+
+```sh
+#!/bin/sh
+in=`cat`
+echo "$in" | layer hook post-receive
+echo "$in" | exec my-other-post-receive
 ```
 
 Environment, set only by the Git host:
@@ -435,7 +447,8 @@ Git settings of the bare monorepo:
 
 | Setting | Meaning |
 |---|---|
-| `layer.notifyHook` | A shell command. After each accepted push that breaks a hidden layer, the hook runs it with the new notify records on stdin. Use it to send mail or chat to the owners. The push does not wait for it. Its output goes nowhere. |
+| `layer.notifyHook` | A shell command. After each push that lands and breaks a hidden layer, the post-receive hook runs it with the new notify records on stdin. Use it to send mail or chat to the owners. The push does not wait for it. Its output goes nowhere. A failure goes to `layer-notify.err`. |
+| `layer.notifyHookTimeout` | Seconds before the notify hook is killed. Default 600. `0`: no timeout. |
 | `layer.warnCrossSecret` | `false` turns off the W2 warning of the hook. Default: on. |
 | `layer.notifyCapSecs` | The window of the cap on refused records, in seconds. Default 600, at most 86400. `0` turns the cap off. |
 | `layer.notifyCapMax` | The most refused records per pusher and layer in a window. Default 100. `0`: no limit. |
@@ -444,10 +457,19 @@ Git settings of the bare monorepo:
 can break a secret layer that the pusher may not read, for example the
 delete of a file that only a secret override uses. The hook accepts
 this push and shows the pusher nothing: a refusal would tell the pusher
-that the secret layer uses that path. The hook appends one record per
-error to `layer-notify.log` in the Git directory. Git never serves this
-file. A push that also breaks a layer that the pusher may read is
-refused as before, and the output shows only that error.
+that the secret layer uses that path. The pre-receive hook keeps one
+pending record per error. Git can still refuse the push after this hook:
+another hook refuses it, or a concurrent push moved the ref first. The
+post-receive hook gets only the ref updates that landed, and appends
+their records to `layer-notify.log` in the Git directory. So a record
+always names a commit that is on its ref. Git never serves these files.
+A push that also breaks a layer that the pusher may read is refused as
+before, and the output shows only that error.
+
+Without the post-receive hook, a record shows only 10 minutes after
+its push, at the next `layer notify` command or post-receive, if its
+commit is on its ref. Then `layer-notify.err` also gets a line, and
+`layer notify health` shows it.
 
 The owners read and acknowledge the records on the server:
 
@@ -471,7 +493,31 @@ git -C mono.git config layer.notifyHook \
 ```
 
 The notify step never fails a push. Its errors go to
-`layer-notify.err` in the Git directory.
+`layer-notify.err` in the Git directory. A failure of the notify hook
+(an exit status other than 0, a signal or the timeout) also goes there,
+as `notifyHook: exit status 3 (2 records)`.
+
+Check the notify step, for example from a monitor:
+
+```sh
+LAYER_READERS='@vault-team @other-team' layer --repo mono.git notify health
+```
+
+It prints one line per problem and exits 1 if an `err` or `hook` line
+shows:
+
+| Line | Meaning |
+|---|---|
+| `err<TAB>count<TAB>time<TAB>text` | Lines in `layer-notify.err` in the last `--since` seconds (default 86400; `0`: all), and the last one. |
+| `hook<TAB>count<TAB>time<TAB>text` | Failures of `layer.notifyHook` in that time, and the last one. |
+| `pending<TAB>count<TAB>time` | Pending records older than 10 minutes, and the oldest time: a push that Git refused after the pre-receive hook, or a missing post-receive hook. |
+| `cap<TAB>layer<TAB>pushers<TAB>written<TAB>dropped` | Open cap windows of refused records (see below). |
+
+The text of `layer-notify.err` can name any layer. So the `err`,
+`hook` and `pending` lines show only when the names in `LAYER_READERS`
+may read every layer: set the reader names of all teams for a monitor.
+A `cap` line shows to the readers of its layer. For others the output
+is empty and the exit code is 0, as for a healthy server.
 
 **A refused push with a redacted error** (spec §8 rule 12). The pusher
 sees only the code and "error in a hidden layer" (or the E12 line). The

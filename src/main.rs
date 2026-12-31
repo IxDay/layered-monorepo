@@ -196,6 +196,31 @@ enum NotifyCmd {
         #[arg(long)]
         kind: Option<NotifyKind>,
     },
+    /// Report problems of the notify step, one line each:
+    /// `err<TAB>count<TAB>last time<TAB>last text` (layer-notify.err),
+    /// `hook<TAB>count<TAB>last time<TAB>last text` (layer.notifyHook
+    /// failures), `pending<TAB>count<TAB>oldest time` (records whose push
+    /// is not confirmed after 10 minutes), and
+    /// `cap<TAB>layer<TAB>pushers<TAB>written<TAB>dropped` (open cap
+    /// windows). The first three show only to a principal who may read
+    /// every layer; a cap line only to a reader of its layer. Exit 1 if an
+    /// err or hook line shows.
+    Health {
+        /// Only the lines of layer-notify.err of the last N seconds (0:
+        /// all).
+        #[arg(long, default_value_t = 86_400)]
+        since: u64,
+    },
+    /// Internal: run `layer.notifyHook` with the records on stdin, wait
+    /// for it and log a failure.
+    #[command(hide = true)]
+    RunHook {
+        #[arg(long)]
+        records: usize,
+        #[arg(long)]
+        timeout: u64,
+        cmd: String,
+    },
     /// Acknowledge the records, so that `list` does not show them again.
     /// Prints `layer<TAB>count` for each layer.
     Ack {
@@ -224,6 +249,10 @@ enum HookCmd {
     /// Server side: refuse pushes that add `layer check` errors, or change
     /// a protected path without its owner (E10). Spec §8.
     PreReceive,
+    /// Server side, after the ref updates: move the notify records of the
+    /// refs that landed into the notify log and run `layer.notifyHook`
+    /// (spec §8 rule 10). Prints nothing, never fails.
+    PostReceive,
     /// CI: refuse a pull request with the pre-receive rules (spec §8) on
     /// its commits. Layers and owners come from --base, never from --head.
     /// Output: one line per error. Exit 1 on any error.
@@ -644,6 +673,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Hook {
             hook: HookCmd::PreReceive,
         } => pre_receive(&git),
+        Cmd::Hook {
+            hook: HookCmd::PostReceive,
+        } => post_receive(&git),
+        Cmd::Notify {
+            cmd:
+                NotifyCmd::RunHook {
+                    records,
+                    timeout,
+                    cmd,
+                },
+        } => {
+            notify::run_hook(&cmd, &git.git_path(notify::ERR)?, records, timeout);
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Hook {
             hook: HookCmd::Ci(args),
         } => ci(&git, args),
@@ -1272,7 +1315,12 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             // Rule 10: an error in a layer that the pusher may not read
             // does not refuse the push. The pusher sees nothing of it.
             if hidden.hides(&f.diag.layer) {
-                found.push(notify_record(name, c, &f.diag, tip));
+                let key = notify::Landed {
+                    refname: name.to_string(),
+                    old: old.to_string(),
+                    new: new.to_string(),
+                };
+                found.push((key, notify_record(name, c, &f.diag, tip)));
                 continue;
             }
             let suffix = format!("\t({} in {name})", &c[..12]);
@@ -1410,34 +1458,128 @@ fn notify_record(refname: &str, commit: &str, d: &Diag, tip: &Repo) -> notify::R
     }
 }
 
-/// Rule 10: append the records of an accepted push to the notify log and
-/// run `layer.notifyHook`. It never fails the push and prints nothing:
-/// its text can name a hidden layer. Its errors go to a file in the Git
-/// directory.
-fn notify_owners(git: &Git, records: &[notify::Record]) {
-    if records.is_empty() {
-        return;
-    }
-    if let Err(e) = notify_write(git, records)
-        && let Ok(err) = git.git_path(notify::ERR)
-    {
+/// Note an error of the notify step in `layer-notify.err`, best effort.
+fn notify_note(git: &Git, e: &anyhow::Error) {
+    if let Ok(err) = git.git_path(notify::ERR) {
         notify::note(&err, &format!("{e:#}"));
     }
 }
 
-fn notify_write(git: &Git, records: &[notify::Record]) -> Result<()> {
-    let lines: Vec<String> = records.iter().map(notify::Record::line).collect();
-    notify::append(&git.git_path(notify::LOG)?, &lines)?;
-    let cmd = git
-        .run(&["config", "--get", "layer.notifyHook"])
-        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
-        .unwrap_or_default();
-    if !cmd.is_empty() {
-        let tmp = git.git_path(&format!("layer-notify.{}.tmp", std::process::id()))?;
-        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        notify::spawn(&cmd, &input, &tmp, git.dir())?;
+/// Rule 10, pre-receive: keep the records of an accepted push as pending,
+/// each with the ref update that must land. The post-receive hook moves
+/// them into the log (`post_receive`). It never fails the push and prints
+/// nothing: its text can name a hidden layer. Its errors go to a file in
+/// the Git directory.
+fn notify_owners(git: &Git, records: &[(notify::Landed, notify::Record)]) {
+    if records.is_empty() {
+        return;
     }
-    Ok(())
+    let lines: Vec<(notify::Landed, String)> =
+        records.iter().map(|(k, r)| (k.clone(), r.line())).collect();
+    let r = git.git_path(notify::LOG).and_then(|log| {
+        let pending = git.git_path(notify::PENDING)?;
+        let now = notify::now_nanos();
+        notify::add_pending(&log, &pending, now, &lines, REFUSED_LOCK_WAIT)
+    });
+    match r {
+        Ok(0) => {}
+        Ok(n) => notify_note(
+            git,
+            &anyhow::anyhow!("{n} pending records dropped: more than the limit"),
+        ),
+        Err(e) => notify_note(git, &e),
+    }
+}
+
+/// `layer hook post-receive` (spec §8 rule 10): move the pending records
+/// of the ref updates that landed into the notify log, sweep the old
+/// pending records, and run `layer.notifyHook` for the new lines. Never
+/// fails and prints nothing: Git shows the output of this hook to the
+/// pusher. Errors go to `layer-notify.err`.
+fn post_receive(git: &Git) -> Result<ExitCode> {
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        notify_note(git, &e.into());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let landed: Vec<notify::Landed> = input
+        .lines()
+        .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+            [old, new, name] if !is_zero(new) => Some(notify::Landed {
+                refname: name.to_string(),
+                old: old.to_string(),
+                new: new.to_string(),
+            }),
+            _ => None,
+        })
+        .collect();
+    notify_confirm(git, &landed, Some(REFUSED_LOCK_WAIT));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Move the pending records of `landed` (and of the sweep) into the log
+/// and run `layer.notifyHook` for them. Best effort: errors go to
+/// `layer-notify.err`. A record that the sweep found on its ref also
+/// gives a note there: no post-receive hook confirmed it.
+fn notify_confirm(git: &Git, landed: &[notify::Landed], wait: Option<std::time::Duration>) {
+    let on_ref = |new: &str, refname: &str| {
+        git.run_code(&["merge-base", "--is-ancestor", new, refname])
+            .is_ok_and(|(code, _)| code == 0)
+    };
+    let r = git.git_path(notify::LOG).and_then(|log| {
+        let pending = git.git_path(notify::PENDING)?;
+        notify::confirm(&log, &pending, landed, notify::now_secs(), &on_ref, wait)
+    });
+    let c = match r {
+        Ok(c) => c,
+        Err(e) => return notify_note(git, &e),
+    };
+    if c.late > 0 {
+        notify_note(
+            git,
+            &anyhow::anyhow!(
+                "{} records confirmed late: no post-receive hook ran for their push \
+                 (is `layer hook post-receive` installed?)",
+                c.late
+            ),
+        );
+    }
+    if let Err(e) = notify_run_hook(git, &c.lines) {
+        notify_note(git, &e);
+    }
+}
+
+/// Default timeout of `layer.notifyHook`, in seconds.
+const HOOK_TIMEOUT: u64 = 600;
+
+/// Start `layer.notifyHook` with `lines` on stdin, if set. The push does
+/// not wait for it; a helper records its failure (`notify::run_hook`).
+fn notify_run_hook(git: &Git, lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let get = |key: &str| {
+        git.run(&["config", "--get", key])
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+            .unwrap_or_default()
+    };
+    let cmd = get("layer.notifyHook");
+    if cmd.is_empty() {
+        return Ok(());
+    }
+    let timeout = match get("layer.notifyHookTimeout") {
+        t if t.is_empty() => HOOK_TIMEOUT,
+        t => t.parse().unwrap_or_else(|_| {
+            notify_note(
+                git,
+                &anyhow::anyhow!("layer.notifyHookTimeout={t}: not a number of 0 or more"),
+            );
+            HOOK_TIMEOUT
+        }),
+    };
+    let tmp = git.git_path(&format!("layer-notify.{}.tmp", std::process::id()))?;
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    notify::spawn(&cmd, &input, &tmp, git.dir(), lines.len(), timeout)
 }
 
 /// W2 on a push (spec §5): a new commit that changes a secret layer that
@@ -1617,6 +1759,15 @@ fn notify_cmd(git: &Git, rev: &str, cmd: NotifyCmd) -> Result<ExitCode> {
     {
         note(&e);
     }
+    let stale = git
+        .git_path(notify::PENDING)
+        .map(|p| notify::stale_pending(&p, notify::now_secs()))
+        .unwrap_or_default();
+    // The records whose push landed without a post-receive hook run.
+    notify_confirm(git, &[], None);
+    if let NotifyCmd::Health { since } = cmd {
+        return notify_health(git, &repo, &readers, since, stale);
+    }
     let text = notify::read(&log)?;
     let entries = notify::parse(&text);
     let readable = |layer: &str| repo.layers.contains_key(layer) && repo.can_read(layer, &readers);
@@ -1668,8 +1819,62 @@ fn notify_cmd(git: &Git, rev: &str, cmd: NotifyCmd) -> Result<ExitCode> {
                 println!("{l}\t{n}");
             }
         }
+        NotifyCmd::Health { .. } | NotifyCmd::RunHook { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `layer notify health`. The error file and the pending records are
+/// about all layers, and their text can name a hidden layer: only a
+/// principal who may read every layer at `--rev` sees them. A cap line
+/// shows to a reader of its layer. For others the output is the same as
+/// for a healthy server. `stale`: the pending records older than the
+/// grace time, before the sweep.
+fn notify_health(
+    git: &Git,
+    repo: &Repo,
+    readers: &BTreeSet<String>,
+    since: u64,
+    stale: (usize, u64),
+) -> Result<ExitCode> {
+    let all = repo.layers.keys().all(|l| repo.can_read(l, readers));
+    let mut failed = false;
+    if all {
+        let text = match fs::read_to_string(git.git_path(notify::ERR)?) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).context("read layer-notify.err"),
+        };
+        let from = match since {
+            0 => String::new(),
+            s => notify::rfc3339(notify::now_secs().saturating_sub(s)),
+        };
+        // (time, text); RFC 3339 UTC times sort as strings.
+        let lines: Vec<(&str, &str)> = text
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .filter(|(t, _)| *t >= from.as_str())
+            .collect();
+        let (hook, err): (Vec<_>, Vec<_>) = lines
+            .into_iter()
+            .partition(|(_, m)| m.starts_with(notify::HOOK_FAILED));
+        for (kind, l) in [("err", &err), ("hook", &hook)] {
+            if let Some((t, m)) = l.last() {
+                println!("{kind}\t{}\t{t}\t{m}", l.len());
+                failed = true;
+            }
+        }
+        if stale.0 > 0 {
+            println!("pending\t{}\t{}", stale.0, notify::rfc3339(stale.1));
+        }
+    }
+    let state = git.git_path(notify::CAP)?;
+    for (layer, pushers, written, dropped) in notify::cap_layers(&state) {
+        if repo.layers.contains_key(&layer) && repo.can_read(&layer, readers) {
+            println!("cap\t{layer}\t{pushers}\t{written}\t{dropped}");
+        }
+    }
+    Ok(exit(failed))
 }
 
 /// Escape the message of a GitHub workflow command.
