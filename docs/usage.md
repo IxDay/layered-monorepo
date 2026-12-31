@@ -468,6 +468,30 @@ git -C mono.git config layer.notifyHook \
 The notify step never fails a push. Its errors go to
 `layer-notify.err` in the Git directory.
 
+**A refused push with a redacted error** (spec §8 rule 12). The pusher
+sees only the code and "error in a hidden layer" (or the E12 line). The
+hook also appends the full text of each such error to
+`layer-notify.log`, as a record of kind `refused`. E12 gives one record
+per hidden layer that the commit changes, with the reason in the
+message (for a merge: the first such layer only). The pusher's output
+does not change. `list` adds `<TAB>refused` to these lines, so a script
+that splits a line into 9 fields gets it at the end of the message. It
+shows such a record when the names in `LAYER_READERS` may read its
+layer. If the text names another layer that they may not read, the
+record shows as the pusher saw it: the code, an empty path and "error
+in a hidden layer". Select a kind with `--kind`:
+
+```sh
+LAYER_READERS=@vault-team layer --repo mono.git notify list --kind refused
+LAYER_READERS=@vault-team layer --repo mono.git notify list --kind broken
+```
+
+`broken`: an accepted push broke a hidden layer (log kind `error`).
+`refused`: a refused push, redacted for the pusher. `ack` covers both
+kinds. The hook does not run `layer.notifyHook` for a refused push. It
+waits at most 2 seconds for the lock of the log; then the records go
+nowhere, and the error goes to `layer-notify.err`.
+
 **W2: a commit message across a secret layer** (spec §8 rule 11). A
 commit that changes a secret layer and a public layer gets a warning.
 All readers of the public layer can read its message, author and date,

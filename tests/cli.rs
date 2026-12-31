@@ -3707,7 +3707,7 @@ fn pre_receive_secret_root_layer_refuses_and_names_nothing() {
     for word in ["vault", "core", "product", "legacy", "E4", "E5"] {
         assert!(!err.contains(word), "{word}: {err}");
     }
-    assert!(!mono.join("layer-notify.log").exists());
+    assert_no_broken_record(&mono);
 }
 
 #[test]
@@ -3723,7 +3723,7 @@ fn pre_receive_include_cycle_through_a_hidden_layer_stays_refused() {
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("error in a hidden layer"), "{err}");
     assert!(!err.contains("vault"), "{err}");
-    assert!(!mono.join("layer-notify.log").exists());
+    assert_no_broken_record(&mono);
 }
 
 #[test]
@@ -4183,4 +4183,326 @@ fn parity_secret_root_and_include_cycle_output_is_unchanged() {
         refused_tail(2, "HEAD -> main")
     );
     assert_eq!(pusher_sees(&work, &out), want);
+}
+
+/// The log has no record of rule 10 (an accepted push that breaks a
+/// hidden layer).
+fn assert_no_broken_record(mono: &Path) {
+    let text = fs::read_to_string(mono.join("layer-notify.log")).unwrap_or_default();
+    assert!(!text.lines().any(|l| l.starts_with("error\t")), "{text}");
+}
+
+/// `layer notify list <args>` for these readers, each line split at tabs.
+fn listed(mono: &Path, args: &[&str], readers: Option<&str>) -> Vec<Vec<String>> {
+    let out = notify(mono, &[&["list"][..], args].concat(), readers);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    stdout(&out)
+        .lines()
+        .map(|l| l.split('\t').map(str::to_string).collect())
+        .collect()
+}
+
+/// These principals see no record and their acks change nothing.
+fn assert_unseen(mono: &Path, who: &[Option<&str>]) {
+    let before = fs::read_to_string(mono.join("layer-notify.log")).unwrap();
+    for r in who {
+        for args in [
+            &["list"][..],
+            &["list", "--all"],
+            &["list", "--kind", "refused"],
+            &["list", "--kind", "broken"],
+            &["list", "--layer", "vault"],
+            &["list", "--layer", "core"],
+            &["ack"],
+            &["ack", "--layer", "vault"],
+            &["ack", "--layer", "core"],
+        ] {
+            let out = notify(mono, args, *r);
+            assert!(out.status.success(), "{r:?} {args:?}: {}", stderr(&out));
+            assert_eq!(stdout(&out), "", "{r:?} {args:?}");
+            assert_eq!(stderr(&out), "", "{r:?} {args:?}");
+        }
+    }
+    let after = fs::read_to_string(mono.join("layer-notify.log")).unwrap();
+    assert_eq!(before, after);
+}
+
+/// A listed refusal: (code, layer, path, commit, message), checked for
+/// its shape. Its ref is main, or `b<N>` for a commit on that branch.
+fn refusal_of(f: &[String]) -> (&str, &str, &str, &str, &str) {
+    assert_eq!(f.len(), 10, "{f:?}");
+    assert!(
+        f[2] == "refs/heads/main" || f[2].starts_with("refs/heads/b"),
+        "{f:?}"
+    );
+    assert_eq!(f[9], "refused", "{f:?}");
+    (&f[4], &f[5], &f[6], &f[3], &f[8])
+}
+
+#[test]
+fn refused_e10_and_e12_are_logged_for_readers_of_the_layer_only() {
+    let (_tmp, mono, work) = server();
+    let c = open_vault(&work);
+    let out = push_reader(&work, "HEAD:main", "@platform-team", None);
+    assert!(!out.status.success());
+    assert!(!stderr(&out).contains("vault"));
+    let vault = Some("@vault-team");
+    let lines = listed(&mono, &[], vault);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let (code, layer, path, commit, msg) = refusal_of(&lines[0]);
+    assert_eq!(
+        (code, layer, path, commit),
+        ("E10", "vault", "vault/LAYER.toml", &*c)
+    );
+    assert!(
+        msg.starts_with("layer file needs an owner (@vault-team)"),
+        "{msg}"
+    );
+    assert!(msg.ends_with("pusher owns @platform-team"), "{msg}");
+    assert_eq!(lines[0][7], "@vault-team");
+    let (code, layer, path, commit, msg) = refusal_of(&lines[1]);
+    assert_eq!((code, layer, path, commit), ("E12", "vault", "vault", &*c));
+    assert_eq!(msg, "commit changes the layer; pusher owns @platform-team");
+    assert_eq!(listed(&mono, &["--kind", "refused"], vault), lines);
+    assert!(listed(&mono, &["--kind", "broken"], vault).is_empty());
+    assert!(listed(&mono, &["--layer", "core"], vault).is_empty());
+
+    assert_unseen(&mono, &[None, Some(""), Some("@platform-team @core-team")]);
+    let out = notify(&mono, &["ack", "--layer", "vault"], vault);
+    assert_eq!(stdout(&out), "vault\t2\n");
+    assert!(listed(&mono, &[], vault).is_empty());
+    assert_eq!(listed(&mono, &["--all"], vault), lines);
+}
+
+#[test]
+fn refused_text_that_names_another_secret_layer_shows_redacted_to_others() {
+    let (_tmp, mono, work) = server();
+    let c = core_includes_vault(&work);
+    assert!(
+        !push_reader(&work, "HEAD:main", "@core-team", None)
+            .status
+            .success()
+    );
+    // E11 in core names vault; the plain E8 is not logged.
+    let log = fs::read_to_string(mono.join("layer-notify.log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.starts_with("refused\t"), "{log}");
+    assert!(log.ends_with("\tvault\n"), "{log}");
+    let vault = Some("@vault-team");
+    let lines = listed(&mono, &[], vault);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let full = (
+        "E11",
+        "core",
+        "core/LAYER.toml",
+        &*c,
+        "public layer includes secret layer vault",
+    );
+    assert_eq!(refusal_of(&lines[0]), full);
+    // Core is public, but the text names vault: others see what the
+    // pusher saw.
+    for r in [None, Some(""), Some("@core-team")] {
+        let lines = listed(&mono, &[], r);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].join("\t").contains("vault"), "{lines:?}");
+        let short = ("E11", "core", "", &*c, "error in a hidden layer");
+        assert_eq!(refusal_of(&lines[0]), short);
+    }
+    // An ack covers only records that its caller saw.
+    let out = notify(&mono, &["ack", "--layer", "core"], None);
+    assert_eq!(stdout(&out), "core\t1\n");
+    assert!(listed(&mono, &[], vault).is_empty());
+    assert_eq!(refusal_of(&listed(&mono, &["--all"], vault)[0]), full);
+}
+
+#[test]
+fn refused_push_never_waits_long_for_the_log_lock() {
+    let (_tmp, mono, work) = server();
+    let log = fs::File::create(mono.join("layer-notify.log")).unwrap();
+    log.lock().unwrap();
+    let c = open_vault(&work);
+    let start = std::time::Instant::now();
+    let out = push_reader(&work, "HEAD:main", "@platform-team", None);
+    let took = start.elapsed();
+    let want = format!(
+        "{}{}{}",
+        remote("E10\t\t\terror in a hidden layer; in refs/heads/main"),
+        remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &c[..12])),
+        refused_tail(2, "HEAD -> main")
+    );
+    assert_eq!(pusher_sees(&work, &out), want);
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    let err = fs::read_to_string(mono.join("layer-notify.err")).unwrap();
+    assert!(err.contains("not free"), "{err}");
+    log.unlock().unwrap();
+    assert_eq!(
+        fs::read_to_string(mono.join("layer-notify.log")).unwrap(),
+        ""
+    );
+}
+
+/// Push several refspecs at once.
+fn push_refs(work: &Path, refspecs: &[&str], owners: &str, readers: Option<&str>) -> Output {
+    let path = format!(
+        "{}:{}",
+        Path::new(BIN).parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(work)
+        .args(["push", "-q", "origin"])
+        .args(refspecs)
+        .env("PATH", path)
+        .env("LAYER_OWNERS", owners);
+    match readers {
+        Some(r) => cmd.env("LAYER_READERS", r),
+        None => cmd.env_remove("LAYER_READERS"),
+    };
+    cmd.output().unwrap()
+}
+
+#[test]
+fn parity_two_refs_in_one_push_output_is_unchanged() {
+    let (_tmp, _mono, work) = server();
+    let c = edit_vault_and_platform(&work);
+    let out = push_refs(&work, &["HEAD:main", "HEAD:refs/heads/x"], "", None);
+    let line = |r: &str| remote(&format!("{E12_LINE}\t({} in refs/heads/{r})", &c[..12]));
+    let want = format!(
+        "{}{}{}To MONO\n ! [remote rejected] HEAD -> main (pre-receive hook declined)\n \
+         ! [remote rejected] HEAD -> x (pre-receive hook declined)\n\
+         error: failed to push some refs to 'MONO'\n",
+        line("main"),
+        line("x"),
+        remote("layer: push refused: 2 errors (spec §8)"),
+    );
+    assert_eq!(pusher_sees(&work, &out), want);
+}
+
+#[test]
+fn refused_push_under_a_secret_root_is_logged_for_root_readers() {
+    let (_tmp, mono, work) = server();
+    let c = secret_root_drop_legacy(&work);
+    assert!(
+        !push_reader(&work, "HEAD:main", "", Some("@vault-team"))
+            .status
+            .success()
+    );
+    assert_unseen(&mono, &[None, Some("@vault-team @core-team")]);
+    let lines = listed(&mono, &[], Some("@root-team"));
+    let got: Vec<_> = lines.iter().map(|f| refusal_of(f)).collect();
+    let why = "commit changes the layer; pusher owns ";
+    assert_eq!(
+        got,
+        [
+            ("E12", ".", ".", &*c, why),
+            ("E12", "core", "core", &*c, why)
+        ]
+    );
+    assert_no_broken_record(&mono);
+}
+
+#[test]
+fn refused_merge_and_force_push_log_the_reason() {
+    let (_tmp, mono, work) = server();
+    let (main, b) = hidden_fork(&work);
+    let tree = rev(&work, "b^{tree}");
+    let m = merge_commit(&work, &tree, &[&main, &b]);
+    assert!(
+        !push_reader(&work, &format!("{m}:main"), "", None)
+            .status
+            .success()
+    );
+    let old = rev(&work, &format!("{main}~1"));
+    let out = push_reader(&work, &format!("+{main}~1:main"), "", None);
+    assert!(!out.status.success());
+    let lines = listed(&mono, &[], Some("@vault-team"));
+    let got: Vec<_> = lines.iter().map(|f| refusal_of(f)).collect();
+    let owns = "pusher owns ";
+    assert_eq!(
+        got,
+        [
+            (
+                "E12",
+                "vault",
+                "vault",
+                &*m,
+                &*format!("merge differs from the server merge in the layer; {owns}")
+            ),
+            (
+                "E12",
+                "vault",
+                "vault",
+                &*old,
+                &*format!("push is not a fast-forward and changes the layer; {owns}")
+            ),
+        ]
+    );
+    assert_unseen(&mono, &[None, Some("@platform-team")]);
+}
+
+#[test]
+fn refused_log_errors_never_change_the_refusal() {
+    let (_tmp, mono, work) = server();
+    fs::create_dir(mono.join("layer-notify.log")).unwrap();
+    let c = open_vault(&work);
+    let out = push_reader(&work, "HEAD:main", "@platform-team", None);
+    let want = format!(
+        "{}{}{}",
+        remote("E10\t\t\terror in a hidden layer; in refs/heads/main"),
+        remote(&format!("{E12_LINE}\t({} in refs/heads/main)", &c[..12])),
+        refused_tail(2, "HEAD -> main")
+    );
+    assert_eq!(pusher_sees(&work, &out), want);
+    let err = fs::read_to_string(mono.join("layer-notify.err")).unwrap();
+    assert!(err.contains("layer-notify.log"), "{err}");
+}
+
+#[test]
+fn refused_concurrent_pushes_keep_every_record_whole() {
+    let (_tmp, mono, work) = server();
+    // A broken (rule 10) record first: the kinds list apart.
+    vault_overrides_extra(&work);
+    break_vault(&work, "drop extra");
+    assert!(push_reader(&work, "HEAD:main", "", None).status.success());
+    let n = 6;
+    let mut commits = Vec::new();
+    for i in 0..n {
+        let b = format!("b{i}");
+        assert!(
+            git(&work, &["checkout", "-qb", &b, "main"])
+                .status
+                .success()
+        );
+        fs::write(work.join("vault/keys.txt"), format!("{i}\n")).unwrap();
+        assert!(git(&work, &["commit", "-qam", &b]).status.success());
+        commits.push(rev(&work, "HEAD"));
+    }
+    let pushes: Vec<_> = (0..n)
+        .map(|i| {
+            let work = work.clone();
+            std::thread::spawn(move || {
+                push_reader(&work, &format!("b{i}:refs/heads/b{i}"), "", None)
+            })
+        })
+        .collect();
+    for p in pushes {
+        let out = p.join().unwrap();
+        assert!(!out.status.success());
+        assert!(!stderr(&out).contains("vault"), "{}", stderr(&out));
+    }
+    let vault = Some("@vault-team");
+    assert_eq!(listed(&mono, &["--kind", "broken"], vault).len(), 2);
+    let lines = listed(&mono, &["--kind", "refused"], vault);
+    let mut got: Vec<(String, String)> = lines
+        .iter()
+        .map(|f| (f[2].clone(), refusal_of(f).3.to_string()))
+        .collect();
+    got.sort();
+    let want: Vec<(String, String)> = (0..n)
+        .map(|i| (format!("refs/heads/b{i}"), commits[i].clone()))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(listed(&mono, &[], vault).len(), 2 + n);
 }

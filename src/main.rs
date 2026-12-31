@@ -182,6 +182,7 @@ enum Cmd {
 enum NotifyCmd {
     /// Print one line per record that is not acknowledged:
     /// `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message`.
+    /// A refused push adds `<TAB>refused` to its records.
     List {
         /// Only the records of this layer.
         #[arg(long)]
@@ -189,6 +190,11 @@ enum NotifyCmd {
         /// Also the acknowledged records.
         #[arg(long)]
         all: bool,
+        /// Only the records of this kind: `broken` (an accepted push broke
+        /// a hidden layer) or `refused` (a refused push, redacted for the
+        /// pusher).
+        #[arg(long)]
+        kind: Option<NotifyKind>,
     },
     /// Acknowledge the records, so that `list` does not show them again.
     /// Prints `layer<TAB>count` for each layer.
@@ -256,6 +262,12 @@ struct CiArgs {
     /// workflow `::error` annotations.
     #[arg(long, value_enum, default_value_t = CiFormat::Plain)]
     format: CiFormat,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum NotifyKind {
+    Broken,
+    Refused,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1198,6 +1210,8 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
     let warn = warn_cross_secret(git);
     // Errors in hidden layers, for their owners (rule 10).
     let mut found = Vec::new();
+    // The full text of redacted refusals, for their readers (rule 12).
+    let mut redacted = Vec::new();
     for line in input.lines() {
         let [old, new, name] = line.split(' ').collect::<Vec<_>>()[..] else {
             bail!("bad pre-receive line: {line}");
@@ -1230,11 +1244,27 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
         let (net, added): (Vec<&Finding>, Vec<&Finding>) =
             findings.iter().partition(|f| f.commit.is_none());
         for f in net {
-            hidden.report(f.diag.code, &f.diag.to_string(), &format!("; in {name}"));
+            if hidden.report(f.diag.code, &f.diag.to_string(), &format!("; in {name}")) {
+                redacted.push(refusal(name, new, &f.diag, &repos));
+            }
             refused += 1;
         }
         // S3: hidden layers keep their content.
-        refused += hidden.kept(git, base.as_deref(), new, name)?;
+        let mut changed = Vec::new();
+        refused += hidden.kept(git, base.as_deref(), new, name, &mut changed)?;
+        for k in changed {
+            let r = notify::Record {
+                time: notify::now(),
+                refname: name.to_string(),
+                commit: k.commit,
+                code: "E12".to_string(),
+                owners: layer_owners(&repos, &k.dir),
+                layer: k.dir.clone(),
+                path: k.dir,
+                msg: format!("{}; {who}", k.why),
+            };
+            redacted.push((r, Vec::new()));
+        }
         let tip = repos.last().expect("the new tip");
         for f in added {
             let c = f.commit.as_deref().unwrap_or_default();
@@ -1245,7 +1275,9 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
                 continue;
             }
             let suffix = format!("\t({} in {name})", &c[..12]);
-            hidden.report(f.diag.code, &f.diag.to_string(), &suffix);
+            if hidden.report(f.diag.code, &f.diag.to_string(), &suffix) {
+                redacted.push(refusal(name, c, &f.diag, &repos));
+            }
             refused += 1;
         }
         if warn {
@@ -1254,11 +1286,74 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
     }
     if refused > 0 {
         eprintln!("layer: push refused: {refused} errors (spec §8)");
+        notify_refused(git, &redacted);
     } else {
         notify_owners(git, &found);
     }
     Ok(exit(refused > 0))
 }
+
+/// The resolved owners of `layer` in the newest of `repos` that has it,
+/// comma separated.
+fn layer_owners(repos: &[Repo], layer: &str) -> String {
+    repos
+        .iter()
+        .rev()
+        .find(|r| r.layers.contains_key(layer))
+        .map(|r| {
+            let owners: Vec<String> = r.resolved_owners(layer).into_iter().collect();
+            owners.join(",")
+        })
+        .unwrap_or_default()
+}
+
+/// The record of a redacted refusal (spec §8 rule 12), with the layers
+/// other than its own (and the root) whose ID is in its text. A principal
+/// must read each of them, at the current tip, to see the full text.
+fn refusal(refname: &str, commit: &str, d: &Diag, repos: &[Repo]) -> (notify::Record, Vec<String>) {
+    let text = d.to_string();
+    let also: BTreeSet<String> = repos
+        .iter()
+        .flat_map(|r| r.layers.keys())
+        .filter(|id| *id != ROOT && **id != d.layer && text.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let r = notify::Record {
+        time: notify::now(),
+        refname: refname.to_string(),
+        commit: commit.to_string(),
+        code: d.code.to_string(),
+        layer: d.layer.clone(),
+        path: d.path.clone(),
+        owners: layer_owners(repos, &d.layer),
+        msg: d.msg.clone(),
+    };
+    (r, also.into_iter().collect())
+}
+
+/// Rule 12: append the full text of the redacted refusals to the notify
+/// log. It runs after the hook printed its last line, never fails the
+/// push, prints nothing and waits at most `REFUSED_LOCK_WAIT` for the lock. It does not run `layer.notifyHook`. Its
+/// errors go to the same file as those of rule 10.
+fn notify_refused(git: &Git, records: &[(notify::Record, Vec<String>)]) {
+    if records.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = records
+        .iter()
+        .map(|(r, also)| r.refused_line(also))
+        .collect();
+    if let Err(e) = git
+        .git_path(notify::LOG)
+        .and_then(|log| notify::append_within(&log, &lines, Some(REFUSED_LOCK_WAIT)))
+        && let Ok(err) = git.git_path(notify::ERR)
+    {
+        notify::note(&err, &format!("{e:#}"));
+    }
+}
+
+/// The longest wait of a refused push for the lock of the notify log.
+const REFUSED_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The notify record of an error in a hidden layer (spec §8 rule 10).
 fn notify_record(refname: &str, commit: &str, d: &Diag, tip: &Repo) -> notify::Record {
@@ -1452,36 +1547,55 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
     Ok(exit(errors > 0))
 }
 
-/// `layer notify list` and `layer notify ack` (spec §8 rule 10). Only the
-/// records of layers at `rev` that the names in LAYER_READERS may read
-/// show: for other layers the output is the same as for no record.
+/// `layer notify list` and `layer notify ack` (spec §8 rules 10, 12). Only
+/// the records of layers at `rev` that the names in LAYER_READERS may read
+/// show: for other layers the output is the same as for no record. A
+/// refusal whose text names another layer that they may not read shows
+/// redacted, as the pusher saw it. So each reader of a layer sees each of
+/// its records, and an ack covers only records that its caller saw.
 fn notify_cmd(git: &Git, rev: &str, cmd: NotifyCmd) -> Result<ExitCode> {
     let readers = name_set(&std::env::var(READERS_ENV).unwrap_or_default());
     let repo = load_layers(git, rev)?;
     let log = git.git_path(notify::LOG)?;
     let text = notify::read(&log)?;
     let entries = notify::parse(&text);
-    let shown = |layer: &str, only: &Option<String>| {
-        only.as_ref().is_none_or(|l| l == layer)
-            && repo.layers.contains_key(layer)
-            && repo.can_read(layer, &readers)
+    let readable = |layer: &str| repo.layers.contains_key(layer) && repo.can_read(layer, &readers);
+    let shown = |l: &notify::Listed, only: &Option<String>| {
+        let layer = l.record.layer.as_str();
+        only.as_ref().is_none_or(|o| o == layer) && readable(layer)
     };
     match cmd {
-        NotifyCmd::List { layer, all } => {
-            for (id, r) in notify::records(&entries, all) {
-                if shown(&r.layer, &layer) {
-                    let line = r.line();
-                    let rest = line.split_once('\t').map_or("", |(_, rest)| rest);
-                    println!("{id}\t{rest}");
+        NotifyCmd::List { layer, all, kind } => {
+            for l in notify::listed(&entries, all) {
+                let want = kind.is_none_or(|k| (k == NotifyKind::Refused) == l.refused.is_some());
+                if !shown(&l, &layer) || !want {
+                    continue;
                 }
+                let line = match l.refused {
+                    None => l.record.line(),
+                    Some(also) if also.iter().all(|a| readable(a)) => l.record.line() + "\trefused",
+                    // The text names a layer that the principal may not
+                    // read: show it as the pusher saw it.
+                    Some(_) => {
+                        notify::Record {
+                            path: String::new(),
+                            msg: "error in a hidden layer".to_string(),
+                            ..l.record.clone()
+                        }
+                        .line()
+                            + "\trefused"
+                    }
+                };
+                let rest = line.split_once('\t').map_or("", |(_, rest)| rest);
+                println!("{}\t{rest}", l.id);
             }
         }
         NotifyCmd::Ack { layer, upto } => {
             let mut last: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-            for (id, r) in notify::records(&entries, false) {
-                if shown(&r.layer, &layer) && upto.is_none_or(|u| id <= u) {
-                    let e = last.entry(r.layer.as_str()).or_default();
-                    *e = (id, e.1 + 1);
+            for l in notify::listed(&entries, false) {
+                if shown(&l, &layer) && upto.is_none_or(|u| l.id <= u) {
+                    let e = last.entry(l.record.layer.as_str()).or_default();
+                    *e = (l.id, e.1 + 1);
                 }
             }
             let now = notify::now();
@@ -1518,6 +1632,14 @@ struct Hidden {
 
 const E12: &str = "E12\t\t\tpush changes a layer the pusher may not read";
 
+/// A hidden directory that a commit (or the net change of a push that is
+/// not a fast-forward, at its new tip) does not keep (E12), and why.
+struct Changed {
+    commit: String,
+    dir: String,
+    why: &'static str,
+}
+
 impl Hidden {
     fn new(repos: &[Repo], readers: &BTreeSet<String>) -> Self {
         let dirs: BTreeSet<String> = repos
@@ -1549,13 +1671,15 @@ impl Hidden {
     }
 
     /// Print a diagnostic. It names no hidden layer or path: if its text
-    /// has a hidden layer ID, only the code shows.
-    fn report(&self, code: &str, body: &str, suffix: &str) {
-        if self.redacts(body) {
+    /// has a hidden layer ID, only the code shows. Returns true then.
+    fn report(&self, code: &str, body: &str, suffix: &str) -> bool {
+        let redact = self.redacts(body);
+        if redact {
             eprintln!("{code}\t\t\terror in a hidden layer{suffix}");
         } else {
             eprintln!("{body}{suffix}");
         }
+        redact
     }
 
     /// The tree (or blob) ID of each hidden directory at `rev`.
@@ -1567,8 +1691,15 @@ impl Hidden {
     /// root commit: from the base); a merge whose parents differ there
     /// takes the server's 3-way merge, with no conflict. A push that is not
     /// a fast-forward keeps each hidden directory of the base. Returns the
-    /// number of errors.
-    fn kept(&self, git: &Git, base: Option<&str>, new: &str, name: &str) -> Result<usize> {
+    /// number of errors, and adds the directories of each to `changed`.
+    fn kept(
+        &self,
+        git: &Git,
+        base: Option<&str>,
+        new: &str,
+        name: &str,
+        changed: &mut Vec<Changed>,
+    ) -> Result<usize> {
         if self.dirs.is_empty() {
             return Ok(0);
         }
@@ -1577,31 +1708,63 @@ impl Hidden {
             Some(b) => self.trees(git, b)?,
             None => none,
         };
+        let mut add = |commit: &str, i: usize, why: &'static str| {
+            changed.push(Changed {
+                commit: commit.to_string(),
+                dir: self.dirs.get(i).cloned().unwrap_or_default(),
+                why,
+            })
+        };
+        let differ = |a: &[Option<String>], b: &[Option<String>]| {
+            (0..a.len().max(b.len()))
+                .filter(|&i| a.get(i) != b.get(i))
+                .collect::<Vec<_>>()
+        };
         let mut refused = 0;
         for c in git.new_commits(new)? {
             let mine = self.trees(git, &c)?;
             let parents = git.parents(&c)?;
-            let ok = match parents.as_slice() {
-                [] => mine == at_base,
-                [p] => mine == self.trees(git, p)?,
-                ps => self.merge_kept(git, ps, &mine)?,
+            let bad: Vec<(usize, &'static str)> = match parents.as_slice() {
+                [] => differ(&mine, &at_base)
+                    .into_iter()
+                    .map(|i| (i, "root commit differs from the base in the layer"))
+                    .collect(),
+                [p] => differ(&mine, &self.trees(git, p)?)
+                    .into_iter()
+                    .map(|i| (i, "commit changes the layer"))
+                    .collect(),
+                ps => self.merge_kept(git, ps, &mine)?.into_iter().collect(),
             };
-            if !ok {
+            if !bad.is_empty() {
                 eprintln!("{E12}\t({} in {name})", &c[..12]);
                 refused += 1;
+            }
+            for (i, why) in bad {
+                add(&c, i, why);
             }
         }
         if let Some(b) = base
             && !git.is_ancestor(b, new)?
-            && self.trees(git, new)? != at_base
         {
-            eprintln!("{E12}\t(net change of {name}, not a fast-forward)");
-            refused += 1;
+            let bad = differ(&self.trees(git, new)?, &at_base);
+            if !bad.is_empty() {
+                eprintln!("{E12}\t(net change of {name}, not a fast-forward)");
+                refused += 1;
+            }
+            for i in bad {
+                add(new, i, "push is not a fast-forward and changes the layer");
+            }
         }
         Ok(refused)
     }
 
-    fn merge_kept(&self, git: &Git, parents: &[String], mine: &[Option<String>]) -> Result<bool> {
+    /// The first hidden directory that a merge does not keep, and why.
+    fn merge_kept(
+        &self,
+        git: &Git,
+        parents: &[String],
+        mine: &[Option<String>],
+    ) -> Result<Option<(usize, &'static str)>> {
         let at = parents
             .iter()
             .map(|p| self.trees(git, p))
@@ -1610,27 +1773,38 @@ impl Hidden {
         for (i, dir) in self.dirs.iter().enumerate() {
             if at.iter().all(|t| t[i] == at[0][i]) {
                 if mine[i] != at[0][i] {
-                    return Ok(false);
+                    return Ok(Some((i, "merge changes the layer where its parents agree")));
                 }
                 continue;
             }
             // The parents differ here: only the server's merge keeps the
             // hidden changes of both. The pusher cannot resolve a conflict.
-            let [a, b] = parents else { return Ok(false) };
+            let [a, b] = parents else {
+                return Ok(Some((
+                    i,
+                    "merge of more than two parents that differ in the layer",
+                )));
+            };
             if merged.is_none() {
                 merged = Some(git.merge_tree(a, b)?);
             }
             let Some(Some((tree, conflicts))) = &merged else {
-                return Ok(false);
+                return Ok(Some((i, "the server cannot merge the parents")));
             };
             if conflicts.iter().any(|p| dir == ROOT || under(p, dir)) {
-                return Ok(false);
+                return Ok(Some((
+                    i,
+                    "the server merge of the parents has a conflict in the layer",
+                )));
             }
             if mine[i] != git.tree_at(tree, dir) {
-                return Ok(false);
+                return Ok(Some((
+                    i,
+                    "merge differs from the server merge in the layer",
+                )));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 }
 
