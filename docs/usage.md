@@ -639,6 +639,27 @@ Persistent=true
 WantedBy=timers.target
 ```
 
+Review in a web UI: forge mode (`docs/review-forge.md`). Forgejo serves
+one audience mirror. A user pushes a topic as a pull request, owners
+approve it in the web UI, and the merge button runs the same policy,
+trusted CI and push-back as `review=merge`:
+
+```sh
+# user: open or update a pull request
+git push origin HEAD:refs/for/layer/platform/main/fix-1
+# host, mirror user: the forge mirror and the mirror service
+nu scripts/audience-mirror.nu build public --forge --readers "" \
+  --upstream mono.git --state state --out <forgejo repos>/<org>/public.git
+nu scripts/audience-mirror.nu forge serve --state state --spool spool
+# host, Forgejo user: after Forgejo adopts the repo, the hook shims
+nu scripts/audience-mirror.nu forge install --repo <forgejo repos>/<org>/public.git --conf forge.nuon
+```
+
+`users.tsv` needs the column `forge_id` (the Forgejo user ID of each
+user). A renamed Forgejo user is refused. The Forgejo user must not be
+able to read the state; run Forgejo and the mirror service as two OS
+users (`docs/review-forge.md` §6).
+
 ## 7. Performance switches
 
 For large views, three switches cut the cost of a jj layer workspace.
@@ -681,6 +702,7 @@ view update and the check-out path.
 | `josh-proxy-e2e` | josh-proxy clone and push, with the pre-receive hook. | `mise run josh-proxy-e2e` |
 | `josh-proxy-repro` | josh-proxy pack-limit repro. | `mise run josh-proxy-repro` |
 | `audience-mirror-e2e` | Mirror per audience, end to end. | `mise run audience-mirror-e2e` |
+| `audience-mirror-forge-e2e` | Forge mode with Forgejo (group F, macOS). Builds Forgejo once. Not in `ci`. | `mise run audience-mirror-forge-e2e` |
 | `audience-mirror-scale` | Mirror refresh timings. | `mise run audience-mirror-scale -- --files 100000 --layers 50` |
 | `jj-server-spike` | jj-layer on a local jj-server. | `mise run jj-server-spike -- --server-bin <dir>` |
 | `s3-up` | Start the local S3 test environment (`docs/s3.md`). | `mise run s3-up` |

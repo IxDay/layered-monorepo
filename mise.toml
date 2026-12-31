@@ -84,9 +84,17 @@ depends = ["release"]
 run = "nu scripts/josh-proxy-e2e.nu"
 
 [tasks.audience-mirror-e2e]
-description = "Mirror per audience, cases G1'-G6', C, K, B, GC, N, RV, A, T (docs/secret-layers.md §8, §10): [work] [--port N] [--loop N] [--only G,L,C,K,B,GC,N,R,A] [--bench N]"
+description = "Mirror per audience, cases G1'-G6', C, K, B, GC, N, RV, A, T (docs/secret-layers.md §8, §10): [work] [--port N] [--loop N] [--only G,L,C,K,B,GC,N,R,A,F] [--bench N]; group F: audience-mirror-forge-e2e"
 depends = ["release"]
 run = "nu scripts/audience-mirror-e2e.nu"
+
+[tasks.audience-mirror-forge-e2e]
+description = "Forge mode with Forgejo (macOS, sandbox-exec), cases FG0-FG11, FG7b, FR1, FE1, FI1-FI2 (docs/review-forge.md); builds Forgejo once; not in ci"
+depends = ["release"]
+run = [
+  "nu scripts/review-forge.nu build",
+  "nu scripts/audience-mirror-e2e.nu --only F",
+]
 
 [tasks.audience-mirror-scale]
 description = "Mirror refresh and push-back timings (docs/secret-layers.md §8.7): [--files N] [--layers N] [--verify] [--no-full] [--no-serial]"
