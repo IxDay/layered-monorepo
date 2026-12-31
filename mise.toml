@@ -136,7 +136,7 @@ depends = ["release"]
 run = "nu scripts/josh-proxy-repro.nu"
 
 [tasks.s3-up]
-description = "Start the local S3 test environment: kind + SeaweedFS (docs/s3.md)"
+description = "Start the local S3 test environment: kind + SeaweedFS, and the PostgreSQL backup bucket (docs/s3.md): [--workers N]"
 run = "nu scripts/s3-env.nu up"
 
 [tasks.s3-down]
@@ -172,7 +172,7 @@ description = "Test PostgreSQL TLS, pool exhaustion and a PostgreSQL failover dr
 run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-env.nu test-pg"
 
 [tasks.jj-server-test-failover]
-description = "Replicated PostgreSQL failover drill (deploy --pg cnpg): kill, network partition and switchover of the primary while a client reads and writes (docs/s3.md §9): --server-bin <dir> [--rounds N] [--events [kill partition switchover]] [--retry-secs N]"
+description = "Replicated PostgreSQL drills (deploy --pg cnpg): kill, partition, switchover, node loss of the primary, standbys cut off, while a client reads and writes; PITR (docs/s3.md §9): --server-bin <dir> [--rounds N] [--events kill,partition,switchover,node,standby,standbys] [--hold-secs N] [--retry-secs N] [--pitr]"
 run = "cargo build --release --locked --bin layer && cargo build --release --locked --manifest-path crates/jj-layer-server/Cargo.toml --bins --examples && nu scripts/jj-server-env.nu test-failover"
 
 [tasks.jj-server-undeploy]

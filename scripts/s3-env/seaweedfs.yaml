@@ -10,6 +10,8 @@ metadata:
   name: seaweedfs
 ---
 # Test-only S3 identity. These values are fixed and public: not secrets.
+# `s3-env.nu up` adds a second identity with generated keys for the
+# PostgreSQL backup bucket only; those keys are never in this file.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -46,6 +48,14 @@ spec:
       labels:
         app: seaweedfs
     spec:
+      # On the control plane, so that the loss of a worker node does not
+      # take the S3 store (`s3-env.nu up --workers N`).
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
       containers:
         - name: weed
           image: chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef
@@ -55,7 +65,7 @@ spec:
             - -ip=127.0.0.1
             - -ip.bind=0.0.0.0
             - -master.volumeSizeLimitMB=64
-            - -volume.max=16
+            - -volume.max=32
             - -filer
             - -s3
             - -s3.port=8333
@@ -82,7 +92,7 @@ spec:
       volumes:
         - name: data
           emptyDir:
-            sizeLimit: 2Gi
+            sizeLimit: 4Gi
         - name: s3-config
           configMap:
             name: seaweedfs-s3

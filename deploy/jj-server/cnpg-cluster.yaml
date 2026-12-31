@@ -1,10 +1,11 @@
 # Replicated PostgreSQL for jj-server in the kind test cluster
-# (docs/s3.md §9, "Replicated failover"). A CloudNativePG (CNPG) Cluster:
-# one primary and one streaming replica, with automatic failover. The
-# operator comes from the pinned release manifest that
-# `scripts/jj-server-env.nu deploy --pg cnpg` downloads and checks
-# (CNPG_VERSION and CNPG_SHA256 in that script).
-# TEST ONLY: no backups (production: docs/s3.md §10).
+# (docs/s3.md §9, "Replicated failover", "Three instances", "Backups and
+# PITR"). A CloudNativePG (CNPG) Cluster: one primary and two synchronous
+# standbys, with automatic failover, continuous WAL archiving and base
+# backups to the S3 bucket of deploy/jj-server/cnpg-backup.yaml (Barman
+# Cloud Plugin). The operator, cert-manager and the plugin come from the
+# pinned release manifests that `scripts/jj-server-env.nu deploy --pg cnpg`
+# downloads and checks (versions and SHA-256 in that script).
 #
 # jj-server connects to the Service pg-rw (the primary) with
 # sslmode=verify-full and the CA that CNPG makes (Secret pg-ca, key
@@ -16,16 +17,18 @@
 # The same PostgreSQL version as deploy/jj-server/postgres.yaml. Bump the
 # tag and the digest together.
 #
-# Needs the Secret jj-server-pg-app (type kubernetes.io/basic-auth, user jj):
-# `deploy --pg cnpg` makes it from the test password file. This file has no
-# credential.
+# Needs the Secret jj-server-pg-app (type kubernetes.io/basic-auth, user jj)
+# and the ObjectStore pg-backup: `deploy --pg cnpg` makes them. `deploy`
+# also sets the plugin parameter serverName to a new value per deploy, so
+# a new cluster never writes into the archive of an old one. This file has
+# no credential.
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
   name: pg
   namespace: jj-server
 spec:
-  instances: 2
+  instances: 3
   imageName: ghcr.io/cloudnative-pg/postgresql:17.12-minimal-trixie@sha256:9f6f30c5471cb84b79178a22c199ab0849dab41f2a167d7b454678b376a5cc8e
   # Fail over as soon as the primary is unhealthy (the default, explicit).
   failoverDelay: 0
@@ -36,16 +39,23 @@ spec:
   # pooled connections open, so the default (180 s) is mostly a wait.
   smartShutdownTimeout: 15
   enableSuperuserAccess: false
+  # One instance per node: a node loss takes one instance only. With one
+  # kind node, use `s3-env.nu up --workers 3`.
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
   postgresql:
-    # A commit returns after the replica has the WAL on disk, so a failover
-    # loses no acknowledged write. "preferred": with the replica gone, the
-    # primary goes on without it (with 2 instances, "required" stops all
-    # writes while the replica is down). Production: 3 instances and
-    # "required" (docs/s3.md §10).
+    # A commit returns after one of the two standbys has the WAL on disk
+    # (ANY 1). "required": with both standbys gone, commits wait; one
+    # standby is enough. failoverQuorum: the operator promotes a standby
+    # only if it can prove that the standby has every acknowledged commit
+    # (with 3 instances: both standbys must answer). Decisions in
+    # docs/s3.md §9, "Three instances".
     synchronous:
       method: any
       number: 1
-      dataDurability: preferred
+      dataDurability: required
+      failoverQuorum: true
     parameters:
       max_connections: "100"
     # After the fixed rules of CNPG (local peer, streaming_replica with a
@@ -55,6 +65,13 @@ spec:
       - hostssl all jj all scram-sha-256
       - hostnossl all all 0.0.0.0/0 reject
       - hostnossl all all ::/0 reject
+  # WAL archiving and base backups through the Barman Cloud Plugin
+  # (ObjectStore pg-backup, deploy/jj-server/cnpg-backup.yaml).
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: pg-backup
   bootstrap:
     initdb:
       database: jj
