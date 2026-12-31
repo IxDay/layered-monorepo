@@ -858,6 +858,11 @@ Short answer:
 - The filter time grows with the filter size, not only with the number
   of commits. A 1-part filter walks the 1,328 commits in 0.14 s. A
   79-part filter (the org layer) takes 1.82 s.
+- The history shape changes only the org filter. On one interleaved
+  mainline, where each commit carries all 11 repos and changes one, the
+  org filter takes 2.03 s against 1.69 s for the same commits joined by
+  merges (+20%). The other 5 filters, the clones, fetches, pushes and
+  the new mapping cost the same in both shapes (§10.3.1).
 - A new mapping needs no server-side commit in our design. The note in
   the plan comes from Josh `workspace.josh` files, which we do not use.
   A new `include` is a normal `LAYER.toml` commit. The clone of the new
@@ -872,6 +877,7 @@ Short answer:
 | Repo | The DHHwasRight monorepo (`scripts/dhh-fixture.nu`, `docs/usage.md` §3.5): 11 public repos, 2,646 files, 79 layers. |
 | Snapshot variant | `mono.git`: one commit (plus the bench commit). |
 | History variant | `mono-history.git` (`dhh-fixture.nu --history`): the same tip tree, with the full history of each repo at its pin: 1,327 commits, 1,328 with the bench commit. brocanth has 1,155 commits and 86 merges; the other 10 repos have 4-32 commits each. |
+| Interleaved variant | `mono-interleaved.git` (`dhh-fixture.nu --interleaved`): the same 1,317 repo commits on one mainline, plus one commit that adds the layer files: 1,318 commits, 1,319 with the bench commit. 880 mainline commits, 87 merges. §10.3.1. |
 | Bench commit | `scripts/josh-real.nu` adds one commit to each variant. Each brocanth crate includes its workspace dependencies (`[dependencies]` and `[build-dependencies]` of its `Cargo.toml`: the real graph; 57 crates get an `include`). The org layer gets `owners = ["@dhh"]`, so that a `LAYER.toml` change can pass the pre-receive hook. The shared fixture does not change: other results say "the crate includes nothing" (`docs/jj.md`). |
 | josh-proxy | 26.12.4, `--no-background`, default `--cache-duration 0`. Upstream: `examples/git-http.rs`, with the pre-receive hook. |
 | Client | git 2.56.1, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`. Clones use `--no-checkout`; the checkout is its own row. |
@@ -882,8 +888,9 @@ To repeat:
 
 ```sh
 mise install
-mise run dhh-fixture -- --history   # fetches the 11 full histories once
-mise run josh-real -- --runs 5      # about 65 min on a busy machine
+mise run dhh-fixture -- --history --interleaved  # fetches the 11 full histories once
+mise run josh-real -- --runs 5 --variants snapshot,history     # about 65 min on a busy machine
+mise run josh-real -- --runs 5 --variants history,interleaved  # §10.3.1: about 50 min
 ```
 
 How the history is built (`history` in `dhh-fixture.nu`): Git fetches
@@ -898,6 +905,22 @@ addresses). A chain of 2-parent merges then joins the 11 histories, as a
 subtree-merge import does. The last merge takes the snapshot tree. The
 script checks that the tip tree is the snapshot tree. The build takes
 5 s and gives the same commit ID each time.
+
+How the interleaved history is built (`interleaved` in
+`dhh-fixture.nu`): the first-parent chains of the 11 repos go onto one
+mainline in committer-date order (then author date, then repo name),
+and each repo keeps its own order. A mainline commit is the previous
+mainline commit with `DHHwasRight/<repo>` set to the original tree, so
+it changes one repo and carries the other repos at their latest state.
+A brocanth commit off its first-parent chain (a branch) gets the mono
+commits of its original parents as parents, and the tree of its first
+mono parent with `DHHwasRight/brocanth` set: the branch forks from the
+mainline state at its fork point. A mainline merge gets the previous
+mainline commit as first parent. A last commit adds the layer files.
+The script checks the `DHHwasRight/<repo>` tree of each of the 1,317
+commits, the repos of the last mainline commit against the pins, and
+the tip tree against the snapshot tree. Two builds give the same commit
+ID; the merge-chain variant keeps its commit ID.
 
 ### 10.2 Layers
 
@@ -985,6 +1008,83 @@ Notes:
   brocanth-cli, at most 0.04 s for the others. At 1M files (§7.3) the
   checkout was most of the clone.
 
+### 10.3.1 Merge chain against one interleaved mainline
+
+Question: does the merge-chain shape make the filters look cheaper than
+a real monorepo, where each commit carries the whole tree and changes
+one repo?
+
+Run: `josh-real --variants history,interleaved`, 2026-12-31 20:13-21:03
+UTC, the same machine. The script runs each step layer by layer, first
+the merge-chain variant and then the interleaved one, so both see about
+the same load. Median of 5 runs; min-max in brackets. 1-minute load at
+the runs 8.2-11.8 (the script waited 32 times); no run crossed a sleep.
+
+| Step | Shape | org | jt | brocanth | scaffold | bundle | cli |
+|---|---|---|---|---|---|---|---|
+| CLI: first filter | merges | 1.69 (1.68-1.74) | 0.13 | 1.66 (1.56-1.96) | 0.21 | 0.19 | 1.36 (1.32-1.39) |
+| | interleaved | **2.03 (1.96-2.14)** | 0.14 | 1.70 (1.62-2.05) | 0.21 | 0.20 | 1.35 (1.22-3.42) |
+| CLI: again | both | 0.03-0.04 | 0.04 | 0.03-0.04 | 0.03 | 0.02-0.03 | 0.03-0.04 |
+| Proxy-cold clone | merges | 3.76 | 1.49 | 3.10 | 2.32 | 1.77 | 4.55 |
+| | interleaved | 3.82 | 1.61 | 3.09 | 2.27 | 1.90 | 3.58 |
+| New filter: ls-remote | merges | 1.26 | 0.28 | 2.55 (0.87-3.57) | 0.46 | 0.51 | 1.15 |
+| | interleaved | 1.47 (1.22-1.69) | 0.28 | 0.94 | 0.79 (0.40-1.31) | 0.45 | 0.90 |
+| New filter: clone after it | merges | 1.60 | 0.58 | 2.48 | 0.87 | 0.79 | 2.46 |
+| | interleaved | 1.68 | 0.57 | 1.80 | 0.68 | 0.73 | 2.09 |
+| Warm clone | merges | 0.58 | 0.58 | 0.64 | 0.55 | 0.69 | 1.56 |
+| | interleaved | 0.57 | 0.48 | 0.57 | 0.55 | 0.61 | 1.77 |
+| Fetch after 1 upstream commit | merges | 0.72 | 0.77 | 0.86 | 0.64 | 0.75 | 0.85 |
+| | interleaved | 0.84 | 0.75 | 0.66 | 0.60 | 0.80 | 0.85 |
+| Push 1 commit, with hook | merges | 1.03 | 1.10 | 1.08 | 1.06 | 1.27 | 1.14 |
+| | interleaved | 1.06 | 1.12 | 1.42 | 0.97 | 1.23 | 1.21 |
+
+New mapping (5 includes on brocanth-scaffold, §10.4):
+
+| Step | Merges | Interleaved |
+|---|---|---|
+| Push of the `LAYER.toml` change (old filter) | 1.42 s | 1.11 s |
+| First clone of the new filter, warm proxy | 1.14 s (0.73-1.21) | 0.85 s (0.78-1.04) |
+| CLI: first filter of the new filter | 0.27 s | 0.27 s |
+| Old clone moves to the new filter (fetch) | 1.73 s | 1.38 s |
+
+Facts (the same in both shapes unless given):
+
+| Fact | Value |
+|---|---|
+| Commits / merges / distinct trees in the CLI result | org 2/0/2, jt 8/0/8, brocanth 681/80/668, scaffold 106/25/93, bundle 6/1/5, cli 977/83/967. |
+| Filtered commit IDs equal to the merge-chain result | All but the commits above the last repo commit: jt 7 of 8, brocanth 680 of 681, scaffold 105 of 106, bundle 5 of 6, cli 975 of 977, org 0 of 2. Those commits (the layer-file commit and the bench commit) differ in the two variants. |
+| Clone objects / pack | The same: for example cli 30,249 objects, 23.3 MiB. |
+| Proxy cache after one layer | Mirror 29 MiB in both; overlay and sled cache within 1 MiB. |
+| Merges kept in the jt result | 0 in both. On the interleaved mainline a brocanth branch carries an old `jt` tree, and its merge has two parents with different jt trees; Josh still keeps no merge in the jt result. |
+
+Notes:
+
+- **Only the org filter costs more on the interleaved mainline:** 2.03 s
+  against 1.69 s, and the min-max ranges do not overlap. That is 1.54 s
+  per 1k upstream commits against 1.27 s. The org filter is 2 files and
+  78 excludes over the whole `DHHwasRight` tree. In the merge chain, the
+  `DHHwasRight` tree of a brocanth commit holds only brocanth, so the
+  excludes of the other repos find nothing. On the interleaved mainline,
+  each commit holds all the repos that exist at that time, so each
+  exclude applies, and each commit has a new `DHHwasRight` tree that
+  the filter must rebuild. Josh caches by tree ID, so the unchanged repo
+  subtrees cost little, and the cost grows by 20% only.
+- **The 1-part filters and the brocanth and cli filters cost the same.**
+  Their parts all point below `DHHwasRight/brocanth` or
+  `DHHwasRight/jt`. That subtree is the same in both shapes: a commit of
+  another repo leaves it unchanged, Josh finds its filtered tree in the
+  cache and drops the commit. The jt filter walks all upstream commits
+  (1,319 or 1,328) in 0.13-0.14 s in both shapes. The concern of the
+  first review (a filter that skips most commits costs more per commit
+  on one mainline) does not show here.
+- **The filtered history is the same.** The 1-repo filters give the
+  same commit IDs in both shapes up to the last repo commit. So the
+  clones, fetches and pushes move the same objects, and their times
+  differ only by noise. Where the medians differ (brocanth new filter
+  2.55 against 0.94 s, cli proxy-cold 4.55 against 3.58 s), the
+  merge-chain runs have a wide range, and the faster shape changes from
+  row to row.
+
 ### 10.4 A new mapping
 
 Each run adds one more `include` to `brocanth-scaffold` (a crate with no
@@ -1035,10 +1135,13 @@ design:
 
 - 1,328 commits is a small history. Do not extrapolate the "per 1k
   commits" row: it depends on the filter size and on the shape.
-- Merges join the histories, so a commit of one repo does not carry the
-  later changes of the other repos. A monorepo with one interleaved line
-  can cost more per commit for a filter that skips most commits. One
-  reviewer asked for that shape; it is not measured.
+- The history shape: measured in §10.3.1. One interleaved mainline makes
+  the org filter 20% more expensive and changes nothing else. The
+  fixture still has limits: brocanth has 88% of the commits, so "a
+  filter that skips most commits" is mostly a jt or crate filter over
+  brocanth commits. No commit changes two repos, and each repo joins
+  the mainline at its first commit, not at one import date. A monorepo
+  with many merges between busy teams can differ.
 - All "cold" rows are Josh-cold, not OS-cold: macOS keeps the files in
   its cache.
 - The upstream and the proxy run on one machine (localhost): no network
@@ -1059,8 +1162,22 @@ answered seven questions. Taken:
 |---|---|---|
 | Include-heavy layer | Each crate includes its workspace dependencies (the real Cargo graph, no dev-dependencies), in a bench-only commit. Measure brocanth-cli. | All four reviewers. Closures are recursive (spec §2). Dev-dependencies can make a cycle (E8). |
 | History import | A `git fast-import` stream from `git log`, one `M 040000 <tree>` per commit, tip tree checked. | All four. No blob data, no Josh in the input, and the tree check proves the result. Messages replaced (two reviewers): they can carry e-mail addresses. |
-| Which history | All 11 repos, joined by a chain of 2-parent merges. | Both repo reviewers. One bundle reviewer asked for an octopus merge, the other for one interleaved line (§10.5). |
+| Which history | All 11 repos, joined by a chain of 2-parent merges. | Both repo reviewers. One bundle reviewer asked for an octopus merge, the other for one interleaved line (measured later: §10.3.1). |
 | Cold | Three states: empty cache, new filter with a warm mirror, warm. A new process for each cold run, `--no-background`. | All four: memory caches and background maintenance make a restart alone, or a copied cache, not cold. |
 | Push | With and without the hook. | Three of four. |
 | Layers | org, jt (control), brocanth, a crate with many commits and one with few, brocanth-cli. | Three of four: choose crates by commit count. |
 | New mapping | 5 different includes on one warm proxy (no copied cache), plus fan-out, old-clone push, switch and rebase. | No copied cache (one reviewer: a copy can break the sled cache); fan-out and rebase (three reviewers). |
+
+The interleaved variant (§10.3.1): four more reviewers (two read the
+repo, two read only a design brief) answered seven questions. All four
+agreed on each decision. Taken:
+
+| Question | Decision | Why |
+|---|---|---|
+| Mainline shape | Keep the merges: brocanth branches fork from the mainline state at their fork point. Not a fully linear line, not first-parent only. | A linear line makes the brocanth folder flip between branch states (trees that no real repo has). First-parent only drops 434 commits, so the shape and the count change together. |
+| Order key | Committer date, then author date, then repo name; each repo keeps its own order. | The committer date is when a commit landed; rebased commits keep old author dates. |
+| Layer files | One last commit, as in the merge-chain variant. | One variable at a time: the org layer keeps 2 commits in both shapes. |
+| Baseline | Run the merge-chain variant again in the same run, layer by layer next to the interleaved one. | At a load of 8-12, numbers from another session cannot show a 20% difference. |
+| New mapping | On both history variants. | One variant alone gives nothing to compare. |
+| Checks | The repo tree of each commit, the last mainline commit against the pins, the tip against the snapshot; filtered commit IDs compared across the shapes. | The tip check alone does not prove the middle of the history (three reviewers). Equal filtered IDs prove that only the cost differs (one reviewer). |
+| Facts | Commits, merges and distinct trees per filter; clone objects; proxy cache size. | They explain a time difference that comes from a different result (all four). |
