@@ -213,7 +213,7 @@ Status (2026-12-30), from `docs/phase4.md` §3, `docs/jj-vfs-eval.md`,
 | Watchman, workspace clone (`jj layer-add --from`, macOS), parallel first check-out (8 threads) | Go, built | `docs/phase4.md` §3.1, §3.2, §3.4 |
 | jj-vfs as the file system | Wait: Linux only, writes need a jj fork. Review each quarter, first 2027-03 | `docs/jj-vfs-eval.md` §4 |
 | jj-server as the store | Go as an optional store. No-go as the main store | `docs/jj-vfs-eval.md` §6.7 |
-| jj-server state on S3-compatible storage, PostgreSQL with 2 replicas, TokenReview auth, TLS proxy, client retry | Done in a test cluster (below) | `docs/s3.md` §5-9 |
+| jj-server state on S3-compatible storage, PostgreSQL with 2 replicas, TokenReview auth, TLS proxy, client retry | Done in a test cluster (below) | `docs/s3.md` §5-10 |
 | Tree clone: enter a layer on demand. Git: `layer clone`, `enter`, `leave`, `ls`, sparse index, no skeleton. jj: `jj layer-enter`, `layer-leave`, `layer-ls`. Both: pipelined enter. jj: pruned closure walk, one walk per closure directory | Built. At 1M files and 5,001 layers: Git clone 1.3 s, enter 0.15-0.37 s, leave 0.21 s, index 308 KB after one enter. jj enter 0.21-0.39 s, leave 0.15 s | spec §3.5, `docs/usage.md` §3.5, `docs/scale.md` "Tree clone" to "jj tree clone", `docs/jj.md` §8 |
 | Our own VFS (NFS front-end) | Not needed: the target scale (§5 question 4, decided 2026-12-28) does not trigger stage 3 | `docs/phase4.md` §2.c, §3 |
 
@@ -272,11 +272,13 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     server behind the proxy.
   - The plain gRPC port 8080 is open inside the cluster. Production must
     close it to all but the proxy, for example with a NetworkPolicy.
-  - One PostgreSQL instance with no replication, no backup and no TLS.
-    Production needs a managed or replicated PostgreSQL with backups,
-    point-in-time recovery and `sslmode=verify-full`. A failover can
-    take longer than the 10 s retry budget (§5 question 11: deferred
-    until jj-server has production users).
+  - One PostgreSQL instance with no replication and no backup. TLS with
+    `sslmode=verify-full` is on since 2026-12-31. Production needs a
+    managed or replicated PostgreSQL with backups and point-in-time
+    recovery (`docs/s3.md` §10). A failover can take longer than the
+    10 s retry budget: set `JJ_LAYER_SERVER_RETRY_SECS` above the
+    measured failover (§5 question 11: deferred until jj-server has
+    production users; kind tests done).
   - Test size: one kind node, a repo of 2,117 files, 2 writing clients,
     about 11k database rows (SQLite mode: a 1.4 MB file). SeaweedFS
     keeps its data in an `emptyDir`.
@@ -368,14 +370,24 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
 11. ~~High availability~~ Answered (decided 2026-12-28): jj-server on
     PostgreSQL with 2+ replicas; tested in kind with 0 failed client
     commands during kills and rollouts (`docs/s3.md` §9). Production
-    database: deferred (decided 2026-12-30) until jj-server has
-    production users. Reason: no user needs it now. Direction for then:
-    a dedicated managed PostgreSQL (or physical replication with
-    point-in-time recovery), `sslmode=verify-full`, one measured
-    failover, and `JJ_LAYER_SERVER_RETRY_SECS` above that failover
-    time. When the pool of jj-server waits too long for a connection,
-    it returns `ResourceExhausted`. Work to make the client retry it is
-    in progress.
+    database: still deferred (decided 2026-12-30) until jj-server has
+    production users. Reason: no user needs it now. The kind tests for
+    it are done (2026-12-31, `docs/s3.md` §9, "Production tests"):
+    TLS with `sslmode=verify-full` (a wrong CA and a wrong host name
+    are refused); a full pool (`POSTGRES_MAX_CONNS=1`) gives
+    `ResourceExhausted`, which the client retries, and a hold past the
+    budget fails cleanly; `update_op_heads` fails cleanly and passes on
+    a rerun; one PostgreSQL instance is back in about 2 s after a
+    restart, and in 15 to 26 s after repeated crashes (kubelet
+    back-off). Recommended for production clients:
+    `JJ_LAYER_SERVER_RETRY_SECS` = 1.5 times the measured failover, at
+    least 30 s.
+    The plan for then is `docs/s3.md` §10: a dedicated cloud-managed
+    PostgreSQL, or a Kubernetes PostgreSQL operator, with PITR,
+    `sslmode=verify-full`, the connection rule, one measured failover,
+    and `JJ_LAYER_SERVER_RETRY_SECS` above that failover time. The
+    client retries the storage `ResourceExhausted` of a full pool
+    (built, `docs/s3.md` §8, "Storage overload").
 12. Client retry after a rollout: partly answered. `jj-layer-server`
     retries reads and content-addressed writes
     (`crates/jj-layer-server/src/retry.rs`, `docs/s3.md` §8, "Client
