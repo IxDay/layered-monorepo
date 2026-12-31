@@ -1254,6 +1254,8 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
     let warn = warn_cross_secret(git);
     // Errors in hidden layers, for their owners (rule 10).
     let mut found = Vec::new();
+    // Each ref update with its new commits, for the records of rule 10.
+    let mut updates = Vec::new();
     // The full text of redacted refusals, for their readers (rule 12).
     let mut redacted = Vec::new();
     for line in input.lines() {
@@ -1315,12 +1317,7 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             // Rule 10: an error in a layer that the pusher may not read
             // does not refuse the push. The pusher sees nothing of it.
             if hidden.hides(&f.diag.layer) {
-                let key = notify::Landed {
-                    refname: name.to_string(),
-                    old: old.to_string(),
-                    new: new.to_string(),
-                };
-                found.push((key, notify_record(name, c, &f.diag, tip)));
+                found.push(notify_record(name, c, &f.diag, tip));
                 continue;
             }
             let suffix = format!("\t({} in {name})", &c[..12]);
@@ -1332,6 +1329,12 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
         if warn {
             cross_secret_push(git, &repos, &readers, &change.commits, name)?;
         }
+        let key = notify::Landed {
+            refname: name.to_string(),
+            old: old.to_string(),
+            new: new.to_string(),
+        };
+        updates.push((key, change.commits));
     }
     if refused > 0 {
         eprintln!("layer: push refused: {refused} errors (spec §8)");
@@ -1339,9 +1342,39 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
         let owners = pusher.as_ref().map_or("-".to_string(), names);
         notify_refused(git, &redacted, &format!("{owners} {}", names(&readers)));
     } else {
-        notify_owners(git, &found);
+        notify_owners(git, &pending_records(&found, &updates));
     }
     Ok(exit(refused > 0))
+}
+
+/// Rule 10: each record once per ref update of the push whose new
+/// commits hold its commit, with that ref. A commit that one push sends
+/// to two refs is checked once, but either ref can land alone; the
+/// confirm step keeps one record per error (`notify::confirm`).
+fn pending_records(
+    found: &[notify::Record],
+    updates: &[(notify::Landed, Vec<String>)],
+) -> Vec<(notify::Landed, notify::Record)> {
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let sets: Vec<(&notify::Landed, BTreeSet<&str>)> = updates
+        .iter()
+        .map(|(k, c)| (k, c.iter().map(String::as_str).collect()))
+        .collect();
+    let mut out = Vec::new();
+    for r in found {
+        for (k, commits) in &sets {
+            if commits.contains(r.commit.as_str()) {
+                let r = notify::Record {
+                    refname: k.refname.clone(),
+                    ..r.clone()
+                };
+                out.push(((*k).clone(), r));
+            }
+        }
+    }
+    out
 }
 
 /// The resolved owners of `layer` in the newest of `repos` that has it,
@@ -1467,7 +1500,8 @@ fn notify_note(git: &Git, e: &anyhow::Error) {
 
 /// Rule 10, pre-receive: keep the records of an accepted push as pending,
 /// each with the ref update that must land. The post-receive hook moves
-/// them into the log (`post_receive`). It never fails the push and prints
+/// them into the log (`post_receive`). It waits for the log lock with no
+/// limit, as before: a dropped record is a lost notice. It never fails the push and prints
 /// nothing: its text can name a hidden layer. Its errors go to a file in
 /// the Git directory.
 fn notify_owners(git: &Git, records: &[(notify::Landed, notify::Record)]) {
@@ -1479,15 +1513,10 @@ fn notify_owners(git: &Git, records: &[(notify::Landed, notify::Record)]) {
     let r = git.git_path(notify::LOG).and_then(|log| {
         let pending = git.git_path(notify::PENDING)?;
         let now = notify::now_nanos();
-        notify::add_pending(&log, &pending, now, &lines, REFUSED_LOCK_WAIT)
+        notify::add_pending(&log, &pending, now, &lines)
     });
-    match r {
-        Ok(0) => {}
-        Ok(n) => notify_note(
-            git,
-            &anyhow::anyhow!("{n} pending records dropped: more than the limit"),
-        ),
-        Err(e) => notify_note(git, &e),
+    if let Err(e) = r {
+        notify_note(git, &e);
     }
 }
 
@@ -1538,8 +1567,8 @@ fn notify_confirm(git: &Git, landed: &[notify::Landed], wait: Option<std::time::
         notify_note(
             git,
             &anyhow::anyhow!(
-                "{} records confirmed late: no post-receive hook ran for their push \
-                 (is `layer hook post-receive` installed?)",
+                "{} records confirmed late: no post-receive hook confirmed their push \
+                 (is `layer hook post-receive` installed? a lock timeout or a crash?)",
                 c.late
             ),
         );

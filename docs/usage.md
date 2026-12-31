@@ -462,7 +462,11 @@ pending record per error. Git can still refuse the push after this hook:
 another hook refuses it, or a concurrent push moved the ref first. The
 post-receive hook gets only the ref updates that landed, and appends
 their records to `layer-notify.log` in the Git directory. So a record
-always names a commit that is on its ref. Git never serves these files.
+always names a commit that is on its ref. A commit pushed to two refs
+at once gets one record per error, under a ref that landed (the first
+in push order if both land). The pre-receive hook waits for the lock
+of the log with no limit, so it never drops a record. Git never serves
+these files.
 A push that also breaks a layer that the pusher may read is refused as
 before, and the output shows only that error.
 
