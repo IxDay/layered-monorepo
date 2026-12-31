@@ -89,7 +89,7 @@ depends = ["release"]
 run = "nu scripts/audience-mirror-e2e.nu"
 
 [tasks.audience-mirror-forge-e2e]
-description = "Forge mode with Forgejo (macOS, sandbox-exec), cases FG0-FG11, FG7b, FR1, FE1, FI1-FI2 (docs/review-forge.md); builds Forgejo once; not in ci"
+description = "Forge mode with Forgejo (macOS, sandbox-exec), cases FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1 (docs/review-forge.md); builds Forgejo once; not in ci"
 depends = ["release"]
 run = [
   "nu scripts/review-forge.nu build",

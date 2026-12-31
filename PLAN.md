@@ -339,8 +339,12 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
      `audience-mirror.nu` splits the forge side (no state access) from
      the mirror service through a spool; the push-back runs in a clean
      environment; users are keyed on the Forgejo ID. Tests: e2e group F
-     (`mise run audience-mirror-forge-e2e`). Production step: two OS
-     users.
+     (`mise run audience-mirror-forge-e2e`). Follow-up 2026-12-31: full
+     split. The service writes the forge repo only through Forgejo (git
+     over HTTP as a bot user) and never opens it, so the forge user's
+     repo config cannot act on the service. The service runs in its own
+     sandbox (the lock code no longer needs `/bin/ps`). Production step:
+     two OS users.
 4. ~~Target scale~~ Decided 2026-12-28: like the 1M test repo, about
    1M files, views of about 400k files, a few agents. Reason: at this
    scale the current work is enough, so Phase 4 needs no VFS (stage 3

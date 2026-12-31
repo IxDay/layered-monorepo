@@ -6,6 +6,12 @@ its review web UI. The policy code is the (a2) code in
 production conditions of the spike (`docs/review-forge-spike.md` §6, §7),
 the decisions, the tests and the production steps.
 
+Follow-up (2026-12-31): two open risks are closed. (1) Full split: the
+mirror service never opens the forge repo; it writes it only through
+Forgejo (git over HTTP as a bot user), so the repo config that the forge
+user controls cannot act on the service. (2) The service runs in its own
+sandbox; the lock code no longer starts `/bin/ps`. Decisions D14-D19.
+
 ## 1. How to run
 
 ```sh
@@ -17,7 +23,7 @@ nu scripts/audience-mirror-e2e.nu --only F [--forge-port 3939] [--forgejo <bin>]
 ```
 
 Group F is not in `mise run ci`: it needs the Forgejo build (Go, about
-1 min with 2 jobs) and macOS `sandbox-exec`. The build downloads
+1.5 min with 2 jobs) and macOS `sandbox-exec`. The build downloads
 `forgejo-src-17.0.5.tar.gz` to a file, checks its SHA-256 against the
 pinned value and the release's `.sha256` file, and only then extracts
 it. It deletes the source and the Go caches after the build. All files
@@ -27,17 +33,22 @@ Set up a forge for one audience (commands of a host; the e2e does the
 same):
 
 ```sh
-# service side (the mirror user): the mirror, flagged as a forge mirror
-nu scripts/audience-mirror.nu build public --forge --readers "" \
-  --upstream mono.git --state state --out <forgejo repos>/<org>/public.git
-nu scripts/audience-mirror.nu forge serve --state state --spool spool &
-# forge side (the Forgejo user): adopt the repo in Forgejo, then
+# forge side (the Forgejo user): make the repo in Forgejo (empty, no
+# branch protection on layer/**), give the bot user write access, then
 nu scripts/audience-mirror.nu forge install --repo <forgejo repos>/<org>/public.git --conf forge.nuon
+# service side (the mirror user): fill the forge repo over HTTP as the bot
+nu scripts/audience-mirror.nu build public --forge --readers "" \
+  --upstream mono.git --state state --out https://<forge>/<org>/public.git \
+  --forge-token bot.token
+nu scripts/audience-mirror.nu forge serve --state state --spool spool &
 ```
 
-`forge.nuon` (forge side): `{url, repo, token, spool, audience}`. `token`
-is the file of a Forgejo token with scope `read:repository`. `users.tsv`
-(state) gets the column `forge_id`: the Forgejo user ID of each user.
+`forge.nuon` (forge side): `{url, repo, token, spool, audience, bot}`.
+`token` is the file of a Forgejo token with scope `read:repository`;
+`bot` is the Forgejo user ID of the bot. The bot's token (scope
+`write:repository`) is the service's: `build --forge-token` copies it to
+`<state>/forge/<audience>.token`. `users.tsv` (state) gets the column
+`forge_id`: the Forgejo user ID of each user.
 
 ## 2. Design
 
@@ -52,9 +63,12 @@ is the file of a Forgejo token with scope `read:repository`. `users.tsv`
      3 pack of the pushed objects ────┼── spool ──>          push-back (author), marker on
      4 wait for the answer   <────────┼── res/ ───          the layer ref
    receive-pack sets the layer ref    │                post-receive: drop marker, refresh (M1)
-   forge hook post-receive ───────────┼── spool ──>  refresh pushes into the forge repo
-                                      │              (no hook runs, no alternates)
- never opens: state, builder.git, upstream          never runs: forge hooks or Forgejo data
+   forge hook post-receive ───────────┼── spool ──>  refresh: git push over HTTP as the bot
+ Forgejo ── git receive-pack (repo) <─┼── HTTP ────  (clean env, token header)
+   forge hook: bot push → no request; │
+   after a bot delete → gc            │
+ never opens: state, builder.git, upstream          never opens: the forge repo, Forgejo data
+ sandbox: forge (state denied)                      sandbox: service (writes only its own)
 ```
 
 - **Two processes, separate state.** The forge side has `forge.nuon`,
@@ -92,13 +106,37 @@ is the file of a Forgejo token with scope `read:repository`. `users.tsv`
   `GIT_CONFIG_GLOBAL` = `<state>/gitconfig`, `GIT_CONFIG_NOSYSTEM=1`, and
   the `AUDIENCE_MIRROR_*` switches. The upstream push of every push-back
   (forge or git-http) runs with the same allowlist plus `LAYER_READERS`,
-  `LAYER_OWNERS` and `LAYER_MIRROR_PUSHBACK`.
-- **Service git in a forge-owned repo.** The forge user owns the repo,
-  so it controls its `hooks/` and `config`. Every service git call into
-  a mirror runs with `core.hooksPath=/dev/null` (`git-mirror`); a push
-  from the builder puts it in `--receive-pack`, because a local
-  transport drops the client's `-c` options. A mirror with
-  `objects/info/alternates` is refused.
+  `LAYER_OWNERS` and `LAYER_MIRROR_PUSHBACK`. Every git call to the forge
+  (`forge-git`) runs with the same allowlist, `TMPDIR` in the state, and
+  the bot's token as `http.extraHeader` from the env (never in argv),
+  `http.followRedirects=false` and no credential helper.
+- **Full split (D14).** The forge user owns the forge repo, so it
+  controls its `hooks/` and `config`. The service never opens it: it
+  reads the forge refs with `git ls-remote <url>` (each name and ID is
+  checked) and pushes the refresh from the builder with `git push
+  --porcelain --force-with-lease <url>` as the bot. Forgejo's own
+  receive-pack writes the repo, runs Forgejo's hooks and updates its
+  branch table (FG10). The lease is checked by that receive-pack, so the
+  compare-and-swap of the refresh and the inflight marker (FR1) work as
+  before. `build --forge` takes the URL and never touches the repo;
+  `gc`, `review gc` and `review list` skip forge audiences.
+- **Bot pushes in the forge hook.** `forge.nuon` names the bot by its
+  Forgejo user ID (required: no bot, no push). A bot push runs Forgejo's
+  own check and then returns: it sends no request, because the refresh
+  holds `refresh.<branch>` and `mirror.<audience>` while it pushes, and a
+  request would wait for that refresh. After a delete by the bot (a layer
+  left the allowlist), the post-receive runs `git reflog expire
+  --expire=now --all` and `git gc --prune=now` in the forge's own repo
+  and prints `forge: gc: done`; the refresh fails if that line is
+  missing (D16). Forgejo branch protection on `layer/**` is off: Forgejo
+  refuses a delete of a protected branch even for the bot (D15).
+- **Service sandbox (D17, D18).** The service runs under its own
+  sandbox: writes only to the state, the upstream, the spool and its own
+  mirrors; no read of the forge's repos, database or tokens. The lock
+  code finds a dead holder with `kill -0` (not the setuid `/bin/ps`,
+  which a sandboxed process may not start). The spool is forge data:
+  `serve` refuses a request or pack that is not a regular file, or a
+  request over 1 MB.
 - **Identity (condition 5).** `forge-user` finds the `users.tsv` row by
   `forge_id`. No row, or a pusher ID of 0, is refused. A login that
   differs from the row is a rename and is refused. A renamed or unknown
@@ -122,7 +160,7 @@ round covered eight questions.
 | D8 | Form of the forge merge | A direct entry; the policy refactored into `merge-policy` | all four | No temporary (a2) refs, no cleanup on refusal, no clash with `review gc`. The spike plan's "keep the (a2) refs as the record" is replaced by `review/forge.tsv` and `review/ci.tsv`. |
 | D9 | Race fix | Inflight marker on the layer ref | all four | No lock change. Holding the mirror lock across the ref update is impossible from a hook, and it would break the lock order. Test with a negative control (FR1n). |
 | D10 | Clean env | `env -i` allowlist for the handler and for the upstream push; HOME and global config in the state | all four | HOME was the spike's leak path. A file in the state (not `/dev/null`) for the global config, so a host can add `safe.directory` when users are split (C2, F2). |
-| D11 | Service git in the forge repo | `core.hooksPath=/dev/null` on every call, `--receive-pack` for pushes, refuse alternates; production rule documented; a forge-side sync is the later step | C1, C2, F2 (F1: forge-side sync now) | Closes the hooks and alternates paths at low cost. Git has no switch to ignore repo config, so the boundary is partial until the service stops writing into the forge repo (§6 item 3). |
+| D11 | Service git in the forge repo | `core.hooksPath=/dev/null` on every call, `--receive-pack` for pushes, refuse alternates; production rule documented; a forge-side sync is the later step | C1, C2, F2 (F1: forge-side sync now) | Superseded by D14 (the service no longer runs git in the forge repo). Git has no switch to ignore repo config, so this boundary was partial. |
 | D12 | Identity | `forge_id` column; renames and unknown IDs refused; a renamed approver does not count | all four (drop rule: F2) | Dropping an approver only lowers the count, so it adds no risk; a refused pusher, poster or merger fails the push. |
 | D13 | Isolation proof without sudo | Forgejo (and every hook) under `sandbox-exec` with the state, upstream and fixture denied; the path guard; a probe from inside the hook; store and output oracles | all four (sandbox is one proof, not the whole proof) | The OS enforces the deny for the whole Forgejo process tree. The guard is defence in depth. A Linux CI job with two users is the later full proof. |
 
@@ -146,8 +184,50 @@ Reviewer facts checked:
 - C2 (from memory): "Forgejo has a setting that forbids username
   changes". Not found in the 17.0.5 source (`modules/setting/service.go`).
 - Found in the runs: a sandboxed process may not start the setuid
-  `/bin/ps`, which the lock code uses. So only the forge side runs in a
-  sandbox; the service runs with the hostile env (FE1).
+  `/bin/ps`, which the lock code used. So in that round only the forge
+  side ran in a sandbox. D17 removed `/bin/ps`; the service now runs in a
+  sandbox too, and still with the hostile env (FE1).
+
+Second round (owner instruction of 2026-12-31: close risks (1) and (2)
+of §6). Same four reviewers (bundle: the questions, this document, the
+script and the e2e group), six questions.
+
+| # | Choice | Taken | Votes | Reason |
+|---|---|---|---|---|
+| D14 | Full split | The service pushes the refresh to the forge over HTTP as a bot user; it reads the forge refs with `ls-remote`; it never opens the forge repo | all four | (b) "Forgejo pulls" needs a forge-side sync process (a Forgejo pull mirror is read-only: no pull requests) and moves the compare-and-swap out of the state, where the inflight markers are. (c) "git on a copy with the config off" cannot work: receive-pack into the real repo still reads its `config`. (a) keeps the lease, the inflight marker (FR1) and the lock order; Forgejo also keeps its branch table (FG10). |
+| D15 | Branch protection on `layer/**` | Off | all four | Forgejo refuses a delete of a protected branch absolutely, and a non-fast-forward unless allowlisted (`routers/private/hook_pre_receive.go`). The bot must delete the ref of a revoked layer. The forge hook already refuses git deletes and non-fast-forwards of users. The API delete runs `git branch -D` with no hook (`services/repository/branch.go`): it removes a ref that the audience may read anyway, and the next refresh restores it (FG9). |
+| D16 | Objects of a revoked layer in the forge repo | The forge hook's post-receive of a bot push with a delete runs the gc in the forge's own repo; the refresh checks its `forge: gc: done` line | all four | Runs before the bot push returns, like the old service gc. Forgejo's cron gc has no fixed time; a forge daemon adds a process. |
+| D17 | Stale locks without `/bin/ps` | Holder `pid=..;host=..;since=..`; dead only when `kill -0` says "No such process" (C locale); otherwise the timeout | all four (F2 also: a `ps` start-time check on the stale path) | A reused PID only delays a take-over until the timeout; it never makes a second holder. The nushell `ps` costs about 200 ms per call. Nushell has no flock. |
+| D18 | Service sandbox | Writes only to the state, the upstream, the spool and the service's own mirrors (and `/dev`); reads denied for the forge's repos, database, `app.ini`, hook token and the test secrets; `TMPDIR` in the state. The e2e wraps `forge serve`, every service command and the upstream post-receive; the post-receive shim exits first for a push-back (a nested `sandbox-exec` fails) | C1, C2, F1 (F2: route the upstream refresh through `serve` instead) | The post-receive of a push-back does nothing and already runs in the service sandbox. Routing every refresh through `serve` is a larger change; production on Linux uses the OS users of §6 item 1, where `sandbox-exec` does not exist. |
+| D19 | Hardening from the review | The bot check in both hooks before any spool I/O; `forge.nuon` must name the bot; the `LAYER_MIRROR_REFRESH` skip of the forge hook is gone; every git call to the forge in a clean env with the token in an env header, no redirects, no credential helper; the `ls-remote` answer is validated; spool files must be regular files (request at most 1 MB) | all four (each item from one or more) | Without the bot check in the post-receive, the refresh would wait for itself until the lock timeout (C1, C2, F1, F2). The refresh inherits the env of its caller (C2: `url.insteadOf`, `http.proxy`), so FE1b tests that. The spool is forge data (F2: a symlink or a FIFO). |
+
+Reviewer facts checked (second round):
+
+- F1: "gc takes the branch refresh locks unsorted, so it can deadlock with
+  the round of `main`" is wrong: `known-branches` puts `main` first.
+- C1, C2, F1, F2: "a reused PID never lets two holders in" is right, but
+  the timeout path takes over a holder that still runs (a gc or a full
+  refresh longer than 600 s). This is not new; `docs/secret-layers.md`
+  §8 now says so.
+- C2 (experiments): in SBPL a later filtered rule beats an earlier one,
+  and a filtered allow beats an unfiltered `(deny file-write*)`; rules
+  match resolved paths; `mktemp` needs a writable `TMPDIR`. The service
+  profile follows this order. Found in the runs: a read deny of a
+  directory also blocks `mkdir -p` below it, so the profile allows the
+  metadata of that directory.
+- F2: "FH1 can never fire" (the keys of the instruction run nothing in a
+  bare repo, and the service opens no repo). Taken: FH1 has a positive
+  control (the old local transport runs the planted
+  `core.alternateRefsCommand` from `include.path` outside the forge), and
+  counts the canaries that Forgejo's own git runs during the case.
+- C1: "Forgejo may lock the repo while a user's push is in its
+  post-receive, so the bot push of the M1 refresh may hang". Not seen:
+  FG1, FG6, FR1 and FL1 pass.
+- Not changed (out of scope, from F2): the take-over guard has a
+  check-then-remove race after a guard older than 30 s; a forge-side
+  `gc --prune=now` can race a concurrent user push into the forge repo
+  (the old service gc had the same race: the mirror lock never held off
+  Forgejo).
 
 ## 4. How the five conditions are met
 
@@ -156,14 +236,14 @@ Reviewer facts checked:
 | 1 | Forge mode in `audience-mirror.nu`; thin shim | `forge hook`, `forge install`, `forge serve`, `forge handle`; the shim is two lines of `#!/bin/sh` | FG0-FG11 |
 | 2 | Race between the upstream push and the ref update | Marker on the layer ref | FR1 (refresh during a 5 s delay after the upstream push: the ref stays, the merge lands); FR1n (marker on another ref: the refresh moves the ref, the merge fails with the commit upstream) |
 | 3 | Clean env for the push-back | `env -i` allowlist (`clean-env`) | FE1: the service runs with HOME, XDG, `GIT_CONFIG_*` and `GIT_CONFIG_PARAMETERS` all set to accept-all hooks with a canary. FG1 and FG7 are still refused by E10, and no canary appears. Control: the same env on a plain push skips the upstream hook and the sealed edit lands. |
-| 4 | Forgejo cannot read `builder.git` | Two processes, separate state, spool, pack transfer, path guard; production: two users (§6) | FI1: a probe from inside the forge hook cannot read `state/config.nuon`; `cat` from the Forgejo sandbox fails; the guard refuses a state accessor; no forge output holds an upstream commit ID or the state path. FG8: no hidden object in the forge repo, no upstream commit ID in `forgejo.db`. FI2: hooks planted in the forge repo never run from service git; a planted alternates file is refused. |
+| 4 | Forgejo cannot read `builder.git` | Two processes, separate state, spool, pack transfer, path guard; production: two users (§6) | FI1: a probe from inside the forge hook cannot read `state/config.nuon`; `cat` from the Forgejo sandbox fails; the guard refuses a state accessor; no forge output holds an upstream commit ID or the state path. FG8: no hidden object in the forge repo, no upstream commit ID in `forgejo.db`. Full split (D14): FH1 (a hostile repo config runs nothing in the service; positive control on the old transport), FI2 (planted hooks and alternates never act in the service), FS1 (the service sandbox denies the forge's files; the old transport fails in it). |
 | 5 | Users keyed on the Forgejo ID; renames refused | `forge_id`, `forge-user` | FG11: the admin renames erin; her web edit is refused ("renames are refused"), her approval does not count, the merge fails; a new user named erin (new ID) is refused ("unknown forge user") |
 
 ## 5. Results (run 2026-12-31, all pass)
 
 | Case | Check | Result |
 |---|---|---|
-| FG0 | Adopt (204), settings, branch protection, `forge install` shims | PASS |
+| FG0 | Forgejo makes the repo (201), settings, `forge install` shims (in the forge sandbox); `build --forge` in the service sandbox fills it over HTTP as the bot; all refs = filtered tips; the token is in the state | PASS |
 | FG1 | Direct pushes: alice's sealed edit refused by the upstream (E10); carol's lands; M1 | PASS |
 | FG2 | AGit pull request; diff = `git diff`; no branch; upstream unchanged | PASS |
 | FG3 | Merge with no approval: refused | PASS |
@@ -172,17 +252,24 @@ Reviewer facts checked:
 | FG6 | carol cannot merge; erin merges: lands, layer ref = head, M1, CI author alice, `forge.tsv` line | PASS |
 | FG7 | Trusted CI with the author's identity: alice's sealed edit refused, carol's lands | PASS |
 | FG7b | A pull request that adds the hidden vault layer to `include`: trusted CI fails with a redacted E11 (no `vault` in the output); the full text goes to `review/ci-notify.tsv` as one `refused` record (spec §8 rule 12), as RV9b for `review=merge` | PASS |
-| FG8 | Forge repo: 92 objects, 0 hidden; 0 upstream commit IDs in `forgejo.db` | PASS |
-| FG9 | Web edit lands through the hook; new branch refused; delete blocked; tag written without the hook | PASS (tag: INFO) |
-| FG10 | Branch API = Git; Forgejo's branch table stale (4 of 4) | INFO |
-| FR1, FR1n | Race and its negative control | PASS |
+| FG8 | Forge repo: 99 objects, 0 hidden; 0 upstream commit IDs in `forgejo.db` | PASS |
+| FG9 | Web edit lands through the hook; new branch refused; git delete refused ("delete refused"); API delete (no hook, no protection) removes the ref and the next refresh restores it, upstream unchanged; tag written without the hook | PASS (tag: INFO) |
+| FG10 | Branch API = Git and Forgejo's branch table = Git (0 of 4 stale): the bot pushes through Forgejo | PASS |
+| FR1, FR1n | Race and its negative control, the refresh over HTTP into the repo whose receive-pack waits in the hook | PASS |
 | FE1 | Hostile env | PASS |
-| FI1, FI2 | Isolation | PASS |
+| FE1b | A hostile HTTP env (`url.<forge>.insteadOf` and `http.proxy` to a dead port) on a refresh and on the upstream post-receive: the forge ref moves (control: `ls-remote` with that env fails) | PASS |
+| FI1, FI2 | Isolation; hooks and alternates planted in the forge repo: 0 run in the service | PASS |
+| FH1 | Hostile forge repo config (`core.fsmonitor`, `core.hooksPath`, filters, `core.sshCommand`, `include.path` with `core.alternateRefsCommand`, pager, editor, askPass, credential helper, gpg, diff): control (old local transport) runs `alternateRefsCommand` outside the forge; the service (upstream push, refresh outside and inside its sandbox, gc) runs 0 canaries; Forgejo's own git runs 6 (its repo, its sandbox); refs = filtered tips | PASS |
+| FS1 | Service sandbox: forge config, `forgejo.db` and the hook token unreadable, the forge repo unwritable, the state readable and writable; the old transport fails in it (exit 128); the sandboxed `serve` handled 20 requests | PASS |
+| FB1 | A bot push moves the forge ref with 0 spool requests; a wrong bot ID: the refresh is refused ("unknown forge user") in 2.1 s; fixed: the next refresh lands | PASS |
 | FG11 | Renames | PASS |
+| FL1 | 3 rounds of a forge merge + 2 refreshes + gc at once (2 s hold in each branch refresh): all done in 9.8-11.6 s (two runs), merges land, no take-over, no lock file left | PASS |
+| FV1 | Revocation: product leaves the public allowlist; the bot deletes its ref; 47 objects only product reached, 0 left in the forge; 0 unreachable objects | PASS |
 
-A merge that lands takes 4.1-6.0 s (FG6 and FG7, three runs) on the
-loaded test host (load 11-15), like the spike (4.0-5.3 s). A refused
-merge returns in 1.3-2.5 s (FR1n waits for its 5 s test delay).
+A merge that lands takes 5.0-7.3 s (FG6 and FG7, three runs) on the
+loaded test host (load 9-12); the first build took 4.1-6.0 s. The
+refresh now pushes over HTTP through Forgejo's hooks. A refused merge
+returns in 1.3-2.3 s (FR1n waits for its 5 s test delay).
 
 ## 6. Production steps (not done on the test machine)
 
@@ -191,25 +278,36 @@ merge returns in 1.3-2.5 s (FR1n waits for its 5 s test delay).
    is group-owned: `forgejo` may write `req/` and read `res/`; only
    `mirror` writes `work/` and `res/`. `forge.nuon` and the hook token
    belong to `forgejo`. Run `serve` from a service unit with a fixed
-   PATH of directories that `mirror` owns.
-2. **`safe.directory`.** With two users, git refuses the service's calls
-   into the forge repo ("dubious ownership"). Add `safe.directory = <forge
-   repo>` to `<state>/gitconfig` (the global config of the clean env).
-3. **The forge repo stays a partial boundary.** The service still runs
-   git in the forge repo for the refresh (with no hook and no
-   alternates). Repo config keys that git reads there stay under the
-   forge user's control. The full fix: the service keeps its own mirror,
-   and a forge-side process fetches from it (or the service pushes to
-   Forgejo over HTTP as a bot user, which also keeps Forgejo's branch
-   table in sync, FG10).
+   PATH of directories that `mirror` owns. Sandbox the unit as the e2e
+   does with `sandbox-exec` (D18), for example with systemd
+   `ProtectSystem=strict`, `ReadWritePaths=` the state, the upstream and
+   the spool, and `InaccessiblePaths=` the Forgejo data. The upstream
+   post-receive (a refresh) runs as the user that pushes to the upstream;
+   give it the same limits.
+2. **Bot user.** A Forgejo user with write access to the audience repos
+   only (no admin), a token with scope `write:repository`, its user ID in
+   `forge.nuon` (`bot`). The service keeps the token in
+   `<state>/forge/<audience>.token` (mode 0600) and sends it only to the
+   forge URL (no redirects). No branch protection on `layer/**` (D15);
+   protect tags instead (item 5). The service runs no git in the forge
+   repo, so it needs no `safe.directory` entry.
+3. **Closed: the forge repo boundary** (risk (1) of the first build).
+   The service no longer opens the forge repo (D14); FH1 shows that a
+   hostile repo config runs nothing in the service. What stays: Forgejo
+   reads its own repo config, so the forge user can break or refuse its
+   own writes (the refresh then fails and says so); the forge is trusted
+   for its own repo. A forge-side `gc --prune=now` after a revocation can
+   race a user push into the forge repo at the same moment (the old
+   service gc had the same race).
 4. **Trust.** The forge is trusted for identity, as `git http-backend`
    with `REMOTE_USER` is today: a compromised Forgejo can claim any user
    and any approval. The split protects the secrecy of the hidden layers
    and the service process, not the integrity of approvals.
-5. **Spike §7 items 3, 5, 7, 8 stay open:** Forgejo settings as code
-   (protected tags, one organization per audience), the branch table sync,
-   CI status on the PR, and Linux packaging (official binary or container
-   by digest). Revocation must also delete `refs/tags/*` and
-   `refs/pull/*` of a gone layer before `gc --prune=now`.
+5. **Spike §7 items 3, 7, 8 stay open:** Forgejo settings as code
+   (protected tags, one organization per audience), CI status on the PR,
+   and Linux packaging (official binary or container by digest). Item 5
+   (the branch table sync) is done: the bot pushes through Forgejo
+   (FG10). Revocation must also delete `refs/tags/*` and `refs/pull/*`
+   of a gone layer before the gc: FV1 tests a layer with no pull request.
 6. **Linux CI.** A GitHub job with two users and the forge group would
    prove the user split (runners have sudo). Not added.
