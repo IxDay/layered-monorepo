@@ -32,6 +32,12 @@
 # deploy/jj-server/tls-proxy.yaml. `test-auth` builds the client image
 # (deploy/jj-server/client.Dockerfile) if it is missing, starts the pods of
 # deploy/jj-server/sandbox.yaml and runs the client in them.
+#
+# PostgreSQL TLS (postgres mode, docs/s3.md §9): `deploy` also makes a
+# server certificate for PostgreSQL from the same test CA, and an unrelated
+# "wrong" CA. PostgreSQL refuses TCP without TLS; jj-server connects with
+# sslmode=verify-full and POSTGRES_CA_CERT. `test-pg` runs the (h) tests:
+# TLS refusals, a held connection pool, and a PostgreSQL failover drill.
 
 use jj-server-spike.nu [own-files biggest branch jj view-tree steps s3-keys s3-check new-client db-digest txid]
 
@@ -49,7 +55,14 @@ const REPLICA_PATH = "jj-server-kind"
 const MARKER = ".jj-server-env-work"
 # Postgres mode (deploy/jj-server/postgres.yaml).
 const PG_POD = "postgres-0"
+const PG_HOST = "postgres.jj-server.svc.cluster.local"
 const PG_URL_HOST = "postgres.jj-server.svc.cluster.local:5432"
+# test-pg: the bare test pods (not in the Service), the host port of the
+# port-forward to the pool pod, and the node container of the kind cluster.
+const TEST_POD_LABEL = "jj-server-test"
+const POOL_POD = "jj-server-pool"
+const POOL_PORT = 18883
+const KIND_NODE = "layered-s3-control-plane"
 # Host ports of `kubectl port-forward` to one jj-server pod each, in (d).
 const PF_PORTS = [18881 18882]
 # TokenReview and TLS (deploy/jj-server/tls-proxy.yaml, sandbox.yaml).
@@ -95,10 +108,10 @@ def apply-auth-secret [] {
 # Make the Secret jj-server-postgres from the password file: the password
 # (for the PostgreSQL pod) and the connection URL (for jj-server). The
 # Secret goes to kubectl through a pipe, not through an argument or stdout.
-# No TLS: the test database is inside the cluster (docs/s3.md §9).
+# TLS with sslmode=verify-full: the server certificate must come from the
+# CA of POSTGRES_CA_CERT and name PG_HOST (docs/s3.md §9).
 def apply-pg-secret [] {
-  if not (pg-password-file | path exists) { new-token (pg-password-file) }
-  let pw = open --raw (pg-password-file) | str trim
+  let pw = pg-password
   {
     apiVersion: v1
     kind: Secret
@@ -106,20 +119,44 @@ def apply-pg-secret [] {
     type: Opaque
     stringData: {
       password: $pw
-      url: $"postgres://jj:($pw)@($PG_URL_HOST)/jj?sslmode=disable"
+      url: (pg-url $PG_URL_HOST)
     }
   } | to yaml | kc apply -f - | ignore
 }
 
-# A test CA and a server certificate for the TLS proxy, made once per
-# cluster with openssl (a system tool, as curl and docker). ECDSA P-256,
-# valid 7 days. The keys are mode 0600 and never leave
-# .work.noindex/s3-env/tls (s3-down deletes it) except in the Secret
-# jj-server-tls. Only for the kind test cluster.
+def pg-password [] {
+  if not (pg-password-file | path exists) { new-token (pg-password-file) }
+  open --raw (pg-password-file) | str trim
+}
+
+# The connection URL for jj-server, with the password. Never printed.
+def pg-url [host_port: string] {
+  $"postgres://jj:(pg-password)@($host_port)/jj?sslmode=verify-full"
+}
+
+# The TLS files of PostgreSQL: the Secret postgres-tls (server certificate
+# and key, as file paths to kubectl) and the ConfigMap jj-server-pg-ca with
+# the test CA and the unrelated wrong CA (certificates only).
+def apply-pg-tls [] {
+  let f = test-ca
+  kc -n $NS create secret tls postgres-tls $"--cert=($f.pg_crt)" $"--key=($f.pg_key)" --dry-run=client -o yaml | kc apply -f - | ignore
+  kc -n $NS create configmap jj-server-pg-ca $"--from-file=ca.crt=($f.ca)" $"--from-file=wrong-ca.crt=($f.wrong_ca)" --dry-run=client -o yaml | kc apply -f - | ignore
+}
+
+# A test CA, a server certificate for the TLS proxy and one for PostgreSQL,
+# made once per cluster with openssl (a system tool, as curl and docker).
+# Also a "wrong" CA with the same subject but its own key, for the refusal
+# test of test-pg. ECDSA P-256, valid 7 days. The keys are mode 0600 and
+# never leave .work.noindex/s3-env/tls (s3-down deletes it) except in the
+# Secrets jj-server-tls and postgres-tls. Only for the kind test cluster.
 def test-ca [] {
   let d = tls-dir
-  let f = {ca_key: ($d | path join ca.key), ca: ($d | path join ca.crt), key: ($d | path join tls.key), csr: ($d | path join tls.csr), crt: ($d | path join tls.crt), cnf: ($d | path join openssl.cnf)}
-  if ($f.crt | path exists) { return $f }
+  let p = {|n| $d | path join $n }
+  let f = {
+    ca_key: (do $p ca.key), ca: (do $p ca.crt), key: (do $p tls.key), csr: (do $p tls.csr), crt: (do $p tls.crt), cnf: (do $p openssl.cnf)
+    pg_key: (do $p pg.key), pg_csr: (do $p pg.csr), pg_crt: (do $p pg.crt), wrong_key: (do $p wrong-ca.key), wrong_ca: (do $p wrong-ca.crt)
+  }
+  if ([$f.crt $f.pg_crt $f.wrong_ca] | all {|x| $x | path exists }) { return $f }
   mkdir $d
   [
     "[req]" "distinguished_name = dn" "prompt = no" "[dn]" "CN = unused"
@@ -127,13 +164,20 @@ def test-ca [] {
     "[server]" "basicConstraints = critical, CA:FALSE" "keyUsage = critical, digitalSignature" "extendedKeyUsage = serverAuth"
     $"subjectAltName = DNS:($TLS_HOST), DNS:jj-server-tls.jj-server.svc"
     "subjectKeyIdentifier = hash" "authorityKeyIdentifier = keyid"
+    "[pg]" "basicConstraints = critical, CA:FALSE" "keyUsage = critical, digitalSignature" "extendedKeyUsage = serverAuth"
+    $"subjectAltName = DNS:($PG_HOST), DNS:postgres.jj-server.svc, DNS:postgres"
+    "subjectKeyIdentifier = hash" "authorityKeyIdentifier = keyid"
   ] | str join "\n" | save --force $f.cnf
   # openssl writes into the existing files, so they keep mode 0600.
-  for k in [$f.ca_key $f.key] { touch $k; ^chmod 600 $k }
+  for k in [$f.ca_key $f.key $f.pg_key $f.wrong_key] { touch $k; ^chmod 600 $k }
   let ec = [-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc]
-  ^openssl req -x509 -new ...$ec -keyout $f.ca_key -out $f.ca -days 7 -subj "/CN=layered-monorepo test CA" -config $f.cnf -extensions ca
+  let subj = "/CN=layered-monorepo test CA"
+  ^openssl req -x509 -new ...$ec -keyout $f.ca_key -out $f.ca -days 7 -subj $subj -config $f.cnf -extensions ca
   ^openssl req -new ...$ec -keyout $f.key -out $f.csr -subj $"/CN=($TLS_HOST)" -config $f.cnf
   ^openssl x509 -req -in $f.csr -CA $f.ca -CAkey $f.ca_key -set_serial (random int 1..2147483647) -days 7 -extfile $f.cnf -extensions server -out $f.crt
+  ^openssl req -new ...$ec -keyout $f.pg_key -out $f.pg_csr -subj $"/CN=($PG_HOST)" -config $f.cnf
+  ^openssl x509 -req -in $f.pg_csr -CA $f.ca -CAkey $f.ca_key -set_serial (random int 1..2147483647) -days 7 -extfile $f.cnf -extensions pg -out $f.pg_crt
+  ^openssl req -x509 -new ...$ec -keyout $f.wrong_key -out $f.wrong_ca -days 7 -subj $subj -config $f.cnf -extensions ca
   $f
 }
 
@@ -321,11 +365,13 @@ def layer-read [ws: path, args: list<string>] {
   let r = with-env {JJ_LOG: "jj_layer_server=debug"} {
     do { cd $ws; ^$env.JJ_LAYER_BIN --ignore-working-copy ...$args } | complete
   }
+  let retry_lines = $r.stderr | ansi strip | lines | where $it =~ "; retrying"
   {
     start: $t0
     exit: $r.exit_code
     secs: (secs-since $t0)
-    retries: ($r.stderr | lines | where $it =~ "; retrying" | length)
+    retries: ($retry_lines | length)
+    retried_calls: ($retry_lines | parse --regex 'jj-server (?<call>\w+) failed' | get call | uniq)
     error: (if $r.exit_code != 0 { $r.stderr | ansi strip | lines | where $it !~ "DEBUG|; retrying" | str join " | " | str substring 0..400 })
     stderr: (if $r.exit_code != 0 { $r.stderr | ansi strip })
   }
@@ -408,18 +454,19 @@ def restart-loop [ws: path, n: int, work: path] {
 }
 
 # A write by the layer client. A failed write must fail cleanly: the
-# script runs it again, at most 5 times, 1 s apart; one run must pass.
-# `bookmark set` is idempotent, so a rerun after a lost answer passes too.
-def write-cmd [ws: path, args: list<string>] {
+# script runs it again, at most `reruns` times (default 5), 1 s apart; one
+# run must pass. `bookmark set` is idempotent, so a rerun after a lost
+# answer passes too. `total_secs`: from the first start to the last end.
+def write-cmd [ws: path, args: list<string>, --reruns: int = 5] {
   let first = layer-read $ws $args
   mut last = $first
   mut n = 0
-  while $last.exit != 0 and $n < 5 {
+  while $last.exit != 0 and $n < $reruns {
     sleep 1sec
     $last = layer-read $ws $args
     $n += 1
   }
-  $first | insert reruns $n | insert final_exit $last.exit
+  $first | insert reruns $n | insert final_exit $last.exit | insert total_secs (secs-since $first.start)
 }
 
 # The bookmark names that start with `<prefix>-`, through the layer client.
@@ -438,7 +485,7 @@ def op-head [ws: path] {
 # reads of the restart loop and, unless --no-writes, every third command a
 # write (`bookmark set <tag>-<k> -r @-`). Returns {action, rows}: the
 # result of `action` and one row per client command.
-def during [ws: path, work: path, tag: string, action: closure, --no-writes] {
+def during [ws: path, work: path, tag: string, action: closure, --no-writes, --reruns: int = 5] {
   let done = $work | path join $"($tag)-done"
   let hundred = 'description(exact:"hundred\n")'
   let reads = [
@@ -460,11 +507,11 @@ def during [ws: path, work: path, tag: string, action: closure, --no-writes] {
       while not ($done | path exists) and (now-secs) - $t0 < 900 {
         if $writes and ($k mod 3) == 2 {
           let name = $"($tag)-($k)"
-          $rows = $rows | append (write-cmd $ws [bookmark set $name -r "@-"] | insert cmd write | insert name $name)
+          $rows = $rows | append (write-cmd $ws [bookmark set $name -r "@-"] --reruns $reruns | insert cmd write | insert name $name)
         } else {
           let args = $reads | get ($nr mod ($reads | length))
           let r = layer-read $ws $args
-          $rows = $rows | append ($r | insert reruns 0 | insert final_exit $r.exit | insert cmd ($args | first) | insert name "")
+          $rows = $rows | append ($r | insert reruns 0 | insert final_exit $r.exit | insert total_secs $r.secs | insert cmd ($args | first) | insert name "")
           $nr += 1
         }
         $k += 1
@@ -687,6 +734,7 @@ def "main deploy" [
   apply-auth-secret
   if $mode == postgres {
     apply-pg-secret
+    apply-pg-tls
     kc apply -f (pg-manifest)
     kc -n $NS rollout status statefulset/postgres --timeout 300s
     kc apply -f (manifest $mode)
@@ -1482,6 +1530,464 @@ def "main test-auth" [
     let ctx = prepare $h.work $h.root $h.server_bin $files $layers $seed $h.s3r
     dup-write-check $h.client $ctx.mono
     auth-tests $ctx $jobs $rotation_timeout $no_rotation
+  } catch {|e|
+    print --stderr $e.rendered
+    do $cleanup
+    error make {msg: $e.msg}
+  }
+  do $cleanup
+}
+
+# Wait until the file `f` exists.
+def wait-file [f: path, timeout: duration, what: string] {
+  let t0 = now-secs
+  while not ($f | path exists) {
+    if (now-secs) - $t0 > ($timeout / 1sec) { error make {msg: $"($what): no ($f | path basename) after ($timeout)"} }
+    sleep 50ms
+  }
+}
+
+# Wait until the log of `pod` has `text`.
+def wait-log [pod: string, text: string, timeout: duration] {
+  let t0 = now-secs
+  loop {
+    if (kc -n $NS logs $pod | complete | get stdout | str contains $text) { break }
+    if (now-secs) - $t0 > ($timeout / 1sec) { error make {msg: $"($pod): no '($text)' in the log after ($timeout)"} }
+    sleep 500ms
+  }
+}
+
+# A bare test pod made from the pod template of the Deployment jj-server.
+# It is not in the Service (label app=jj-server-test), has restartPolicy
+# Never, and has no probes and no preStop. `vars`: variables to set; a
+# record value is a `valueFrom`.
+def test-pod [name: string, vars: record] {
+  let t = kc -n $NS get deployment jj-server -o json | from json | get spec.template
+  let c = $t.spec.containers | first
+  let names = $vars | columns
+  let added = $vars | items {|k, v|
+    if ($v | describe | str starts-with record) { {name: $k, valueFrom: $v} } else { {name: $k, value: ($v | into string)} }
+  }
+  let c2 = $c | upsert env (($c.env | where name not-in $names) ++ $added) | reject readinessProbe livenessProbe lifecycle
+  {
+    apiVersion: v1
+    kind: Pod
+    metadata: {name: $name, namespace: $NS, labels: {app: $TEST_POD_LABEL}}
+    spec: ($t.spec | upsert containers [$c2] | upsert restartPolicy Never)
+  } | to json | kc apply -f - | ignore
+}
+
+# A test pod that must not start: jj-server opens its PostgreSQL pool at
+# start and exits when the TLS check fails. Returns the error line.
+def tls-refused [label: string, name: string, vars: record] {
+  test-pod $name $vars
+  let t0 = now-secs
+  mut phase = ""
+  loop {
+    $phase = (kc -n $NS get pod $name -o jsonpath={.status.phase} | complete | get stdout)
+    if $phase in [Failed Succeeded] or (now-secs) - $t0 > 120 { break }
+    sleep 500ms
+  }
+  let secs = secs-since $t0
+  let log = kc -n $NS logs $name | complete | get stdout | ansi strip
+  kc -n $NS delete pod $name --wait=false | ignore
+  let line = $log | lines | where $it =~ "(?i)certificate|unknownissuer|notvalidforname|tls|ssl" | last 1 | get -o 0
+  if $phase != Failed or $line == null {
+    error make {msg: $"($label): not refused \(phase ($phase)\): ($log | lines | last 5 | str join ' | ')"}
+  }
+  {check: $label, result: $"pod ($phase) after ($secs) s", error: ($line | str trim | str substring 0..300)}
+}
+
+# (h2) PostgreSQL TLS. jj-server connects with sslmode=verify-full and the
+# test CA; PostgreSQL refuses TCP without TLS; a jj-server with another CA,
+# or with a host name that the certificate does not have, does not start.
+def pg-tls-tests [] {
+  let q = "select count(*), count(*) filter (where s.ssl), coalesce(min(s.version), '-') from pg_stat_activity a join pg_stat_ssl s using (pid) where a.backend_type = 'client backend' and a.client_addr is not null;"
+  let f = $q | psql | str trim | split row "\t"
+  let tcp = $f.0 | into int
+  let tls = $f.1 | into int
+  if $tcp == 0 or $tls != $tcp { error make {msg: $"\(h2\) ($tls) of ($tcp) TCP connections use TLS"} }
+  let plain = kc -n $NS exec $PG_POD -c postgres -- psql -X -w "host=127.0.0.1 user=jj dbname=jj sslmode=disable" -c "select 1" | complete
+  let plain_line = $plain.stderr | lines | where $it =~ "(?i)no encryption|pg_hba.conf rejects" | get -o 0
+  if $plain.exit_code == 0 or $plain_line == null { error make {msg: $"\(h2\) a connection without TLS was not refused: ($plain.stderr)"} }
+  # The same URL with the Service IP: verify-full needs the host name.
+  let ip = kc -n $NS get service postgres -o jsonpath={.spec.clusterIP}
+  {
+    apiVersion: v1
+    kind: Secret
+    metadata: {name: jj-server-pg-test, namespace: $NS}
+    type: Opaque
+    stringData: {url_ip: (pg-url $"($ip):5432")}
+  } | to yaml | kc apply -f - | ignore
+  let rows = [
+    {check: "(h2) jj-server connections", result: $"($tls) of ($tcp) with TLS", error: $"version ($f.2)"}
+    {check: "(h2) psql, sslmode=disable", result: $"refused \(exit ($plain.exit_code)\)", error: ($plain_line | str trim)}
+    (tls-refused "(h2) jj-server, wrong CA" jj-server-wrong-ca {POSTGRES_CA_CERT: /etc/jj-server/pg-ca/wrong-ca.crt})
+    (tls-refused "(h2) jj-server, Service IP as host" jj-server-wrong-host {POSTGRES_URL: {secretKeyRef: {name: jj-server-pg-test, key: url_ip}}})
+  ]
+  kc -n $NS delete secret jj-server-pg-test --ignore-not-found | ignore
+  print $"\n\(h2\) PostgreSQL TLS \(sslmode=verify-full, POSTGRES_CA_CERT\):\n($rows | to md)"
+}
+
+# The PIDs of the PostgreSQL backends of the client with the address `ip`.
+def pg-backends [ip: string] {
+  $"select pid from pg_stat_activity where backend_type = 'client backend' and client_addr = '($ip)'::inet;" | psql | lines | where $it != "" | each { into int }
+}
+
+# Send a signal (STOP, CONT) to PostgreSQL backends. They run as the UID of
+# the container, so no capability is needed.
+def pg-signal [sig: string, pids: list<int>] {
+  kc -n $NS exec $PG_POD -c postgres -- kill $"-($sig)" ...($pids | each { into string }) | ignore
+}
+
+# Resume all client backends (after a failure in a pool hold).
+def pg-resume-all [] {
+  let r = "select pid from pg_stat_activity where backend_type = 'client backend';" | psql | complete
+  let pids = $r.stdout | lines | where $it != "" | each { into int }
+  # A backend can end between the query and the signal: ignore errors.
+  for p in $pids { kc -n $NS exec $PG_POD -c postgres -- kill -CONT ($p | into string) | complete | ignore }
+}
+
+# (h1) One hold of the pool of the pool pod (POSTGRES_MAX_CONNS=1):
+# 1. stop the one PostgreSQL backend of the pool (SIGSTOP);
+# 2. a plug read (no client retry) takes the one pooled connection and
+#    hangs on it;
+# 3. open the gate: the client command `args` starts (or, with --editor,
+#    leaves its editor; it has loaded the repo before);
+# 4. resume the backend (SIGCONT) `release` after the gate.
+# Each server request of the client command waits for the pool; after 30 s
+# jj-server answers ResourceExhausted.
+def pool-hold [label: string, ws: path, work: path, ip: string, args: list<string>, release: duration, vars: record = {}, --editor] {
+  let gate = $work | path join pool-gate
+  let ready = $work | path join pool-ready
+  let held = $work | path join pool-held
+  rm -f $gate $ready $held
+  let read = [log --no-graph -r "@-" -T commit_id]
+  # The pool must have its one connection before the stop.
+  let warm = layer-read $ws $read
+  if $warm.exit != 0 { error make {msg: $"($label): read before the hold failed: ($warm.error)"} }
+  let pids = pg-backends $ip
+  if ($pids | length) != 1 { error make {msg: $"($label): ($pids | length) PostgreSQL backends of the pool pod, want 1"} }
+  let ex0 = pool-exhausted
+  let out = [cmd plug ctl] | par-each {|role|
+    if $role == cmd {
+      if not $editor { wait-file $gate 180sec $label }
+      let r = with-env ({POOL_GATE: $gate, POOL_READY: $ready} | merge $vars) { layer-read $ws $args }
+      {role: $role, res: $r}
+    } else if $role == plug {
+      wait-file $held 180sec $label
+      let r = with-env {JJ_LAYER_SERVER_RETRY_SECS: "0"} { layer-read $ws $read }
+      {role: $role, res: $r}
+    } else {
+      let res = try {
+        if $editor { wait-file $ready 120sec $label }
+        pg-signal STOP $pids
+        touch $held
+        # Time for the plug to take the connection.
+        sleep 1500ms
+        touch $gate
+        let t_gate = now-secs
+        sleep $release
+        pg-signal CONT $pids
+        {released_after_gate_secs: (secs-since $t_gate)}
+      } catch {|e|
+        pg-signal CONT $pids
+        touch $held $gate
+        error make {msg: $"($label): ($e.msg)"}
+      }
+      {role: $role, res: $res}
+    }
+  }
+  let cmd = $out | where role == cmd | get 0.res
+  let plug = $out | where role == plug | get 0.res
+  let ctl = $out | where role == ctl | get 0.res
+  if $plug.secs < 3 { error make {msg: $"($label): the plug read ended after ($plug.secs) s: the hold did not take the pool"} }
+  {
+    case: $label
+    release_s: ($release / 1sec)
+    exit: $cmd.exit
+    secs: $cmd.secs
+    retries: $cmd.retries
+    exhausted: ((pool-exhausted) - $ex0)
+    retried_calls: ($cmd.retried_calls | str join " ")
+    plug_secs: $plug.secs
+    error: ($cmd.error | default "" | str substring 0..300)
+  }
+}
+
+# The ResourceExhausted answers of the pool pod after a pool wait timeout,
+# from its log: jj-server logs the cause of each one as a warning. The
+# client debug line shows only the top error ("Failed to read operation
+# heads"), not the gRPC status.
+def pool-exhausted [] {
+  kc -n $NS logs $POOL_POD | complete | get stdout | lines | where $it =~ "exhausted waiting for connection" | length
+}
+
+# (h1e) Run the editor command `args` in `ws`; while it waits in the editor,
+# take an ACCESS EXCLUSIVE lock on op_heads in a psql session for 25 s,
+# then open the gate.
+def op-heads-lock [ws: path, work: path, args: list<string>, vars: record] {
+  let gate = $work | path join pool-gate
+  let ready = $work | path join pool-ready
+  rm -f $gate $ready
+  let label = "(h1e) describe, batched, op_heads locked 25 s"
+  let locked = "select count(*) from pg_locks l join pg_class c on c.oid = l.relation where c.relname = 'op_heads' and l.mode = 'AccessExclusiveLock' and l.granted;"
+  let out = [cmd locker opener] | par-each {|role|
+    if $role == cmd {
+      let r = with-env ({POOL_GATE: $gate, POOL_READY: $ready} | merge $vars) { layer-read $ws $args }
+      {role: $role, res: $r}
+    } else if $role == locker {
+      wait-file $ready 120sec $label
+      let r = "begin; lock table op_heads in access exclusive mode; select pg_sleep(25); commit;" | psql | complete
+      {role: $role, res: $r.exit_code}
+    } else {
+      let res = try {
+        wait-file $ready 120sec $label
+        let t0 = now-secs
+        while (pg-value $locked | into int) == 0 {
+          if (now-secs) - $t0 > 30 { error make {msg: "no lock on op_heads after 30 s"} }
+          sleep 100ms
+        }
+        touch $gate
+        {gate_at: (now-secs)}
+      } catch {|e| touch $gate; error make {msg: $"($label): ($e.msg)"} }
+      {role: $role, res: $res}
+    }
+  }
+  let cmd = $out | where role == cmd | get 0.res
+  {
+    case: $label
+    release_s: 25.0
+    exit: $cmd.exit
+    secs: $cmd.secs
+    retries: $cmd.retries
+    exhausted: 0
+    retried_calls: ($cmd.retried_calls | str join " ")
+    plug_secs: null
+    error: ($cmd.error | default "" | str substring 0..300)
+  }
+}
+
+# The description of the commit `rev`, through the layer client.
+def description [ws: path, rev: string] {
+  do { cd $ws; ^$env.JJ_LAYER_BIN --ignore-working-copy log --no-graph -r $rev -T description } | str trim
+}
+
+# (h1) Pool exhaustion on a test pod with POSTGRES_MAX_CONNS=1, through a
+# port-forward (the pod has no readiness probe: /readyz also takes a pooled
+# connection, and its 5 s limit would evict the held one).
+def pool-tests [ctx: record] {
+  let work = $ctx.work
+  test-pod $POOL_POD {POSTGRES_MAX_CONNS: "1"}
+  kc -n $NS wait --for=condition=Ready $"pod/($POOL_POD)" --timeout 180s | ignore
+  wait-log $POOL_POD "listening on" 60sec
+  let url = port-forward $POOL_POD $POOL_PORT ($work | path join pf-pool.log)
+  new-client $work $ctx.server_bin $url pool $ctx.layer $ctx.own $ctx.view | ignore
+  let ws = $work | path join ws-pool
+  let ip = kc -n $NS get pod $POOL_POD -o jsonpath={.status.podIP}
+  # An editor that waits for the gate, then writes POOL_MSG.
+  let editor = $work | path join pool-editor.nu
+  [
+    "def main [file: path] {"
+    "  touch $env.POOL_READY"
+    "  let t0 = date now"
+    "  while not ($env.POOL_GATE | path exists) {"
+    "    if (date now) - $t0 > 3min { error make {msg: 'pool editor: no gate after 3 min'} }"
+    "    sleep 50ms"
+    "  }"
+    "  $\"($env.POOL_MSG)\\n\" | save --force $file"
+    "}"
+  ] | str join "\n" | save --force $editor
+  let ed = [--config $'ui.editor=["($nu.current-exe)", "-n", "($editor)"]']
+  for t in [pool-d pool-e] {
+    jj $ws new --no-edit spike-hundred -m $t | ignore
+    jj $ws bookmark set $t -r ('description(exact:"' + $t + '\n")') | ignore
+  }
+  let read = [log --no-graph -r "@-" -T commit_id]
+  # Print each result at once, so that it stays in the log after a failure.
+  let checks = {|r, ok: bool, what: string|
+    print $"\(h1\) ($r | to nuon)"
+    if not $ok { error make {msg: $"($r.case): ($what): ($r | to nuon)"} }
+  }
+
+  # (h1a) A hold shorter than the pool wait: the read waits, no error.
+  let a = pool-hold "(h1a) read, release 8 s after the start" $ws $work $ip $read 8sec
+  do $checks $a ($a.exit == 0 and $a.exhausted == 0) "want a pass with no ResourceExhausted"
+  # (h1b) The pool wait ends (30 s): ResourceExhausted, retried; the
+  # release 5 s later is inside the 10 s budget.
+  let b = pool-hold "(h1b) read, release 35 s after the start" $ws $work $ip $read 35sec
+  do $checks $b ($b.exit == 0 and $b.exhausted > 0) "want a pass after ResourceExhausted retries"
+  # (h1c) The release 18 s after the first ResourceExhausted is after the
+  # budget: the read fails cleanly; a rerun after the release passes.
+  let c = pool-hold "(h1c) read, release 48 s after the start" $ws $work $ip $read 48sec
+  do $checks $c ($c.exit != 0 and $c.exhausted > 0 and ($c.error =~ "(?i)resource ?exhausted|operation heads")) "want a failure with ResourceExhausted"
+  let c2 = layer-read $ws $read
+  if $c2.exit != 0 { error make {msg: $"\(h1c\) rerun after the release failed: ($c2.error)"} }
+  # (h1d) Content-addressed writes, one RPC per write: the first write
+  # after the editor gets ResourceExhausted and is retried.
+  let d = pool-hold "(h1d) describe, one RPC per write, release 35 s" $ws $work $ip ($ed ++ [describe pool-d]) 35sec {POOL_MSG: pool-d-new, JJ_SERVER_BATCH_WRITES: "0"} --editor
+  let d_desc = description $ws pool-d
+  do $checks $d ($d.exit == 0 and $d.exhausted > 0 and ($d.retried_calls =~ "write_") and $d_desc == "pool-d-new") $"want a pass after retried writes; description '($d_desc)'"
+  # (h1e) update_op_heads, which the client does not retry. A pool hold
+  # cannot reach it alone: after the editor, `describe` first reads a
+  # commit (retried), so it waits out the hold (run 3). So this case holds
+  # an ACCESS EXCLUSIVE lock on the table op_heads from a psql session for
+  # 25 s. Reads of commits do not touch that table; the batched writes and
+  # the op-heads update wait for the lock, and after lock_timeout (10 s)
+  # jj-server answers Unavailable. The command must fail cleanly: no
+  # operation published; a rerun passes.
+  let heads0 = pg-value "select count(*) from op_heads;" | into int
+  let e = op-heads-lock $ws $work ($ed ++ [describe pool-e]) {POOL_MSG: pool-e-new}
+  let e_desc = description $ws pool-e
+  let heads1 = pg-value "select count(*) from op_heads;" | into int
+  do $checks $e ($e.exit != 0 and $e_desc == "pool-e" and $heads1 == 1) $"want a clean failure; description '($e_desc)', op heads ($heads0) -> ($heads1)"
+  let gate = $work | path join pool-gate
+  let e2 = with-env {POOL_GATE: $gate, POOL_READY: ($work | path join pool-ready), POOL_MSG: pool-e-new} { layer-read $ws ($ed ++ [describe pool-e]) }
+  let e2_desc = description $ws pool-e
+  let heads2 = pg-value "select count(*) from op_heads;" | into int
+  if $e2.exit != 0 or $e2_desc != "pool-e-new" or $heads2 != 1 {
+    error make {msg: $"\(h1e\) rerun: exit ($e2.exit), description '($e2_desc)', op heads ($heads2): ($e2.error)"}
+  }
+  stop-port-forwards
+  kc -n $NS delete pod $POOL_POD --wait=false | ignore
+  print $"\n\(h1\) pool hold on ($POOL_POD) \(POSTGRES_MAX_CONNS=1\); the release time counts from the start of the client command:"
+  print ([$a $b $c $d $e] | to md)
+  print $"    \(h1c\) rerun after the release: exit 0, ($c2.secs) s. \(h1e\) after the failure: description unchanged, ($heads1) op head; rerun: exit 0, ($e2.secs) s, description changed, ($heads2) op head"
+}
+
+# One PostgreSQL outage of the drill. `delete`: graceful delete of the pod;
+# the StatefulSet makes a new pod on the same volume. `kill`: SIGKILL of
+# the container through the container runtime of the kind node; the kubelet
+# restarts it in the same pod, and PostgreSQL runs crash recovery.
+# Then poll: PostgreSQL ready, both jj-server replicas ready, and a probe
+# read with no client retry that passes after a failed one.
+def pg-outage [how: string, ws: path] {
+  let p0 = pg-pod
+  let rc0 = $p0.status.containerStatuses | where name == postgres | get 0.restartCount
+  let read = [log --no-graph -r "@-" -T commit_id]
+  let t0 = now-secs
+  if $how == delete {
+    kc -n $NS delete pod $PG_POD --wait=false | ignore
+  } else {
+    let cid = $p0.status.containerStatuses | where name == postgres | get 0.containerID | str replace --regex '^[a-z]+://' ''
+    ^docker exec $KIND_NODE crictl stop --timeout 0 $cid | ignore
+  }
+  mut pg_up: any = null
+  mut srv_down = false
+  mut srv_up: any = null
+  mut probe_fail: any = null
+  mut probe_ok: any = null
+  mut probes = 0
+  mut failed = 0
+  loop {
+    let now = now-secs
+    let p = pg-pod
+    let rc = if $p == null { -1 } else { $p.status.containerStatuses? | default [] | where name == postgres | get -o 0.restartCount | default 0 }
+    let new = $p != null and (if $how == delete { $p.metadata.uid != $p0.metadata.uid } else { $rc > $rc0 })
+    if $pg_up == null and $new and (ready $p) { $pg_up = $now }
+    let srv = deploy-ready
+    if not $srv { $srv_down = true; $srv_up = null }
+    if $pg_up != null and $srv_up == null and $srv { $srv_up = $now }
+    if $probe_ok == null {
+      let r = with-env {JJ_LAYER_SERVER_RETRY_SECS: "0"} { layer-read $ws $read }
+      $probes += 1
+      if $r.exit != 0 {
+        $failed += 1
+        if $probe_fail == null { $probe_fail = $r.start }
+      } else if $probe_fail != null {
+        $probe_ok = $r.start + $r.secs
+      }
+    }
+    let done = $pg_up != null and $srv_up != null and ($probe_ok != null or ($probe_fail == null and $now - $pg_up > 3))
+    if $done { break }
+    if $now - $t0 > 300 { error make {msg: $"\(h3\) ($how): no recovery after 300 s"} }
+    sleep 200ms
+  }
+  let rel = {|t| if $t == null { null } else { $t - $t0 | math round --precision 2 } }
+  {
+    at: $t0
+    how: $how
+    pg_ready_secs: (do $rel $pg_up)
+    servers_ready_secs: (do $rel $srv_up)
+    servers_left_service: $srv_down
+    first_failed_probe_secs: (do $rel $probe_fail)
+    recovery_secs: (do $rel (if $probe_ok != null { $probe_ok } else { $t0 }))
+    probes: $probes
+    failed_probes: $failed
+  }
+}
+
+# (h3) Failover drill on one PostgreSQL instance: `n` graceful pod deletes,
+# then `n` container kills, while one client reads and writes through the
+# Service. Writes run again for up to 60 s. Recovery: from the outage to
+# the end of the first passing probe read (no client retry) after a failed
+# one.
+def failover-drill [ctx: record, n: int] {
+  let ws = $ctx.ws
+  let res = during $ws $ctx.work h3 --reruns 60 {||
+    [delete kill] | each {|how|
+      1..$n | each {|i|
+        let r = pg-outage $how $ws | insert n $i
+        # Let the client run on a healthy database before the next outage.
+        sleep 3sec
+        $r
+      }
+    } | flatten
+  }
+  let s = check-loop "(h3) failover drill" $res $ws h3 --allow-failed-reads
+  let outs = $res.action
+  let ends = $outs | get at | skip 1 | append 1e12
+  let per = $outs | zip $ends | each {|p|
+    let o = $p.0
+    let rows = $res.rows | where start >= $o.at and start < $p.1
+    let reads = $rows | where cmd != write
+    let writes = $rows | where cmd == write
+    $o | reject at | merge {
+      reads: ($reads | length)
+      failed_reads: ($reads | where exit != 0 | length)
+      writes: ($writes | length)
+      writes_failed_first_run: ($writes | where exit != 0 | length)
+      max_write_reruns: ($writes | get reruns | append 0 | math max)
+      longest_cmd_secs: ($rows | get total_secs | append 0 | math max)
+    }
+  }
+  print $"\n\(h3\) failover drill, ($n) graceful deletes and ($n) kills of PostgreSQL, one client reads and writes through the Service: ($s)"
+  print ($per | to md)
+}
+
+# Tests of the PostgreSQL side on a fresh postgres deploy (docs/s3.md §9,
+# "Production tests"): the shared auth checks and (a) from the host, then
+# (h2) PostgreSQL TLS, (h1) pool exhaustion on a test pod with
+# POSTGRES_MAX_CONNS=1, (h3) a failover drill. About 10 minutes.
+def "main test-pg" [
+  --server-bin: path # Directory with the jj-server CLI `jj` (host build)
+  --client-bin: path # Directory with jj-layer-server. Default: <crate target>/release
+  --bin: path # Directory with layer. Default: <cargo target>/release
+  --work: path # Work directory; must not exist. Default: .work.noindex/jj-server-env
+  --files: int = 2000 # Own files in the generated repo
+  --layers: int = 10 # Layers in the generated repo
+  --seed: int = 2
+  --outages: int = 3 # (h3): graceful deletes, and the same number of kills
+  --skip: list<string> = [] # Skip some of h1, h2, h3
+  --keep # Keep the work directory
+] {
+  need-cluster
+  if (deployed-mode) != postgres { error make {msg: "test-pg needs jj-server in postgres mode: run `mise run jj-server-deploy`"} }
+  if not (deploy-ready) { error make {msg: "deployment jj-server is not ready"} }
+  if not (ready (pg-pod)) { error make {msg: $"($PG_POD) is not ready"} }
+  let h = host-env $server_bin $client_bin $bin $work false
+  let cleanup = {||
+    stop-port-forwards
+    pg-resume-all
+    kc -n $NS delete pod -l $"app=($TEST_POD_LABEL)" --ignore-not-found --wait=false | complete | ignore
+    kc -n $NS delete secret jj-server-pg-test --ignore-not-found | complete | ignore
+    if not $keep and ($h.work | path join $MARKER | path exists) { rm -r $h.work }
+  }
+  try {
+    let ctx = prepare $h.work $h.root $h.server_bin $files $layers $seed $h.s3r
+    if h2 not-in $skip { pg-tls-tests }
+    if h1 not-in $skip { pool-tests $ctx }
+    if h3 not-in $skip { failover-drill $ctx $outages }
   } catch {|e|
     print --stderr $e.rendered
     do $cleanup
