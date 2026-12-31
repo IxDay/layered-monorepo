@@ -269,7 +269,10 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
   fails no command (`docs/s3.md` §8, "TokenReview and TLS"). The SQLite
   mode keeps the static token only.
 - Client retry: `jj-layer-server` retries reads and content-addressed
-  writes for 10 s after a transport failure. After a failure, it cuts a
+  writes for 10 s after a transport failure, an `Unavailable`, or the
+  storage `ResourceExhausted` of jj-server (built 2026-12-30). It does
+  not retry other server answers, also `Internal` for a database error.
+  After a failure, it cuts a
   read attempt at 3 s and drops the pooled channel. The manifests have a
   5 s `preStop` sleep. 10 restarts of one replica: 0 of 1,011 reads
   failed (`docs/s3.md` §8, "Client retry").
@@ -295,6 +298,11 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     keeps its data in an `emptyDir`.
   - `update_op_heads` and the upstream `jj` CLI have no retry (§5
     question 12).
+  - jj-server answers `Internal` (not retried) to a write on a
+    PostgreSQL standby and keeps that connection in its pool. Each URL
+    of the scripts has `target_session_attrs=read-write`, and the
+    scripts refuse a URL without it (`docs/s3.md` §9, "Standby guard"
+    and "Limits"). Upstream report drafted.
 
 ## 5. Open questions
 
@@ -442,11 +450,19 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     measured failover, and `JJ_LAYER_SERVER_RETRY_SECS` above that
     failover time. The client retries the storage `ResourceExhausted` of
     a full pool (built, `docs/s3.md` §8, "Storage overload").
+    `target_session_attrs=read-write` is required in `POSTGRES_URL`, not
+    a tuning: jj-server answers `Internal` (not retried) to a write on a
+    standby. The scripts set it in each URL and refuse a URL without it
+    (2027-01-01, `docs/s3.md` §9, "Standby guard").
 12. Client retry after a rollout: partly answered. `jj-layer-server`
     retries reads and content-addressed writes
     (`crates/jj-layer-server/src/retry.rs`, `docs/s3.md` §8, "Client
-    retry"). Open: the upstream `jj` CLI of jj-server has no retry, and
-    `update_op_heads` is not retried (it is not a compare-and-swap).
+    retry") after a transport failure, an `Unavailable`, or the storage
+    `ResourceExhausted` of a full pool (built 2026-12-30). It does not
+    retry any other status that the server sends, also `Internal` for a
+    database error. Open: the upstream `jj` CLI of jj-server has no
+    retry, and `update_op_heads` is not retried (it is not a
+    compare-and-swap).
 13. ~~Mirror push speed~~ Decided 2026-12-28: a push returns only when
     all mirrors have the commit (M1 in `docs/secret-layers.md` §8.2).
     Reason: an early return breaks case A2 (the refs of a newly secret
