@@ -399,12 +399,26 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     back-off). Recommended for production clients:
     `JJ_LAYER_SERVER_RETRY_SECS` = 1.5 times the measured failover, at
     least 30 s.
+    More kind tests done (2026-12-31, `docs/s3.md` §9, "Connection
+    parameters" and "Replicated failover"): `connect_timeout=5` (with
+    keepalives, `tcp_user_timeout=10` and
+    `target_session_attrs=read-write`) removes the 30 s create timeout
+    after a PostgreSQL pod delete (recovery 31 s -> 5.8 s). A replicated
+    failover with CloudNativePG (primary + synchronous replica, TLS
+    `verify-full`), 3 counted drill runs: recovery after a switchover
+    5.5-5.9 s, after a kill of the primary pod 20.3-21.0 s, after a
+    network partition of the primary 80.3-86.3 s (CNPG's 30 s status
+    timeout and 15 s lease); 0 lost writes, the same rows on both
+    instances, one op head. Recommended `JJ_LAYER_SERVER_RETRY_SECS` for
+    production clients with this setup: 130 s (1.5 times the longest
+    failover); a drill run with 130 s had no failed read.
+    Production itself still waits for users.
     The plan for then is `docs/s3.md` §10: a dedicated cloud-managed
     PostgreSQL, or a Kubernetes PostgreSQL operator, with PITR,
-    `sslmode=verify-full`, the connection rule, one measured failover,
-    and `JJ_LAYER_SERVER_RETRY_SECS` above that failover time. The
-    client retries the storage `ResourceExhausted` of a full pool
-    (built, `docs/s3.md` §8, "Storage overload").
+    `sslmode=verify-full`, the connection rule, the URL parameters, one
+    measured failover, and `JJ_LAYER_SERVER_RETRY_SECS` above that
+    failover time. The client retries the storage `ResourceExhausted` of
+    a full pool (built, `docs/s3.md` §8, "Storage overload").
 12. Client retry after a rollout: partly answered. `jj-layer-server`
     retries reads and content-addressed writes
     (`crates/jj-layer-server/src/retry.rs`, `docs/s3.md` §8, "Client
