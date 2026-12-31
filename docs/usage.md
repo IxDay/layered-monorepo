@@ -527,9 +527,10 @@ nu scripts/audience-mirror.nu gc --state state
 ```
 
 Review before a push-back (`docs/secret-layers.md` §10.7). A mirror
-user pushes a topic instead of the layer ref. Another owner of the layer
-approves the tip. The author or an owner merges. All steps are plain
-`git push` commands to the mirror:
+user pushes a topic instead of the layer ref. For each layer that the
+topic changes (and the topic layer), an owner who is not the author
+approves the tip. The author or an owner of the topic layer merges. All
+steps are plain `git push` commands to the mirror:
 
 ```sh
 # author: push a topic; the mirror stores it, nothing goes upstream
@@ -540,12 +541,57 @@ git log -p origin/layer/platform/main..FETCH_HEAD
 git push origin FETCH_HEAD:refs/review-approvals/layer/platform/main/fix-1/<your user>
 # author or owner: merge (approval check, trusted CI, push-back)
 git push -o review=merge origin :refs/review/layer/platform/main/fix-1
-# list the topics of a mirror (on the mirror host)
+# list the topics of a mirror (on the mirror host): approvals per layer
+# (`core 0/1`), last use, CI on the topic tip and at the merge
 nu scripts/audience-mirror.nu review list --state state --audience public
 ```
 
 A new push to the topic drops its approvals. Only the author can move or
-delete a topic. An approval ends with the name of the approver.
+delete a topic. An approval ends with the name of the approver. Each
+topic push starts `layer hook ci` on the topic tip in the background.
+The result goes to `review/ci.tsv` and `review list`. The merge still
+runs trusted CI on the upstream candidate.
+
+Review policy, per mirror (on the mirror host). The defaults are one
+approval per layer and no kept approvals:
+
+```sh
+# two approvals for each changed layer
+nu scripts/audience-mirror.nu review config --state state --audience public --required-approvals 2
+# two approvals for the platform layer only
+nu scripts/audience-mirror.nu review config --state state --audience public --layer platform --required-approvals 2
+# keep an approval when a rebase keeps the patch-id
+nu scripts/audience-mirror.nu review config --state state --audience public --keep-on-same-patch true
+# back to the defaults
+nu scripts/audience-mirror.nu review config --state state --audience public --clear
+```
+
+Delete stale topics: no push and no approval for 30 days. The command
+takes the mirror lock and is safe to run again, so a timer can run it.
+Then `gc` removes the objects. Sample cron line (not installed):
+
+```sh
+17 3 * * * cd /srv/mirror && nu scripts/audience-mirror.nu review gc --state state --older-than 30 && nu scripts/audience-mirror.nu gc --state state
+```
+
+The same as a systemd timer (not installed):
+
+```ini
+# /etc/systemd/system/review-gc.service
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/mirror
+ExecStart=/usr/local/bin/nu scripts/audience-mirror.nu review gc --state state --older-than 30
+ExecStart=/usr/local/bin/nu scripts/audience-mirror.nu gc --state state
+
+# /etc/systemd/system/review-gc.timer
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
 
 ## 7. Performance switches
 

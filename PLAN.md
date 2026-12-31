@@ -313,12 +313,15 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
      commit breaks atomicity. The author and the date leak too.
    - Review path for the pushes of restricted users: review refs on
      the audience mirror, option (a2) of `docs/secret-layers.md` §10.
-     Decided 2026-12-30; first steps built (§10.7, e2e RV1-RV12).
-     Owner approvals come from the mirror auth. The merge is the
-     existing push-back, so M1 and one history stay. Trusted CI
-     (`layer hook ci`) runs on the reverse-filtered candidate before
-     the upstream push. Left: approvals per changed layer, a full
-     trusted build, audience CI, expiry of old topics, a web UI (a1).
+     Decided 2026-12-30; built (§10.7, e2e RV1-RV18).
+     Owner approvals come from the mirror auth. A merge needs an
+     approval for each changed layer that the audience may read, with a
+     count per mirror or layer and an option to keep approvals when the
+     patch-id stays. The merge is the existing push-back, so M1 and one
+     history stay. Trusted CI (`layer hook ci`) runs on the
+     reverse-filtered candidate before the upstream push; audience CI
+     runs on each topic push in the background. `review gc` deletes old
+     topics from a timer. Left: a full trusted build, a web UI (a1).
 4. ~~Target scale~~ Decided 2026-12-28: like the 1M test repo, about
    1M files, views of about 400k files, a few agents. Reason: at this
    scale the current work is enough, so Phase 4 needs no VFS (stage 3
