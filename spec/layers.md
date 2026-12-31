@@ -389,9 +389,9 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer leave [<path>]` | In a tree clone: undo `layer enter` of the layer of the path (§3.5). Prints the layers that went out. |
 | `layer ls [<path>]` | In a tree clone: one `<state>\t<layer>` line for each layer at or below the path (default: the current directory). State: `entered`, `closure` or `out` (§3.5). |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
-| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. A new error in a layer that the pusher may not read does not refuse the push: it goes to the notify log (§8 rule 10). Warn with W2 (§8 rule 11). |
+| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. A new error in a layer that the pusher may not read does not refuse the push: it goes to the notify log (§8 rule 10). The full text of a redacted refusal goes to the notify log (§8 rule 12). Warn with W2 (§8 rule 11). |
 | `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3). Reader names of the author come from `--author-readers` or `--readers-from-env`; without them the author reads no secret layer. Rule 10 applies; `--notify-out <file>` appends its records to a file. Exit 1 on any error that rule 10 does not accept. |
-| `layer notify list [--layer L] [--all]` | Server side. Proposed (§8 rule 10). Print the records of the notify log that are not acknowledged (`--all`: all records), one `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message` line each. Only records of layers at `--rev` that the names in `LAYER_READERS` may read show. |
+| `layer notify list [--layer L] [--all] [--kind broken\|refused]` | Server side. Proposed (§8 rules 10, 12). Print the records of the notify log that are not acknowledged (`--all`: all records), one `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message` line each. A record of a refused push (rule 12) adds `<TAB>refused`. Only records of layers at `--rev` that the names in `LAYER_READERS` may read show. `--kind` shows one kind only. |
 | `layer notify ack [--layer L] [--upto <id>]` | Server side. Proposed. Acknowledge the records that `list` shows (up to `<id>`), so that `list` does not show them again. Prints `layer<TAB>count` per layer. The same reader filter as `list`. |
 | `layer acl <names> [--url <base>] [--ids]` | Proposed. Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. With `--ids`, prefix each line with the layer ID and a tab (for audience mirrors, `docs/secret-layers.md` §8). |
 
@@ -542,3 +542,49 @@ A server that receives a push of ref R from old tip O to new tip N:
     commit changes all its paths. The Git setting
     `layer.warnCrossSecret=false` turns the warning off (on the client
     for the pre-commit hook, on the server for the pre-receive hook).
+12. **Log of redacted refusals (PROPOSED, decision 2026-12-31).** The
+    pre-receive hook refuses a push with an error that it redacts (rule
+    9, last item) or with E12. The pusher's output does not change. The
+    readers of the hidden layer must see what was refused and why. Then:
+    - The server appends one record per redacted error to the notify
+      log of rule 10 (same file, same lock), with the kind `refused`:
+      `refused<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message`,
+      then one field for each other layer whose ID is in the text of the
+      error (the root layer excluded). Control characters in a field
+      become spaces.
+    - Each redacted error (any code) gives its full text. For E10 on the
+      net change (rule 2), the commit is N.
+    - E12 gives one record per hidden directory that the commit does not
+      keep. The layer and the path are that directory. The message gives
+      the reason and the owner names of the pusher. For a merge, only the
+      first directory that fails gives a record. For a push that is not
+      a fast-forward, the commit is N.
+    - The owners are the resolved owners of the layer at N, or at B if N
+      does not have the layer.
+    - `layer notify list` shows a `refused` record only to a principal
+      who may read its layer at the current tip. Else the output is the
+      same as for no record. A layer that is not at the current tip
+      shows to nobody. The line ends with `<TAB>refused`; `--kind
+      broken|refused` shows one kind.
+    - The full text shows only to a principal who may also read each
+      other layer in the record, at the current tip. Another reader of
+      the layer sees the record as the pusher saw it: the code, an empty
+      path and "error in a hidden layer". Reason: the pusher writes the
+      paths, so a pusher could name a layer to hide a record from the
+      readers of the layer. With the redacted form, each reader of a
+      layer sees each of its records.
+    - `layer notify ack` covers both kinds of a layer. It covers only
+      records that its caller saw, in full or redacted.
+    - The step runs after the last line of the hook output. It never
+      fails or changes the refusal, and it prints nothing. It waits at
+      most 2 seconds for the lock; then it drops the records. Its errors
+      go to `layer-notify.err`. It does not run `layer.notifyHook`: a
+      restricted pusher can repeat a refused push, and each try would
+      send a message to the owners.
+    - Decision (review of 2026-12-31): same file as rule 10, so record
+      IDs keep one order and one lock serves both. A hook command for
+      refusals can come later, with a rate limit.
+    - Limits: each refused try adds records, so a pusher can make the
+      log grow (E12 gives one record per commit and hidden directory).
+      Record IDs are line numbers: a gap shows that other records exist.
+      `layer hook ci` does not write refused records.

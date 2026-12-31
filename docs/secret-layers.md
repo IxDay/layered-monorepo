@@ -295,7 +295,12 @@ the layers the pusher may not read, at the old tip and at the new tip.
    hidden layer" with the error code, and no path, layer ID or message.
    The full text goes to the server log and to the owners of the layer:
    for a hidden S1 error, the notify log (`layer notify list`, spec §8
-   rule 10).
+   rule 10). For a refusal that the pusher sees redacted (any code,
+   E12 included), the same log with the kind `refused` (built: spec §8
+   rule 12, `layer notify list --kind refused`). Only a reader of the
+   layer sees the record. The full text needs a reader of each other
+   layer that the text names; other readers of the layer see it
+   redacted.
 4. **No new errors (S1).** A public change can make a hidden layer fail
    (case "P deletes a file that S overrides"). Decided 2026-12-30
    (§9 question 2): accept the push, and notify the owners of the
@@ -495,8 +500,10 @@ Open issues (the conditions of the go):
    refused when a hidden layer changed since. An octopus merge whose
    parents differ in a hidden layer is refused. A new S1 error in a
    hidden layer is accepted and goes to the notify log (spec §8 rule
-   10). The full text of a redacted E10 or E12 is not logged on the
-   server yet (§6.3 rule 3).
+   10). The full text of a redacted refusal (E10, E12 and the other
+   redacted errors) goes to the notify log as a `refused` record
+   (2026-12-31, spec §8 rule 12, §6.3 rule 3). The pusher's output does
+   not change.
 7. **Cost of `--check-wants`.** Each fetch makes one extra advertisement
    request to josh-proxy. Not measured on the large repos.
 8. Not tested: the `jj-layer` crate tests with the new fixture layer
