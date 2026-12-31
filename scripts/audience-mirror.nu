@@ -443,6 +443,19 @@ def pause-point [state: path, point: string] {
   }
 }
 
+# Test hook for the e2e: while the file `test-wait.<point>` exists, each
+# process that reaches the point creates `test-waiting.<point>.<pid>` and
+# waits until the file `test-go.<point>` exists (at most 2 min).
+def wait-point [state: path, point: string] {
+  if not ($state | path join $"test-wait.($point)" | path exists) { return }
+  touch ($state | path join $"test-waiting.($point).($nu.pid)")
+  let go = $state | path join $"test-go.($point)"
+  for _ in 1..1200 {
+    if ($go | path exists) { return }
+    sleep 100ms
+  }
+}
+
 # Regex for a branch pattern: `*` matches any rest of the name.
 def pattern-regex [p: string] {
   "^" + ($p | str replace --all "." "\\." | str replace --all "*" ".*") + "$"
@@ -787,15 +800,17 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
     }
     return ($gone | where {|g| $"($a.mirror)\t($g)" in $busy } | length)
   }
-  # Review refs of a layer ref of this branch that the mirror no longer has
-  # go before the gc, else they keep its objects (§10.5 rule 2).
-  let have = mirror-refs $state $a | get ref
-  let stale = review-refs $a.mirror | where {|r| $r.lref not-in $have and (ref-branch $r.lref $known) == $branch }
-  review-drop $state $a.name $a.mirror $stale
+  # Review refs of a layer ref that the mirror no longer has go before the
+  # gc, else they keep its objects (§10.5 rule 2). All branches: a review
+  # push killed before its post-receive check (`review-revoked`) can leave
+  # one of another branch.
+  let stale = drop-revoked $state $a.name $a.mirror
   # A ref of a deleted branch needs no gc: its objects were readable. A
   # gone ref of a branch that stays (a layer left the allowlist) does: its
   # objects must leave the store too.
-  if $exists and (($gone | is-not-empty) or ($stale | is-not-empty)) {
+  let revoked = $stale | where {|r| $exists or (ref-branch $r.lref $known) != $branch }
+  if ($exists and ($gone | is-not-empty)) or ($revoked | is-not-empty) {
+    wait-point $state revoke-before-gc
     git-mirror $a.mirror reflog expire --expire=now --all
     git-mirror $a.mirror gc -q --prune=now
   }
@@ -957,6 +972,9 @@ def "main gc" [
       let b = builder $state
       let stale = ^git -C $b for-each-ref '--format=delete %(refname)' refs/pushback-in | str trim
       if ($stale | is-not-empty) { $"($stale)\n" | ^git -C $b update-ref --stdin }
+      # Review refs of a revoked layer that a killed review push left go
+      # before the gc (`review-revoked`).
+      for a in ($cfg.audiences | where {|a| not (is-forge $a) }) { drop-revoked $state $a.name $a.mirror | ignore }
       # A forge repo is the forge's: its gc runs in the forge hook.
       let repos = $cfg.audiences | where {|a| not (is-forge $a) } | each {|a| {name: $a.name, dir: $a.mirror, prune: "now"} } | append {name: builder, dir: (builder $state), prune: "2.weeks.ago"}
       $repos | each {|r|
@@ -988,24 +1006,27 @@ def "main post-receive" [state: path] {
   }
 }
 
-# Mirror post-receive hook: receive-pack has set the pushed refs. Drop
-# their inflight markers and refresh the upstream branch of each (the
-# branch from the marker; without one, the branch that ends the ref; else
-# all branches). The client waits for it, so all mirrors have the commit
-# when its push returns (M1). A review ref needs no refresh, except a
-# merged topic (its inflight marker). Then a deleted topic loses its
-# approvals and its creator record, and a moved topic its approvals of
-# other commits (with `keepOnSamePatch`, an approval of the same patch
-# moves to the new tip). A created or moved topic gets audience CI in the
-# background (`review-ci-start`).
+# Mirror post-receive hook: receive-pack has set the pushed refs. First,
+# a review ref of a layer that a refresh revoked during the push goes
+# (`review-revoked`). Then it drops the inflight markers of the pushed
+# refs and refreshes the upstream branch of each (the branch from the
+# marker; without one, the branch that ends the ref; else all branches).
+# The client waits for it, so all mirrors have the commit when its push
+# returns (M1). A review ref needs no refresh, except a merged topic (its
+# inflight marker). Then a deleted topic loses its approvals and its
+# creator record, and a moved topic its approvals of other commits (with
+# `keepOnSamePatch`, an approval of the same patch moves to the new tip).
+# A created or moved topic gets audience CI in the background
+# (`review-ci-start`).
 def "main mirror-post-receive" [state: path, audience?: string] {
   let input = $in
   if ($env.LAYER_MIRROR_REFRESH? | is-not-empty) { return }
   let mirror = $env.PWD
   hide-env --ignore-errors ...$QUARANTINE
   let cmds = $input | lines | where ($it | is-not-empty) | each { split row " " } | each {|p| {new: $p.1, ref: $p.2} }
+  let revoked = if $audience == null { [] } else { review-revoked $state $audience $mirror $cmds }
   post-receive-refresh $state $mirror $cmds
-  let topics = $cmds | where ($it.ref | str starts-with $REVIEW)
+  let topics = $cmds | where {|c| ($c.ref | str starts-with $REVIEW) and $c.ref not-in $revoked }
   if ($topics | is-empty) { return }
   let a = if $audience == null { null } else { config $state | get audiences | where name == $audience | get -o 0 }
   let keep = $a != null and (review-policy $a).keepOnSamePatch
@@ -1032,6 +1053,53 @@ def post-receive-refresh [state: path, mirror: path, cmds: list] {
     } else {
       for br in ($bs | uniq) { request-refresh $state $br }
     }
+  }
+}
+
+# Revocation next to a review push. The pre-receive checks a review ref
+# under the mirror lock, but receive-pack writes it after the hook. A
+# refresh that revokes the layer in between (it deletes the layer ref,
+# reads and drops the review refs, and runs the gc under the same lock)
+# does not see the ref. So, if this push wrote a review ref, the
+# post-receive takes the mirror lock and deletes each review ref whose
+# layer ref is gone, with its creator record, and runs the gc. Either the
+# refresh saw the ref, or this check sees the gone layer ref. It runs
+# first in the post-receive, with no other lock held, and prints after
+# the gc. Returns the refs deleted.
+def review-revoked [state: path, audience: string, mirror: path, cmds: list] {
+  if not ($cmds | any {|c| $c.new != $ZERO and (is-review $c.ref) }) { return [] }
+  # Test hook for the e2e (negative control): the file skips this check.
+  if ($state | path join test-no-recheck | path exists) { return [] }
+  let gone = with-lock (mirror-lock $state $audience) {
+    let gone = drop-revoked $state $audience $mirror | get ref
+    if ($gone | is-not-empty) {
+      git-mirror $mirror reflog expire --expire=now --all
+      git-mirror $mirror gc -q --prune=now
+    }
+    $gone
+  }
+  for r in $gone { print -e $"mirror: review: ($r): its layer left this mirror during the push; deleted" }
+  $gone
+}
+
+# Delete the review refs of a mirror whose layer ref is gone, and the
+# creator records of such topics (a push whose ref write failed after
+# its check leaves one: no post-receive runs). Call it with the mirror
+# lock held; the caller runs the gc. Returns the refs deleted as {ref,
+# oid, lref}.
+def drop-revoked [state: path, audience: string, mirror: path] {
+  let have = git-mirror $mirror for-each-ref '--format=%(refname)' refs/heads/layer | lines
+  let gone = review-refs $mirror | where {|r| $r.lref != "" and $r.lref not-in $have }
+  review-drop $state $audience $mirror $gone
+  for f in (revoked-records $state $audience $have) { rm -f $f }
+  $gone
+}
+
+# Creator records of `audience` whose topic's layer ref is not in `have`.
+def revoked-records [state: path, audience: string, have: list] {
+  creator-records $state $audience | get name | where {|f|
+    let t = parse-topic ($f | path basename | str replace --all "%2F" "/" | str replace --all "%25" "%")
+    $t != null and $t.lref not-in $have
   }
 }
 
@@ -1082,6 +1150,7 @@ def "main pre-receive" [state: path, audience: string] {
     }
   }
   if not (receive-end $state $mirror ($cmds | each { get 2 }) $rs) { exit 1 }
+  if ($cmds | any {|p| is-review $p.2 }) { wait-point $state review-unlocked }
 }
 
 # Print the refusals of the results `rs` of one push (refs `refs`). If there
@@ -1932,11 +2001,13 @@ def "main forge hook" [
   if $name == pre-receive { forgejo-check $input }
   let pusher = {id: ($env.GITEA_PUSHER_ID? | default "0" | into int), login: ($env.GITEA_PUSHER_NAME? | default "")}
   if $pusher.id == $bot {
-    if $name == post-receive and (parse-cmds $input | any {|x| $x.new == $ZERO }) { forge-gc }
+    if $name == post-receive and (parse-cmds $input | any {|x| $x.new == $ZERO }) { forge-gc $c }
     return
   }
   forge-probe
-  let mine = parse-cmds $input | where {|x| not (is-agit $x.ref) }
+  let cmds = parse-cmds $input
+  if $name == post-receive and ($cmds | any {|x| (is-agit $x.ref) and $x.new != $ZERO }) { forge-agit-revoked $c $cmds }
+  let mine = $cmds | where {|x| not (is-agit $x.ref) }
   if ($mine | is-empty) { return }
   let pr = $env.GITEA_PR_ID? | default "0" | into int
   let id = $"($nu.pid)-(random chars --length 16)"
@@ -1949,18 +2020,84 @@ def "main forge hook" [
 }
 
 # The gc of the forge repo after the bot deleted a layer ref (the layer
-# left the allowlist): the objects that no ref reaches leave at once, in
-# the forge's own repo, before the bot push returns. The service checks
-# the line "forge: gc: done". A forge ref that still reaches them (a pull
-# request head, a tag) keeps them (docs/review-forge.md §6).
-def forge-gc [] {
-  let e = ^git reflog expire --expire=now --all | complete
-  let g = ^git gc -q --prune=now | complete
-  if $e.exit_code == 0 and $g.exit_code == 0 {
+# left the allowlist): the pull request refs of each gone layer ref go
+# (`forge-drop-revoked`), then the objects that no ref reaches leave at
+# once, in the forge's own repo, before the bot push returns. The service
+# checks the line "forge: gc: done"; an error before it fails the refresh.
+# A tag that reaches them keeps them (docs/review-forge.md §6).
+def forge-gc [c: record] {
+  let r = with-lock (forge-review-lock) {
+    let gone = forge-drop-revoked $c sweep
+    {gone: $gone, e: (^git reflog expire --expire=now --all | complete), g: (^git gc -q --prune=now | complete)}
+  }
+  for p in $r.gone { print -e $"forge: revoked: deleted ($p)" }
+  if $r.e.exit_code == 0 and $r.g.exit_code == 0 {
     print -e "forge: gc: done"
   } else {
-    print -e $"forge: gc: failed: ($e.stderr | str trim) ($g.stderr | str trim)"
+    print -e $"forge: gc: failed: ($r.e.stderr | str trim) ($r.g.stderr | str trim)"
   }
+}
+
+# An AGit push next to a revocation. Forgejo checks the base of a pull
+# request and then writes `refs/pull/<n>/head`; a bot delete of that base
+# and its `forge-gc` can run in between. So the post-receive of an AGit
+# push takes the lock of `forge-gc` and deletes the refs of each pull
+# request of this push (`cmds`: by number, or by head commit) whose base
+# layer ref is gone, then runs the gc: either `forge-gc` saw the ref, or
+# this check sees the gone base. Other pull requests stay: a base that a
+# user deleted through the API (no hook) comes back at the next refresh.
+def forge-agit-revoked [c: record, cmds: list] {
+  wait-point (^git rev-parse --absolute-git-dir | str trim) agit-post-receive
+  let mine = $cmds | where {|x| (is-agit $x.ref) and $x.new != $ZERO }
+  let gone = with-lock (forge-review-lock) {
+    let gone = forge-drop-revoked $c recheck --heads ($mine | get new) --pulls ($mine | get ref)
+    if ($gone | is-not-empty) {
+      ^git reflog expire --expire=now --all
+      ^git gc -q --prune=now
+    }
+    $gone
+  }
+  for p in $gone { print -e $"forge: ($p): its layer left this repo during the push; deleted" }
+}
+
+# The lock of the pull request refs of the forge repo (forge side; the
+# service never sees it). Taken only by `forge-gc` and
+# `forge-agit-revoked`, which hold no other lock.
+def forge-review-lock [] { ^git rev-parse --absolute-git-dir | str trim | path join layer-locks review }
+
+# Delete the refs `refs/pull/<n>/*` of each pull request whose base is a
+# layer ref that the forge repo no longer has. The base comes from the
+# forge API (read token); a pull request that the API does not list stays.
+# With `--heads`/`--pulls`, only the pull requests with one of these head
+# commits or refs. Call it with `forge-review-lock` held. Returns the refs
+# deleted. `point`: the e2e test file `test-skip-<point>` lists pull
+# request numbers that this call leaves alone (it forces a race).
+def forge-drop-revoked [c: record, point: string, --heads: list, --pulls: list] {
+  let refs = ^git for-each-ref '--format=%(refname) %(objectname)' refs/pull | lines | parse "{ref} {oid}"
+  | insert n {|r| $r.ref | parse --regex '^refs/pull/(?<n>[0-9]+)/' | get -o 0.n }
+  | where n != null
+  if ($refs | is-empty) { return [] }
+  let have = ^git for-each-ref '--format=%(refname)' refs/heads/layer | lines
+  mut prs = []
+  for page in 1..1000 {
+    let ps = forge-api $c $"repos/($c.repo)/pulls?state=all&limit=50&page=($page)"
+    # A pull request with no base in the answer is left alone; a closed
+    # one whose head ref went has no head.
+    $prs = $prs ++ ($ps | where {|p| ($p.base?.ref? | is-not-empty) } | each {|p| {n: ($p.number | into string), base: $"refs/heads/($p.base.ref)", head: ($p.head?.sha? | default "")} })
+    if ($ps | length) < 50 { break }
+  }
+  let prs = if $heads == null { $prs } else {
+    let named = $refs | where ref in $pulls | get n
+    $prs | where {|p| $p.head in $heads or $p.n in $named }
+  }
+  let skip_file = ^git rev-parse --absolute-git-dir | str trim | path join $"test-skip-($point)"
+  let skip = if ($skip_file | path exists) { open --raw $skip_file | split row -r '\s+' | compact --empty } else { [] }
+  let gone = $refs | where {|r|
+    let b = $prs | where n == $r.n | get -o 0.base
+    $b != null and ($b starts-with "refs/heads/layer/") and $b not-in $have and $r.n not-in $skip
+  }
+  for r in $gone { ^git update-ref -d $r.ref $r.oid }
+  $gone | get ref
 }
 
 # Write the forge-side shims into the forge repo: `hooks/<name>.d/layer`

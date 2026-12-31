@@ -659,7 +659,7 @@ Steps 2-5 run under the lock of the upstream branch of the ref:
 | `branch.<branch>` | a push-back to that upstream branch | steps 2-5 |
 | `refresh.<branch>` | the refresh of that branch | one round of the branch |
 | `refresh` | a refresh of all branches (`build`, `refresh`); a config change | all rounds; the config write |
-| `mirror.<audience>` | each push of a refresh to that mirror, and its gc | one push and gc |
+| `mirror.<audience>` | each push of a refresh to that mirror, and its gc; the checks of a review push and its post-receive check (§10.7); `review gc` | one push and gc; one check |
 | `josh` | each `josh-filter` run in the builder | one process |
 | all of them | `gc` | the whole gc |
 
@@ -747,7 +747,9 @@ branch, so the next round of all branches still finds it.
 locks, `reflog expire --expire=now --all` and `gc --prune=now` on each
 mirror (loose objects into one pack; unreachable objects out), and `gc`
 on the builder (default prune, after it deletes the copy refs that killed
-push-backs left). A host runs it from a timer.
+push-backs left). Before the mirror gc it deletes the review refs and
+creator records of gone layer refs that a killed review push left
+(§10.7). A host runs it from a timer.
 
 **Identity.** The push-back runs on the server, after the mirror's auth.
 It sets the hook environment itself. No identity travels through a proxy.
@@ -1201,7 +1203,8 @@ gc are in place (K1-K4, B1-B4, GC1).
    Branch names with `*` in other places than the end are not supported.
 4. **Revocation.** A layer that leaves an allowlist loses its ref and its
    objects (`gc --prune=now`). Its review refs (§10.7) go before the
-   gc. A user who moves to another audience only
+   gc, also those of a review push that runs during the revocation
+   (§10.7, A3-A5). A user who moves to another audience only
    needs a change in the host's repo permissions. Data that a user has
    already fetched stays with that user, as with every revocation.
 5. **Housekeeping.** Done: `audience-mirror.nu gc` (GC1). Small pushes
@@ -1746,7 +1749,52 @@ stay until the next `gc`; the audience may read them.
 **Revocation.** When a refresh deletes a layer ref from a mirror, it also
 deletes the review refs and creator records of that layer ref, before
 the gc (§10.5 rule 2). This covers a layer that leaves an allowlist
-(A1) and a deleted branch.
+(A1) and a deleted branch. The refresh holds the mirror lock for the
+delete of the layer ref, the read and delete of the review refs, and the
+gc. It deletes every review ref and creator record of a gone layer ref,
+of any branch.
+
+**Revocation during a review push (2027-01-01).** The pre-receive checks
+a review ref under the mirror lock, but Git writes the ref after the
+hook ends. So a refresh can revoke the layer between the check and the
+write and not see the ref; if its gc runs after the write, the ref keeps
+the objects of the layer. The fix is a check in the post-receive. A push
+that wrote a topic or an approval takes the mirror lock, deletes each
+review ref and creator record whose layer ref is gone, and runs `reflog
+expire` and `gc --prune=now`. It starts no topic CI for a deleted topic.
+The client sees `mirror: review: <ref>: its layer left this mirror
+during the push; deleted`. Either the refresh saw the ref, or the check
+sees the gone layer ref, so no ref of a revoked layer stays after the
+push returns. The check runs first in the post-receive, with no other
+lock held (no deadlock: the mirror lock is the lowest but `josh`).
+Other cases:
+
+- The gc runs before the write: Git loses the push quarantine
+  (`--prune=now` removes old `tmp_objdir-*` folders) and refuses the
+  push. The creator record of the topic goes with the refresh (A4).
+- The push dies between the write and the check (a kill, a lost
+  client): the next refresh round of any branch or the next `gc`
+  deletes the ref and runs the gc (A3 shows the `gc` path).
+- Cost: one mirror lock and one `for-each-ref` per review push. The gc
+  runs only when a ref goes.
+- A gc with `--prune=now` (refresh, this check, `gc`) can also remove the
+  quarantine of another push in progress on the same mirror; that push
+  fails and the user pushes again. This was already the case for the
+  refresh.
+
+Decision: four reviewers (C1 design fit and C2 runtime with the repo; F1
+correctness and F2 skeptic with a brief only). Options: (A) the check in
+the post-receive; (B) an inflight marker that makes the refresh wait for
+the review push; (C) a `reference-transaction` hook that holds the mirror
+lock from the check to the commit. Taken: A, with a sweep of all branches
+in every refresh round and in `gc` (C1, C2, F1; F2: A, or C for a zero
+window). B lets a user hold off a revocation, and a dead push delays it
+by the marker timeout. C needs a second hook on every ref transaction
+and must not wait for the lock that its own refresh holds. Reviewer facts
+checked in the runs: a paused push loses its quarantine to a `gc
+--prune=now` and fails with no ref (C2, A4); a refused or failed write
+left the creator record before this fix (F1, F2; A4 fails without the
+sweep).
 
 **Tests.** `scripts/audience-mirror-e2e.nu`, group R, all pass:
 
@@ -1770,6 +1818,16 @@ the gc (§10.5 rule 2). This covers a layer that leaves an allowlist
 | RV16 | Topic pushes start audience CI in the background: a good topic passes, a topic that edits a sealed path fails (E10); `review list` shows both results. |
 | RV17 | `review gc --older-than 7` deletes an old topic with its approval and record, and an old record of no topic; a fresh topic stays; a second run deletes nothing; the other mirror keeps its topic. |
 | RV18 | A push to an old topic holds the mirror lock (test delay of 3 s) while `review gc` runs: gc waits for the lock, the push lands, and the topic stays with its record. `--older-than 0` then deletes every topic of the mirror. |
+
+Group A, revocation during a review push (test points that wait for a
+file, no sleep race: the review push stops after its pre-receive, the
+refresh after it dropped the review refs and before its gc):
+
+| Case | Check |
+|---|---|
+| A3 | Control, with the post-receive check off (test file `test-no-recheck`): bob creates a vault topic and vic approves an older one while vault loses `@vault-team`; both refs are written after the refresh dropped the review refs and before its gc. Both refs and the vault objects stay (the race). Then `gc` deletes the refs and the objects. |
+| A4 | The revocation runs its gc while a topic push waits after its check: Git refuses the push, no ref, no creator record (it stayed before the fix), the store has no vault object. |
+| A5 | A3 with the check on: both pushes exit 0 and print the delete; no review ref, no creator record, no vault object, no topic CI, no lock left. |
 
 **Forge mode, option (a1) (built 2026-12-31).** A forge (Forgejo
 17.0.5) serves one audience mirror as a web UI with pull requests. The
@@ -1814,7 +1872,8 @@ its conditions is `docs/review-forge.md`. Summary:
   control), FE1-FE1b (hostile env), FI1-FI2 (isolation), FH1 (hostile
   forge repo config, with a positive control), FS1 (service sandbox, with
   a negative control), FB1 (bot pushes), FL1 (lock stress: merge,
-  refreshes and gc at once), FV1 (revocation through the forge). Forgejo
+  refreshes and gc at once), FV1 (revocation through the forge, with its
+  pull requests and an AGit push during it, `docs/review-forge.md` D20-D21). Forgejo
   and its hooks run in one sandbox, the service in another. Not in `mise
   run ci`.
 - Production step: Forgejo and the mirror service as two OS users
@@ -1825,9 +1884,6 @@ its conditions is `docs/review-forge.md`. Summary:
 - The full trusted build and the tests of all layers on the candidate.
   Only `layer hook ci` runs today, on the topic and at the merge.
 - Comments stay out of band.
-- A topic push that runs during the revocation of its layer can keep
-  its ref until the next refresh of the branch. That refresh deletes it
-  and runs the gc.
 
 ## 11. Sources
 

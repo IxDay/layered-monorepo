@@ -12,6 +12,10 @@ Forgejo (git over HTTP as a bot user), so the repo config that the forge
 user controls cannot act on the service. (2) The service runs in its own
 sandbox; the lock code no longer starts `/bin/ps`. Decisions D14-D19.
 
+Follow-up (2027-01-01): revocation deletes the pull request refs of the
+revoked layer, also those of an AGit push that runs during the
+revocation. Decisions D20-D21.
+
 ## 1. How to run
 
 ```sh
@@ -125,11 +129,22 @@ nu scripts/audience-mirror.nu forge serve --state state --spool spool &
   own check and then returns: it sends no request, because the refresh
   holds `refresh.<branch>` and `mirror.<audience>` while it pushes, and a
   request would wait for that refresh. After a delete by the bot (a layer
-  left the allowlist), the post-receive runs `git reflog expire
-  --expire=now --all` and `git gc --prune=now` in the forge's own repo
-  and prints `forge: gc: done`; the refresh fails if that line is
-  missing (D16). Forgejo branch protection on `layer/**` is off: Forgejo
-  refuses a delete of a protected branch even for the bot (D15).
+  left the allowlist), the post-receive deletes `refs/pull/<n>/*` of each
+  pull request whose base layer ref is gone (base from the API with the
+  hook token), runs `git reflog expire --expire=now --all` and `git gc
+  --prune=now` in the forge's own repo and prints `forge: gc: done`; the
+  refresh fails if that line is missing (D16, D20). Forgejo branch
+  protection on `layer/**` is off: Forgejo refuses a delete of a
+  protected branch even for the bot (D15).
+- **AGit push during a revocation (D21).** Forgejo checks the base of a
+  pull request and then writes `refs/pull/<n>/head`; the bot's delete and
+  its gc can run in between. The post-receive of an AGit push takes the
+  forge-side lock of that gc (`<forge repo>/layer-locks/review`) and
+  deletes the refs of its own pull requests whose base is gone, then runs
+  the gc. Either the gc saw the ref, or the check sees the gone base. The
+  lock is the forge's own: the service never takes it, and the two
+  forge-side holders take no other lock, so the lock order of the
+  service does not change.
 - **Service sandbox (D17, D18).** The service runs under its own
   sandbox: writes only to the state, the upstream, the spool and its own
   mirrors; no read of the forge's repos, database or tokens. The lock
@@ -229,6 +244,26 @@ Reviewer facts checked (second round):
   (the old service gc had the same race: the mirror lock never held off
   Forgejo).
 
+Third round (2027-01-01, owner instruction: no review ref of a revoked
+layer may stay, not even after a racing push). Same four reviewers, on
+the (a2) race (`docs/secret-layers.md` §10.7) and on the forge path.
+
+| # | Choice | Taken | Votes | Reason |
+|---|---|---|---|---|
+| D20 | Pull request refs at revocation | The bot's post-receive (`forge-gc`) deletes `refs/pull/<n>/*` of each pull request whose base layer ref is gone, before its gc; the base comes from the API | C2, F1, F2 (C1: the same, in a separate PR) | Before, every pull request of a revoked layer kept its objects in the forge repo for good; that is a larger leak than the race. An error (for example of the API) stops the gc line, so the refresh fails and says so. Git alone cannot tell the base of a pull request: filtered histories of two layers can share no commit, so a merge base proves nothing. |
+| D21 | AGit push during a revocation | The post-receive of an AGit push re-checks its own pull requests under a forge-side lock shared with `forge-gc` | C2, F1, F2 | The same shape as the (a2) fix. Only the pull requests of the push: a base that a user deleted through the API (no hook, D15) comes back at the next refresh, and its pull requests must stay. |
+
+Reviewer facts checked (third round):
+
+- C2 (from memory): git passes post-receive the ref that proc-receive
+  reports (`refs/pull/<n>/head`), not `refs/for/...`. Not needed: the
+  check finds the pull requests of the push by ref or by head commit.
+- C2 (from memory): Forgejo closes the pull requests of a deleted base
+  branch (async) and keeps `refs/pull/<n>/head`. FV1 shows that the refs
+  stay without D20 (the control p3).
+- F1, F2: tags of a gone layer also keep objects. Not changed: a user tag
+  needs the API (FG9 writes one without the hook); §6 item 5 keeps it.
+
 ## 4. How the five conditions are met
 
 | # | Condition | Built | Test |
@@ -264,7 +299,7 @@ Reviewer facts checked (second round):
 | FB1 | A bot push moves the forge ref with 0 spool requests; a wrong bot ID: the refresh is refused ("unknown forge user") in 2.1 s; fixed: the next refresh lands | PASS |
 | FG11 | Renames | PASS |
 | FL1 | 3 rounds of a forge merge + 2 refreshes + gc at once (2 s hold in each branch refresh): all done in 9.8-11.6 s (two runs), merges land, no take-over, no lock file left | PASS |
-| FV1 | Revocation: product leaves the public allowlist; the bot deletes its ref; 47 objects only product reached, 0 left in the forge; 0 unreachable objects | PASS |
+| FV1 | Revocation: product leaves the public allowlist; the bot deletes its ref; `forge-gc` deletes the ref of the open pull request p1; the AGit pushes of p2 and p3 wait in their post-receive and `forge-gc` leaves them (test file), then p2's check deletes p2 (exit 0, message); p3 with its check off (control) keeps its ref and product objects; after the control's ref goes, 47 objects only product reached, 0 left in the forge; 0 unreachable objects | PASS |
 
 A merge that lands takes 5.0-7.3 s (FG6 and FG7, three runs) on the
 loaded test host (load 9-12); the first build took 4.1-6.0 s. The
@@ -307,7 +342,8 @@ returns in 1.3-2.3 s (FR1n waits for its 5 s test delay).
    (protected tags, one organization per audience), CI status on the PR,
    and Linux packaging (official binary or container by digest). Item 5
    (the branch table sync) is done: the bot pushes through Forgejo
-   (FG10). Revocation must also delete `refs/tags/*` and `refs/pull/*`
-   of a gone layer before the gc: FV1 tests a layer with no pull request.
+   (FG10). Revocation deletes `refs/pull/*` of a gone layer before the
+   gc (D20, D21; FV1). It must also delete `refs/tags/*` of a gone layer:
+   not built (protect tags instead, item 2).
 6. **Linux CI.** A GitHub job with two users and the forge group would
    prove the user split (runners have sudo). Not added.

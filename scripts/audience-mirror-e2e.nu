@@ -4,7 +4,7 @@
 # killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
 # (GC1), a public push that breaks only a hidden layer (N1), review
 # topics with approvals, merges, policy, topic CI and gc (RV1-RV18, RV9b,
-# docs/secret-layers.md §10), revocation (A1-A2) and a throughput run
+# docs/secret-layers.md §10), revocation (A1-A5) and a throughput run
 # (T1, `--bench`). Group F (opt-in, `--only F`): the forge mode with
 # Forgejo (FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1,
 # docs/review-forge.md). Tools:
@@ -213,7 +213,7 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   if GC in $groups { $results = $results | append (gc-case $work $base $mono $state $pub $vlt) }
   if N in $groups { $results = $results | append (notify-case $mono $state $pub $vlt $cc $rd) }
   if R in $groups { $results = $results | append (review-cases $work $base $mono $state $pub $vlt $clone $cc $rd) }
-  if A in $groups { $results = $results | append (final-cases $mono $state $pub $vlt $clone $cc $rd ("R" in $groups)) }
+  if A in $groups { $results = $results | append (final-cases $work $base $mono $state $pub $vlt $clone $cc $rd ("R" in $groups)) }
   $results
 }
 
@@ -1132,7 +1132,7 @@ def review-policy-cases [work: path, base: string, mono: path, state: path, pub:
   $results
 }
 
-def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path, reviewed: bool] {
+def final-cases [work: path, base: string, mono: path, state: path, pub: path, vlt: path, clone: path, cc: path, rd: path, reviewed: bool] {
   mut results = []
   title "G1' again: whole stores after all pushes"
   let h = hidden $mono
@@ -1189,7 +1189,160 @@ def final-cases [mono: path, state: path, pub: path, vlt: path, clone: path, cc:
   ^git switch -q main
   ^git branch -qD a2
   $results = $results | append {id: "A2 main closes a layer", result: (verdict ($ok and $r3.exit_code == 0))}
+  $results | append (race-cases $work $base $mono $state $vlt)
+}
+
+# A3-A5: review pushes that run during the revocation of their layer
+# (docs/secret-layers.md §10.7, Revocation). Test points (`wait-point` in
+# audience-mirror.nu) force the order; no sleep decides it.
+def race-cases [work: path, base: string, mono: path, state: path, vlt: path] {
+  let h = hidden $mono
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  mut results = []
+
+  title "A3 control: a topic and an approval are written while a refresh revokes vault, with the post-receive check off"
+  let r = revoke-race $work $state $base $vlt a3 --no-recheck
+  print-race $r
+  let kept = $r.t2 in $r.refs and $r.approval in $r.refs and not (clean $r.store)
+  let ok3 = $r.pushes == [0 0] and $r.build == 0 and $kept
+  # The backstop for a push killed before its check: gc drops them.
+  let g = ^nu $script gc --state $state | complete
+  let s = store $vlt $h
+  let swept = $g.exit_code == 0 and (review-refs $vlt | is-empty) and (creator-records-of $state vault | is-empty) and (clean $s)
+  print $"  race reproduced \(refs and vault objects kept\): ($kept); then gc: exit ($g.exit_code), refs, records and objects gone: ($swept)"
+  $results = $results | append {id: "A3 race control + gc sweep", result: (verdict ($ok3 and $swept))}
+
+  title "A4 the revocation runs its gc before a paused topic push writes its ref"
+  restore-vault $script $mono $state $vlt
+  let dir = $work | path join bob-a4
+  ^git clone -q -b layer/vault/main $"http://bob:x@($base)/vault.git" $dir
+  let t = "refs/review/layer/vault/main/a4"
+  write ($dir | path join vault a4.txt) "a4"
+  ^git -C $dir add -A
+  ^git -C $dir commit -qm "vault: a4"
+  let log = $work | path join a4-push.nuon
+  touch ($state | path join test-wait.review-unlocked)
+  job spawn { ^git -C $dir push origin $"HEAD:($t)" | complete | to nuon | save --force $log } | ignore
+  wait-waiting $state review-unlocked 1
+  let rec_before = creator-records-of $state vault | length
+  let b = ^nu $script build vault --readers "" --upstream $mono --state $state --out $vlt | complete
+  rm -f ($state | path join test-wait.review-unlocked)
+  touch ($state | path join test-go.review-unlocked)
+  wait-file $log
+  sleep 200ms
+  clear-points $state
+  let p = open $log
+  let s = store $vlt $h
+  let refs = review-refs $vlt
+  let recs = creator-records-of $state vault
+  print $"  push: exit ($p.exit_code) \(Git: ($p.stderr | lines | where ($it =~ 'fatal|error|mirror:') | first 1 | str join)\); creator record before: ($rec_before), after: ($recs | length); review refs: ($refs | length); store clean: (clean $s)"
+  $results = $results | append {id: "A4 revocation before the ref write", result: (verdict ($b.exit_code == 0 and $rec_before == 1 and ($refs | is-empty) and ($recs | is-empty) and (clean $s) and not (lock-left $state)))}
+
+  title "A5 the same race as A3 with the check on: the post-receive deletes both refs and runs the gc"
+  restore-vault $script $mono $state $vlt
+  let r = revoke-race $work $state $base $vlt a5
+  print-race $r
+  let msg = ($r.out | str contains $"mirror: review: ($r.t2): its layer left this mirror during the push; deleted") and not ($r.out =~ "Error:")
+  let no_ci = ci-lines $state | where {|c| ($c | get -o 2) == $r.t2 } | is-empty
+  print $"  message to the client: ($msg); no topic CI for ($r.t2): ($no_ci); lock left: (lock-left $state)"
+  let ok = $r.pushes == [0 0] and $r.build == 0 and ($r.refs | is-empty) and ($r.records | is-empty) and (clean $r.store) and $msg and $no_ci and not (lock-left $state)
+  $results = $results | append {id: "A5 revocation race", result: (verdict $ok)}
   $results
+}
+
+def creator-records-of [state: path, audience: string] {
+  let dir = $state | path join review $audience
+  if ($dir | path exists) { ls -a $dir | get name } else { [] }
+}
+
+def waiting [state: path, point: string] { glob ($state | path join $"test-waiting.($point).*") }
+
+# Wait until `n` processes wait at a test point (up to 2 min).
+def wait-waiting [state: path, point: string, n: int] {
+  for i in 1..1200 {
+    if (waiting $state $point | length) >= $n { return }
+    sleep 100ms
+  }
+  error make {msg: $"($n) process\(es\) did not reach the test point ($point)"}
+}
+
+def clear-points [state: path] {
+  glob ($state | path join "test-wait*") | append (glob ($state | path join "test-go.*")) | each {|f| rm -f $f } | ignore
+  rm -f ($state | path join test-no-recheck)
+}
+
+# Give vault back to @vault-team (after a revocation).
+def restore-vault [script: path, mono: path, state: path, vlt: path] {
+  let r = ^nu $script build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt | complete
+  if $r.exit_code != 0 or "layer/vault/main" not-in (mirror-refs $vlt) { error make {msg: $"cannot restore vault: ($r.stderr)"} }
+}
+
+# A3, A5: bob creates topic t1, then two pushes stop after their checks
+# (test point `review-unlocked`): bob creates topic t2 and vic approves
+# t1. The revocation of vault (`build vault --readers ""`) stops after it
+# deleted the layer ref and dropped the review refs it saw
+# (`revoke-before-gc`). The pushes go on and write their refs; when both
+# refs are in the mirror, the revocation runs its gc. Restores vault first
+# if it is revoked. Returns what is left.
+def revoke-race [work: path, state: path, base: string, vlt: path, tag: string, --no-recheck] {
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let mono = open ($state | path join config.nuon) | get upstream
+  if "layer/vault/main" not-in (mirror-refs $vlt) { restore-vault $script $mono $state $vlt }
+  let bob = $"http://bob:x@($base)/vault.git"
+  let vic = $"http://vic:x@($base)/vault.git"
+  let dir = $work | path join $"bob-($tag)"
+  ^git clone -q -b layer/vault/main $bob $dir
+  let t1 = $"refs/review/layer/vault/main/($tag)-1"
+  let t2 = $"refs/review/layer/vault/main/($tag)-2"
+  let ap = approval-ref $t1 vic
+  write ($dir | path join vault $"($tag)-1.txt") $"($tag) 1"
+  ^git -C $dir add -A
+  ^git -C $dir commit -qm $"vault: ($tag) 1"
+  let r1 = ^git -C $dir push $bob $"HEAD:($t1)" | complete
+  if $r1.exit_code != 0 { error make {msg: $"($tag): cannot push ($t1): ($r1.stderr)"} }
+  ^git -C $dir fetch -q $vic $"($t1):refs/approve/t1"
+  ^git -C $dir reset -q --hard HEAD~1
+  write ($dir | path join vault $"($tag)-2.txt") $"($tag) 2"
+  ^git -C $dir add -A
+  ^git -C $dir commit -qm $"vault: ($tag) 2"
+  let logs = [push approve build] | each {|n| $work | path join $"($tag)-($n).nuon" }
+  touch ($state | path join test-wait.review-unlocked)
+  if $no_recheck { touch ($state | path join test-no-recheck) }
+  job spawn { ^git -C $dir push $bob $"HEAD:($t2)" | complete | to nuon | save --force $logs.0 } | ignore
+  job spawn { ^git -C $dir push $vic $"refs/approve/t1:($ap)" | complete | to nuon | save --force $logs.1 } | ignore
+  wait-waiting $state review-unlocked 2
+  touch ($state | path join test-wait.revoke-before-gc)
+  job spawn { ^nu $script build vault --readers "" --upstream $mono --state $state --out $vlt | complete | to nuon | save --force $logs.2 } | ignore
+  wait-waiting $state revoke-before-gc 1
+  rm -f ($state | path join test-wait.revoke-before-gc)
+  let lref_gone = "layer/vault/main" not-in (mirror-refs $vlt)
+  rm -f ($state | path join test-wait.review-unlocked)
+  touch ($state | path join test-go.review-unlocked)
+  mut seen = false
+  for i in 1..600 {
+    let refs = review-refs $vlt
+    if $t2 in $refs and $ap in $refs { $seen = true; break }
+    sleep 100ms
+  }
+  touch ($state | path join test-go.revoke-before-gc)
+  for f in $logs { wait-file $f }
+  sleep 200ms
+  clear-points $state
+  let rs = $logs | each { open }
+  {
+    t2: $t2, approval: $ap, lref_gone: $lref_gone, seen: $seen
+    pushes: ($rs | first 2 | get exit_code), build: $rs.2.exit_code
+    out: ($rs | first 2 | get stderr | str join "\n")
+    refs: (review-refs $vlt), records: (creator-records-of $state vault)
+    store: (store $vlt (hidden $mono))
+  }
+}
+
+def print-race [r: record] {
+  print $"  layer ref gone at the refresh stop: ($r.lref_gone); both refs written meanwhile: ($r.seen); pushes: ($r.pushes | str join ' '); revocation: exit ($r.build)"
+  print-lines "  push: " ($r.out | lines | where ($it =~ 'mirror:') | str join "\n")
+  print $"  review refs left: ($r.refs | str join ', '); creator records left: ($r.records | length)"
+  print ($r.store | table --width 160)
 }
 
 
@@ -2274,21 +2427,67 @@ def fg-locks [x: record, ca: path] {
 
 # FV1: revocation through the forge. A push to main closes the product
 # layer (readers): the refresh deletes layer/product/main as the bot, the
-# forge hook runs the gc, and no object that only product reached stays in
-# the forge repo.
+# forge hook drops the pull request refs of product and runs the gc, and
+# no object that only product reached stays in the forge repo. Three pull
+# requests of product: p1 is open before the revocation (`forge-gc`
+# drops it); the AGit pushes of p2 and p3 stop in their post-receive
+# before the check (test point `agit-post-receive`) and `forge-gc` leaves
+# both alone (test file `test-skip-sweep`), as if Forgejo wrote their refs
+# after it. Then p2's check deletes p2; p3's check is off
+# (`test-skip-recheck`): the control, whose ref and objects stay.
 def fg-revoke [x: record, rd: path] {
-  title "FV1 revocation: product leaves the public allowlist; the bot deletes its ref; the forge gc drops its objects"
-  let others = ^git -C $x.pub for-each-ref '--format=%(refname)' | lines | where ($it !~ '^refs/heads/layer/product/')
+  title "FV1 revocation: product leaves the public allowlist; the bot deletes its ref; its pull requests and objects leave the forge"
+  let c = $x.c
+  let others = ^git -C $x.pub for-each-ref '--format=%(refname)' | lines | where ($it !~ '^refs/heads/layer/product/') and ($it !~ '^refs/pull/')
   let reach_others = ^git -C $x.pub rev-list --objects ...$others | lines | each { split row " " | first }
   let only = ^git -C $x.pub rev-list --objects refs/heads/layer/product/main | lines | each { split row " " | first } | where $it not-in $reach_others
+  let cp = $x.fw | path join alice-product
+  fg-git $c alice clone -q -b layer/product/main $"($c.url)root/public.git" $cp
+  write ($cp | path join product fv1-1.txt) "fv1 1"
+  let r1 = fg-push $c alice $cp refs/for/layer/product/main/fv1-1 "product: fv1 1"
+  let p1 = fg-newest-pr $c
+  touch ($x.pub | path join test-wait.agit-post-receive)
+  let ps = [2 3] | each {|i|
+    ^git -C $cp reset -q --hard origin/layer/product/main
+    write ($cp | path join product $"fv1-($i).txt") $"fv1 ($i)"
+    ^git -C $cp add -A
+    ^git -C $cp commit -qm $"product: fv1 ($i)" --no-verify
+    let log = $x.fw | path join $"fv1-($i).nuon"
+    job spawn { fg-git $c alice -C $cp push origin $"HEAD:refs/for/layer/product/main/fv1-($i)" | complete | to nuon | save --force $log } | ignore
+    wait-waiting $x.pub agit-post-receive ($i - 1)
+    {pr: (fg-newest-pr $c).number, log: $log}
+  }
+  $"($ps.0.pr) ($ps.1.pr)" | save --force ($x.pub | path join test-skip-sweep)
+  $"($ps.1.pr)" | save --force ($x.pub | path join test-skip-recheck)
+  let pull = {|n| (^git -C $x.pub rev-parse -q --verify $"refs/pull/($n)/head" | complete | get exit_code) == 0 }
+  let nums = [$p1.number $ps.0.pr $ps.1.pr]
+  let before = $nums | each {|n| do $pull $n }
   ^git -C $rd pull -q --ff-only
   $"(open --raw ($rd | path join product LAYER.toml) | str trim)\nreaders  = [\"@product-team\"]\n" | save --force ($rd | path join product LAYER.toml)
   ^git -C $rd commit -qam "product: close"
   let p = with-env {LAYER_READERS: "@product-team", LAYER_OWNERS: "@product-team"} { ^git -C $rd push origin HEAD:main | complete }
+  let after_gc = $nums | each {|n| do $pull $n }
+  rm -f ($x.pub | path join test-wait.agit-post-receive)
+  touch ($x.pub | path join test-go.agit-post-receive)
+  for q in $ps { wait-file $q.log }
+  sleep 200ms
+  let pushes = $ps | each {|q| open $q.log }
+  let after_check = $nums | each {|n| do $pull $n }
+  let msg = ($pushes.0.stderr | str contains $"forge: refs/pull/($ps.0.pr)/head: its layer left this repo during the push; deleted") and not ($pushes | any {|q| $q.stderr =~ "Error:" })
+  # The control's ref keeps product objects; then it goes by hand.
+  let all0 = ^git -C $x.pub cat-file --batch-all-objects '--batch-check=%(objectname)' | lines
+  let control_kept = $only | where $it in $all0 | is-not-empty
+  ^git -C $x.pub update-ref -d $"refs/pull/($ps.1.pr)/head"
+  ^git -C $x.pub reflog expire --expire=now --all
+  ^git -C $x.pub gc -q --prune=now
+  glob ($x.pub | path join "test-*") | each {|f| rm -f $f } | ignore
   let refs = ^git -C $x.pub for-each-ref '--format=%(refname)' refs/heads/layer | lines | where ($it =~ '/product/')
   let all = ^git -C $x.pub cat-file --batch-all-objects '--batch-check=%(objectname)' | lines
   let kept = $only | where $it in $all
   let s = store $x.pub (hidden $x.mono)
-  print $"  upstream push: exit ($p.exit_code); product refs left in the forge: ($refs | length); objects only product reached: ($only | length), still in the forge store: ($kept | length); unreachable objects: ($s.unreachable)"
-  [{id: "FV1 revocation: ref and objects leave the forge", result: (verdict ($p.exit_code == 0 and ($refs | is-empty) and ($only | is-not-empty) and ($kept | is-empty) and $s.unreachable == 0 and (tips-ok $x.state [$x.pub $x.vlt])))}]
+  print $"  pull requests p1 #($p1.number), p2 #($ps.0.pr), p3 #($ps.1.pr) \(control\): refs before ($before | str join ' '), after forge-gc ($after_gc | str join ' '), after the AGit checks ($after_check | str join ' '); AGit pushes: exit ($pushes | get exit_code | str join ' '); p2 told: ($msg)"
+  print $"  upstream push: exit ($p.exit_code); product refs left in the forge: ($refs | length); control kept product objects: ($control_kept); objects only product reached: ($only | length), still in the forge store after the control's ref went: ($kept | length); unreachable objects: ($s.unreachable)"
+  let prs_ok = $r1.exit_code == 0 and $before == [true true true] and $after_gc == [false true true] and $after_check == [false false true] and ($pushes | all {|q| $q.exit_code == 0 }) and $msg and $control_kept
+  [{id: "FV1 revocation: ref, pull requests and objects leave the forge", result: (verdict ($p.exit_code == 0 and $prs_ok and ($refs | is-empty) and ($only | is-not-empty) and ($kept | is-empty) and $s.unreachable == 0 and (tips-ok $x.state [$x.pub $x.vlt])))}]
 }
+
