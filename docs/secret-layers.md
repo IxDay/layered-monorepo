@@ -684,11 +684,17 @@ can occur. The round of `main` that refreshes the other branches holds
 in this order.
 
 `ln -s` creates a lock atomically, and its target records the holder:
-`pid=<pid>;start=<ps lstart>;host=<host>;since=<epoch s>`. A waiter takes
-over a stale lock and logs it (`mirror: lock: taking over a stale lock
-(<why>): <holder>`). Stale means: on the same host, the PID does not run
-or has another start time (PID reuse); on any host, older than the
-timeout (600 s; `AUDIENCE_MIRROR_LOCK_TIMEOUT`). A second symlink,
+`pid=<pid>;host=<host>;since=<epoch s>`. A waiter takes over a stale
+lock and logs it (`mirror: lock: taking over a stale lock (<why>):
+<holder>`). Stale means: on the same host, `kill -0 <pid>` says "No such
+process"; on any host, older than the timeout (600 s;
+`AUDIENCE_MIRROR_LOCK_TIMEOUT`). The check uses `kill -0`, not `ps`: a
+sandboxed service may not start the setuid `/bin/ps`. A PID of another
+user ("Operation not permitted") counts as alive. A reused PID also
+looks alive, so its lock waits for the timeout: a delay, not a second
+holder. The timeout takes over a holder that still runs (a gc or a full
+refresh longer than the timeout): keep the timeout above the longest
+run. A second symlink,
 `<lock>.takeover`, makes sure that only one waiter removes the stale
 lock, and only the lock that it judged stale. The holder removes the lock
 only if the target is still its own. An old `<state>/lock` of an earlier
@@ -1784,6 +1790,18 @@ its conditions is `docs/review-forge.md`. Summary:
   push and merge as a request with a pack of the pushed objects through a
   spool directory. The mirror service (`forge serve`, the mirror user)
   runs one `forge handle` per request in a clean environment.
+- Full split (2026-12-31, follow-up). The service never opens the forge
+  repo. Forgejo makes the repo; the service fills and refreshes it with
+  git over HTTP as a forge bot user (token in the state, sent as an HTTP
+  header from a clean env). Forgejo writes its own repo, runs its own
+  hooks and keeps its branch table. The forge hook sends no request for a
+  bot push, and after a delete by the bot it runs the gc of the forge repo
+  (revocation). A hostile `config` in the forge repo runs nothing in the
+  service.
+- The service runs in its own sandbox too (e2e: `sandbox-exec`, writes
+  only to the state, the upstream, the spool and its own mirrors; no read
+  of the forge's files). The lock code uses `kill -0` instead of the
+  setuid `/bin/ps`.
 - The inflight marker of a forge merge names the layer ref, so a refresh
   between the upstream push and the forge's ref update leaves it.
 - Every upstream push of a push-back runs under `env -i` with an
@@ -1793,8 +1811,12 @@ its conditions is `docs/review-forge.md`. Summary:
   `forge_id`); a rename is refused.
 - Tests: `mise run audience-mirror-forge-e2e` (macOS; builds Forgejo
   once), group F of the e2e: FG0-FG11, FG7b, FR1 (race, with a negative
-  control), FE1 (hostile env), FI1-FI2 (isolation: Forgejo and its hooks
-  run under `sandbox-exec` with the state denied). Not in `mise run ci`.
+  control), FE1-FE1b (hostile env), FI1-FI2 (isolation), FH1 (hostile
+  forge repo config, with a positive control), FS1 (service sandbox, with
+  a negative control), FB1 (bot pushes), FL1 (lock stress: merge,
+  refreshes and gc at once), FV1 (revocation through the forge). Forgejo
+  and its hooks run in one sandbox, the service in another. Not in `mise
+  run ci`.
 - Production step: Forgejo and the mirror service as two OS users
   (`docs/review-forge.md` §6).
 

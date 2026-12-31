@@ -6,7 +6,8 @@
 # topics with approvals, merges, policy, topic CI and gc (RV1-RV18, RV9b,
 # docs/secret-layers.md §10), revocation (A1-A2) and a throughput run
 # (T1, `--bench`). Group F (opt-in, `--only F`): the forge mode with
-# Forgejo (FG0-FG11, FG7b, FR1, FE1, FI1-FI2, docs/review-forge.md). Tools:
+# Forgejo (FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1,
+# docs/review-forge.md). Tools:
 # `mise install` (josh-filter), `cargo build --release` (layer, example
 # git-http); for F also `nu scripts/review-forge.nu build`.
 #
@@ -1309,15 +1310,20 @@ def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
   print $"  refresh took over: ($refresh_ok); push took over and landed: ($push_ok)"
   $results = $results | append {id: "K3 old foreign locks", result: (verdict ($refresh_ok and $push_ok))}
 
-  title "K4 a live holder on this host, past a 2 s timeout"
-  let start = ^ps -o lstart= -p $nu.pid | str trim
-  ^ln -s $"pid=($nu.pid);start=($start);host=(sys host | get hostname);since=(date now | format date '%s')" $lock
-  let t0 = date now
-  let r = with-env {AUDIENCE_MIRROR_LOCK_TIMEOUT: "2"} { ^nu $script refresh --state $state | complete }
-  let waited = ((date now) - $t0) / 1sec
-  print-lines "  " ($r.stderr | str trim)
-  print $"  waited ($waited | math round --precision 1) s"
-  let ok = $r.exit_code == 0 and $waited >= 2 and ($r.stderr =~ "held for") and not (lock-left $state)
+  # A live holder (this process), then pid 1 (`kill -0` gives "Operation
+  # not permitted": alive, not "No such process"). Each waits for the
+  # timeout; neither is taken over as dead.
+  title "K4 a live holder on this host (and pid 1, another user's process), past a 2 s timeout"
+  let k4 = [$nu.pid 1] | each {|pid|
+    ^ln -s $"pid=($pid);host=(sys host | get hostname);since=(date now | format date '%s')" $lock
+    let t0 = date now
+    let r = with-env {AUDIENCE_MIRROR_LOCK_TIMEOUT: "2"} { ^nu $script refresh --state $state | complete }
+    let waited = ((date now) - $t0) / 1sec
+    print-lines "  " ($r.stderr | str trim)
+    print $"  holder pid ($pid): waited ($waited | math round --precision 1) s"
+    $r.exit_code == 0 and $waited >= 2 and ($r.stderr =~ "held for") and not ($r.stderr =~ "does not run") and not (lock-left $state)
+  }
+  let ok = $k4 | all { $in }
   $results = $results | append {id: "K4 live holder timeout", result: (verdict $ok)}
   $results
 }
@@ -1420,12 +1426,17 @@ def gc-case [work: path, base: string, mono: path, state: path, pub: path, vlt: 
 # ---------------------------------------------------------------------------
 # Group F (opt-in, needs a Forgejo build: `nu scripts/review-forge.nu
 # build`): the forge mode of audience-mirror.nu (docs/review-forge.md).
-# Forgejo adopts the public mirror. The forge side (Forgejo and its hooks)
-# runs under sandbox-exec with no access to the state, the upstream and the
-# fixture checkout. The mirror service (`forge serve`) runs with a hostile
-# git env. Cases FG0-FG11 (the spike's FG0-FG10, ported, and a rename),
-# FG7b (CI refused record), FR1 (race), FE1 (clean env), FI1-FI2
-# (isolation).
+# Forgejo makes the public repo; the mirror service fills it over HTTP as
+# the forge bot and never opens it. Two sandboxes: the forge side (Forgejo
+# and its hooks) cannot read the state, the upstream and the fixture
+# checkout; the service (`forge serve`, its handlers, every service command
+# of this group and the upstream post-receive) can write only its state,
+# the upstream, the spool and its own mirror, and cannot read the forge's
+# repos, database and tokens. `forge serve` runs with a hostile git env.
+# Cases FG0-FG11 (the spike's FG0-FG10, ported, and a rename), FG7b (CI
+# refused record), FR1 (race), FE1 (clean env), FI1-FI2 (isolation), FH1
+# (hostile forge repo config), FS1 (service sandbox), FB1 (bot pushes),
+# FL1 (lock stress), FV1 (revocation).
 
 def fg-api [c: record, method: string, path: string, --as: string = "root", --body: any] {
   let tok = open --raw ($c.secrets | path join $"($as).token") | str trim
@@ -1454,7 +1465,8 @@ def fg-push [c: record, user: string, dir: path, ref: string, msg: string] {
   let r = fg-git $c $user -C $dir push origin $"HEAD:($ref)" | complete
   fg-keep $c $r.stderr
   print $"  push ($user) ($ref): exit ($r.exit_code)"
-  $r.stderr | lines | where ($it =~ 'mirror:|upstream:|forge:|rejected|E[0-9]+') | each {|l| print $"    ($l)" } | ignore
+  let shown = $r.stderr | lines | where ($it =~ 'mirror:|upstream:|forge:|E[0-9]+\t|rejected|declined')
+  $shown | each {|l| print $"    ($l | str trim)" } | ignore
   $r
 }
 
@@ -1529,14 +1541,40 @@ def fg-profile [deny: list, ro: list] {
   $"\(version 1\)\(allow default\)\(deny file-read* file-write* ($d)\)" + (if ($ro | is-empty) { "" } else { $"\(deny file-write* ($w)\)" })
 }
 
+# The sandbox of the mirror service. Writes: only `rw` (and /dev). Reads:
+# nothing under `hide` but `rw` and `ro` (and the metadata of `hide`, for
+# mkdir -p). Last, `deny` (the forge's files)
+# for reads and writes. A later filtered rule beats an earlier one, and a
+# filtered allow beats the unfiltered `(deny file-write*)`.
+def svc-profile [rw: list, ro: list, hide: path, deny: list] {
+  let sp = {|ps| $ps | each {|p| $"\(subpath \"($p | path expand)\"\)" } | str join " " }
+  [
+    "(version 1)(allow default)"
+    "(deny file-write*)"
+    $"\(allow file-write* (do $sp $rw) \(regex #\"^/dev/\"\)\)"
+    $"\(deny file-read* (do $sp [$hide])\)"
+    $"\(allow file-read-metadata \(literal \"($hide | path expand)\"\)\)"
+    $"\(allow file-read* (do $sp ($rw ++ $ro))\)"
+    $"\(deny file-read* file-write* (do $sp $deny)\)"
+  ] | str join "\n"
+}
+
+# Run a service command of audience-mirror.nu in the service sandbox, as
+# `complete` returns it.
+def --wrapped svc-run [x: record, ...args] {
+  let tmp = $x.state | path join tmp
+  let t = if ($tmp | path exists) { {TMPDIR: $tmp} } else { {} }
+  with-env $t { ^sandbox-exec -f $x.svc_sb $nu.current-exe $x.am ...$args | complete }
+}
+
 def forge-cases [work: path, root: path, fj: path, port: int] {
   if not ($fj | path exists) { error make {msg: $"no Forgejo binary at ($fj): run `nu scripts/review-forge.nu build`"} }
   if (which sandbox-exec | is-empty) { error make {msg: "group F needs sandbox-exec (macOS) for the isolation cases"} }
   let am = $root | path join scripts audience-mirror.nu
   let fw = $work | path join forge
   mkdir $fw
-  # Upstream, state, the public mirror where Forgejo looks for the repos
-  # of user `root`, and the vault mirror (M1 of another mirror).
+  # Upstream, state, the directory of the forge's repos, and the vault
+  # mirror (a mirror of the service: M1 of another mirror).
   let up = $fw | path join up
   let mono = $up | path join mono.git
   let fixture = $fw | path join fixture
@@ -1544,24 +1582,62 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   ^nu ($root | path join fixtures build.nu) $fixture | ignore
   ^git clone -q --bare $fixture $mono
   let state = $fw | path join state
-  write ($mono | path join hooks pre-receive) "#!/bin/sh\nexec layer hook pre-receive"
-  write ($mono | path join hooks post-receive) $"#!/bin/sh\nexec '($nu.current-exe)' --stdin '($am)' post-receive '($state)'"
-  chmod +x ($mono | path join hooks pre-receive) ($mono | path join hooks post-receive)
   let repos = $fw | path join repos
-  mkdir ($repos | path join root) ($fw | path join mirrors)
+  mkdir $repos ($fw | path join mirrors)
   let pub = $repos | path join root public.git
   let vlt = $fw | path join mirrors vault.git
-  ^nu $am build public --forge --readers "" --upstream $mono --state $state --out $pub | ignore
-  ^nu $am build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt | ignore
-
-  # Forgejo: config, database, users, tokens.
+  let spool = $fw | path join spool
+  mkdir $spool
   let secrets = $fw | path join secrets
-  mkdir $secrets
-  chmod 700 $secrets
+  let svcsec = $fw | path join service-secrets
+  let fside = $fw | path join forge-side
   let fjw = $fw | path join fj
-  mkdir $fjw
-  let url = $"http://127.0.0.1:($port)/"
+  mkdir $secrets $svcsec $fside $fjw
+  chmod 700 $secrets $svcsec
   let ini = $fw | path join app.ini
+
+  # The hostile env of the service (FE1): a global config in HOME and in
+  # XDG, and GIT_CONFIG_* and GIT_CONFIG_PARAMETERS, all with
+  # core.hooksPath = hooks that accept everything and leave a canary; the
+  # global config also sends the forge URL and all HTTP to a dead port.
+  let url = $"http://127.0.0.1:($port)/"
+  let hostile = $fw | path join hostile
+  mkdir ($hostile | path join hooks) ($hostile | path join home) ($hostile | path join xdg git)
+  for hname in [pre-receive update post-receive pre-push reference-transaction] {
+    let f = $hostile | path join hooks $hname
+    $"#!/bin/sh\ntouch '($hostile)/canary-($hname)'\nexit 0\n" | save --force $f
+    chmod +x $f
+  }
+  let hk = $"[core]\n\thooksPath = ($hostile | path join hooks)\n[url \"http://127.0.0.1:9/\"]\n\tinsteadOf = ($url)\n[http]\n\tproxy = http://127.0.0.1:9\n"
+  $hk | save --force ($hostile | path join home .gitconfig)
+  $hk | save --force ($hostile | path join xdg git config)
+  let hostile_env = {
+    HOME: ($hostile | path join home), XDG_CONFIG_HOME: ($hostile | path join xdg)
+    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: ($hostile | path join hooks)
+    GIT_CONFIG_PARAMETERS: $"'core.hookspath'='($hostile | path join hooks)'"
+  }
+
+  # The two sandboxes. Forgejo and every hook that it runs (the forge side):
+  # no access to the state, the upstream, the fixture and the service's
+  # secrets, no write to the spool's answers. The service: see svc-profile.
+  let fj_profile = fg-profile [$state $up $fixture $svcsec] [($spool | path join res) ($spool | path join work)]
+  let sb = $fw | path join sandbox
+  mkdir $sb
+  let svc_sb = $sb | path join service.sb
+  svc-profile [$state $up $spool ($fw | path join mirrors)] [$hostile $svcsec] $fw [$repos $fjw $ini $fside $secrets] | save --force $svc_sb
+  let x0 = {am: $am, state: $state, svc_sb: $svc_sb}
+
+  # The upstream: its post-receive (a refresh) runs in the service sandbox.
+  # A push-back's post-receive does nothing and already runs in that
+  # sandbox (a nested sandbox-exec fails), so it exits first.
+  write ($mono | path join hooks pre-receive) "#!/bin/sh\nexec layer hook pre-receive"
+  write ($mono | path join hooks post-receive) $"#!/bin/sh\n[ -n \"$LAYER_MIRROR_PUSHBACK\" ] && exit 0\nTMPDIR='($state)/tmp' exec sandbox-exec -f '($svc_sb)' '($nu.current-exe)' --stdin '($am)' post-receive '($state)'"
+  chmod +x ($mono | path join hooks pre-receive) ($mono | path join hooks post-receive)
+  let b = svc-run $x0 build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt
+  if $b.exit_code != 0 { error make {msg: $"build vault in the service sandbox: ($b.stderr)"} }
+  mkdir ($state | path join tmp)
+
+  # Forgejo: config, database, users (and the mirror bot), tokens.
   [
     "APP_NAME = forge-e2e" "RUN_MODE = prod" $"WORK_PATH = ($fjw)"
     "[database]" "DB_TYPE = sqlite3" $"PATH = ($fjw)/forgejo.db"
@@ -1573,70 +1649,47 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
     "[log]" "MODE = file" $"ROOT_PATH = ($fjw)/log" "LEVEL = Info"
   ] | str join "\n" | save --force $ini
   ^$fj --config $ini --work-path $fjw migrate o+e>| ignore
-  for u in [root alice carol dave erin] {
+  for u in [root alice carol dave erin mirror-bot] {
     let pw = random chars --length 24
     $pw | save --force ($secrets | path join $"($u).pw")
     let admin = if $u == root { [--admin] } else { [] }
     ^$fj --config $ini --work-path $fjw admin user create ...$admin --username $u --email $"($u)@example.invalid" --password $pw --must-change-password=false o+e>| ignore
-    let tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u $u -t e2e --scopes all --raw | str trim
-    $tok | save --force ($secrets | path join $"($u).token")
-    $"http://($u):($tok)@127.0.0.1:($port)\n" | save --force ($secrets | path join $"($u).cred")
+    if $u != mirror-bot {
+      let tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u $u -t e2e --scopes all --raw | str trim
+      $tok | save --force ($secrets | path join $"($u).token")
+      $"http://($u):($tok)@127.0.0.1:($port)\n" | save --force ($secrets | path join $"($u).cred")
+    }
   }
+  # The bot's token (write to the repo) is the service's: `build
+  # --forge-token` copies it into the state.
+  let bot_tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u mirror-bot -t mirror --scopes write:repository --raw | str trim
+  $bot_tok | save --force ($svcsec | path join bot.token)
   # The forge side: its own directory (forge.nuon, the read-only hook
   # token) and the spool. It knows no state path.
-  let fside = $fw | path join forge-side
-  mkdir $fside
   let hook_tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u root -t hook --scopes read:repository --raw | str trim
   $hook_tok | save --force ($fside | path join hook.token)
-  ^chmod 600 ...(ls $secrets | get name) ($fside | path join hook.token)
-  let spool = $fw | path join spool
-  mkdir $spool
+  ^chmod 600 ...(ls $secrets | get name) ($fside | path join hook.token) ($svcsec | path join bot.token)
   let conf = $fside | path join forge.nuon
-  {url: $url, repo: "root/public", token: ($fside | path join hook.token), spool: $spool, audience: public} | to nuon | save --force $conf
   let c = {url: $url, repo: "root/public", secrets: $secrets, outputs: ($fw | path join outputs.log)}
   "" | save --force $c.outputs
 
-  # The hostile env of the service (FE1): a global config in HOME and in
-  # XDG, and GIT_CONFIG_* and GIT_CONFIG_PARAMETERS, all with
-  # core.hooksPath = hooks that accept everything and leave a canary.
-  let hostile = $fw | path join hostile
-  mkdir ($hostile | path join hooks) ($hostile | path join home) ($hostile | path join xdg git)
-  for hname in [pre-receive update post-receive pre-push reference-transaction] {
-    let f = $hostile | path join hooks $hname
-    $"#!/bin/sh\ntouch '($hostile)/canary-($hname)'\nexit 0\n" | save --force $f
-    chmod +x $f
-  }
-  let hk = $"[core]\n\thooksPath = ($hostile | path join hooks)\n"
-  $hk | save --force ($hostile | path join home .gitconfig)
-  $hk | save --force ($hostile | path join xdg git config)
-  let hostile_env = {
-    HOME: ($hostile | path join home), XDG_CONFIG_HOME: ($hostile | path join xdg)
-    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: ($hostile | path join hooks)
-    GIT_CONFIG_PARAMETERS: $"'core.hookspath'='($hostile | path join hooks)'"
-  }
-
-  # Two processes. Forgejo and every hook that it runs (the forge side) are
-  # in a sandbox: no access to the state, the upstream and the fixture, no
-  # write to the spool's answers. The service runs with the hostile env.
-  # (A sandbox cannot hold the service: the lock code runs the setuid
-  # /bin/ps, which a sandboxed process may not start.)
-  let fj_profile = fg-profile [$state $up $fixture] [($spool | path join res) ($spool | path join work)]
   let svc_log = $fw | path join serve.log
-  let svc = job spawn {
-    with-env $hostile_env { ^$nu.current-exe $am forge serve --state $state --spool $spool o+e> $svc_log }
-  }
   let fj_log = $fjw | path join web.log
   let fjob = job spawn {
     with-env {AUDIENCE_MIRROR_FORGE_PROBE: ($state | path join config.nuon)} { ^sandbox-exec -p $fj_profile $fj --config $ini --work-path $fjw web o+e> $fj_log }
   }
-  let ctx = {c: $c, conf: $conf, am: $am, fw: $fw, mono: $mono, state: $state, pub: $pub, vlt: $vlt, spool: $spool, hostile: $hostile, hostile_env: $hostile_env, fj_profile: $fj_profile, fj: $fj, ini: $ini, fjw: $fjw}
+  let svc = job spawn {
+    with-env ($hostile_env | merge {TMPDIR: ($state | path join tmp)}) { ^sandbox-exec -f $svc_sb $nu.current-exe $am forge serve --state $state --spool $spool o+e> $svc_log }
+  }
+  let ctx = {c: $c, conf: $conf, am: $am, fw: $fw, mono: $mono, state: $state, pub: $pub, vlt: $vlt, spool: $spool, hostile: $hostile, hostile_env: $hostile_env, fj_profile: $fj_profile, svc_sb: $svc_sb, svcsec: $svcsec, fj: $fj, ini: $ini, fjw: $fjw, svc_log: $svc_log, bot_tok: $bot_tok}
   let res = try {
     fg-wait-http $"($url)api/healthz"
     for i in 1..100 { if ($spool | path join heartbeat | path exists) { break }; sleep 100ms }
-    # users.tsv keyed on the Forgejo user ID.
-    let ids = [alice carol dave erin] | each {|u| {u: $u, id: (fg-api $c get $"users/($u)" | get body.id)} }
+    # users.tsv keyed on the Forgejo user ID; forge.nuon names the bot.
+    let ids = [alice carol dave erin mirror-bot] | each {|u| {u: $u, id: (fg-api $c get $"users/($u)" | get body.id)} }
     let id = {|u| $ids | where u == $u | get 0.id }
     $"user\towners\tforge_id\nalice\t@platform-team\t(do $id alice)\ncarol\t@core-team\t(do $id carol)\ndave\t@platform-team,@core-team\t(do $id dave)\nerin\t@platform-team\t(do $id erin)\nbob\t@vault-team\t\n" | save --force ($state | path join users.tsv)
+    {url: $url, repo: "root/public", token: ($fside | path join hook.token), spool: $spool, audience: public, bot: (do $id mirror-bot)} | to nuon | save --force $conf
     fg-run $ctx
   } catch {|e|
     fg-stop $spool $svc $fjob $ini
@@ -1645,7 +1698,7 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   }
   fg-stop $spool $svc $fjob $ini
   print $"  service log: (open --raw $svc_log | lines | length) lines"
-  rm -r $secrets ($fside | path join hook.token)
+  rm -r $secrets $svcsec ($fside | path join hook.token)
   $res
 }
 
@@ -1655,6 +1708,16 @@ def fg-stop [spool: path, svc: int, fjob: int, ini: path] {
   for j in [$svc $fjob] { try { job kill $j } }
   sleep 1sec
   ps --long | where {|p| $p.name =~ forgejo and ($p.command | str contains $ini) } | each {|p| kill $p.pid } | ignore
+}
+
+# An upstream commit in the reader clone `rd`, pushed as a core owner. The
+# upstream post-receive refreshes the mirrors (in the service sandbox).
+def fg-upstream [rd: path, file: string, text: string, --vars: record] {
+  ^git -C $rd pull -q --ff-only
+  write ($rd | path join core $file) $text
+  ^git -C $rd add -A
+  ^git -C $rd commit -qm $"core: ($file)"
+  with-env ({LAYER_OWNERS: "@core-team", LAYER_READERS: ""} | merge ($vars | default {})) { ^git -C $rd push origin HEAD:main | complete }
 }
 
 def fg-run [x: record] {
@@ -1667,17 +1730,23 @@ def fg-run [x: record] {
   mut results = []
   let h = hidden $mono
 
-  title "FG0 Forgejo adopts the public mirror; settings; the forge-side shims"
-  let r = fg-api $c post "admin/unadopted/root/public"
-  print $"  adopt: HTTP ($r.status)"
-  for u in [alice carol dave erin] { fg-api $c put $"repos/($c.repo)/collaborators/($u)" --body {permission: write} | ignore }
+  title "FG0 Forgejo makes the public repo; the forge side installs the shims; the service fills it over HTTP as the bot"
+  let r = fg-api $c post "user/repos" --body {name: public, private: false, auto_init: false}
+  print $"  create root/public: HTTP ($r.status)"
+  for u in [alice carol dave erin mirror-bot] { fg-api $c put $"repos/($c.repo)/collaborators/($u)" --body {permission: write} | ignore }
   let s = fg-api $c patch $"repos/($c.repo)" --body {has_wiki: false, has_releases: false, has_projects: false, has_packages: false, has_actions: false, allow_merge_commits: false, allow_rebase: false, allow_rebase_explicit: false, allow_squash_merge: false, allow_fast_forward_only_merge: true, allow_rebase_update: false, default_merge_style: "fast-forward-only"}
-  let bp = fg-api $c post $"repos/($c.repo)/branch_protections" --body {rule_name: "layer/**", enable_push: true}
-  print $"  settings: HTTP ($s.status); branch protection layer/**: HTTP ($bp.status)"
-  ^nu $x.am forge install --repo $pub --conf $x.conf
+  # No branch protection on layer/**: Forgejo refuses a delete of a
+  # protected branch even for the bot (revocation). The forge hook refuses
+  # git deletes and non-fast-forwards of users (FG9).
+  let ins = ^sandbox-exec -p $x.fj_profile $nu.current-exe $x.am forge install --repo $pub --conf $x.conf | complete
   let shim = open --raw ($pub | path join hooks pre-receive.d layer) | lines
-  print $"  hooks/pre-receive.d: (ls ($pub | path join hooks pre-receive.d) | get name | path basename | str join ', '); shim: ($shim | length) lines"
-  $results = $results | append {id: "FG0 adopt + shims", result: (verdict ($r.status in [200 201 204] and $s.status == 200 and ($shim | length) == 2))}
+  let b = svc-run $x build public --forge --readers "" --upstream $mono --state $state --out $"($c.url)root/public.git" --forge-token ($x.svcsec | path join bot.token)
+  print-lines "  build: " ($b.stderr | str trim)
+  let refs = ^git -C $pub for-each-ref '--format=%(refname:lstrip=2)' refs/heads | lines
+  let filled = tips-ok $state [$pub $vlt]
+  let tok_in_state = open --raw ($state | path join forge public.token) | str trim
+  print $"  settings: HTTP ($s.status); shims: ($shim | length) lines \(install exit ($ins.exit_code)\); build in the service sandbox: exit ($b.exit_code); forge refs: ($refs | str join ', '); all = filtered tips: ($filled)"
+  $results = $results | append {id: "FG0 create + shims + fill as bot", result: (verdict ($r.status == 201 and $s.status == 200 and $ins.exit_code == 0 and ($shim | length) == 2 and $b.exit_code == 0 and $filled and $tok_in_state == $x.bot_tok))}
 
   let ca = $fw | path join alice
   fg-git $c alice clone -q -b layer/platform/main $"($c.url)root/public.git" $ca
@@ -1792,50 +1861,73 @@ def fg-run [x: record] {
   print $"  forge repo store: ($s | select objects vault_objects mono_commits mono_roots | to nuon); refs that name vault: ($refs | length); upstream commit IDs in forgejo.db: ($db_ids | length)"
   $results = $results | append {id: "FG8 no hidden object", result: (verdict ($s.vault_objects == 0 and $s.mono_commits == 0 and $s.mono_roots == 0 and $s.objects > 0 and ($refs | is-empty) and ($db_ids | is-empty)))}
 
-  title "FG9 Forgejo features that write refs: web edit, new branch, delete, tag"
+  title "FG9 Forgejo features that write refs: web edit, new branch, git delete, API delete, tag"
   let content = "web edit" | encode base64
   let we = fg-api $c post $"repos/($c.repo)/contents/platform/web.txt" --as alice --body {content: $content, message: "platform: web edit", branch: "layer/platform/main"}
   let we_up = (^git -C $mono show main:platform/web.txt | complete | get stdout | str trim) == "web edit"
   let nb = fg-api $c post $"repos/($c.repo)/branches" --as alice --body {new_branch_name: "side", old_ref_name: "layer/platform/main"}
   let nb_ref = (^git -C $pub rev-parse -q --verify refs/heads/side | complete).exit_code == 0
-  let del = fg-api $c delete $"repos/($c.repo)/branches/layer/platform/main" --as alice
-  let del_ref = (^git -C $pub rev-parse -q --verify refs/heads/layer/platform/main | complete).exit_code == 0
+  fg-sync $c alice $ca layer/platform/main
+  let gd = fg-git $c alice -C $ca push origin :layer/platform/main | complete
+  fg-keep $c $gd.stderr
+  let gd_ref = (^git -C $pub rev-parse -q --verify refs/heads/layer/platform/main | complete).exit_code == 0
+  # The API delete runs `git branch -D` with no hook (Forgejo
+  # services/repository/branch.go): the ref goes, the next refresh brings
+  # it back. Not the default branch (Forgejo refuses that).
+  let dflt = fg-api $c get $"repos/($c.repo)" | get body.default_branch
+  let target = [layer/product/main layer/platform/main] | where $it != $dflt | first
+  let up = git-out -C $mono rev-parse main
+  let del = fg-api $c delete $"repos/($c.repo)/branches/($target)" --as alice
+  let del_gone = (^git -C $pub rev-parse -q --verify $"refs/heads/($target)" | complete).exit_code != 0
+  let rf = svc-run $x refresh --state $state
+  let back = (^git -C $pub rev-parse -q --verify $"refs/heads/($target)" | complete).exit_code == 0 and (tips-ok $state [$pub $vlt]) and (git-out -C $mono rev-parse main) == $up
   let tg = fg-api $c post $"repos/($c.repo)/tags" --as alice --body {tag_name: "t1", target: "layer/platform/main"}
   let tg_ref = (^git -C $pub rev-parse -q --verify refs/tags/t1 | complete).exit_code == 0
-  print $"  web edit: HTTP ($we.status), upstream has it: ($we_up); branch side: HTTP ($nb.status), exists: ($nb_ref); delete: HTTP ($del.status), ref stays: ($del_ref); tag: HTTP ($tg.status), exists: ($tg_ref)"
+  print $"  web edit: HTTP ($we.status), upstream has it: ($we_up); branch side: HTTP ($nb.status), exists: ($nb_ref); git delete: exit ($gd.exit_code), ref stays: ($gd_ref)"
+  print $"  API delete of ($target): HTTP ($del.status), ref gone: ($del_gone); refresh exit ($rf.exit_code), ref back at the filtered tip, upstream unchanged: ($back); tag: HTTP ($tg.status), exists: ($tg_ref)"
   $results = $results | append {id: "FG9 web edit via push-back", result: (verdict ($we.status == 201 and $we_up))}
-  $results = $results | append {id: "FG9 no stray branch, no delete", result: (verdict ((not $nb_ref) and $del_ref))}
+  $results = $results | append {id: "FG9 no stray branch, git delete refused", result: (verdict ((not $nb_ref) and $gd.exit_code != 0 and ($gd.stderr =~ "delete refused") and $gd_ref))}
+  $results = $results | append {id: "FG9 API delete (no hook): a refresh restores it", result: (verdict ($del.status == 204 and $del_gone and $rf.exit_code == 0 and $back))}
   $results = $results | append {id: "FG9 tag via API", result: (if $tg_ref { "INFO: written without the layer hook" } else { "INFO: no tag" })}
 
-  title "FG10 an upstream push moves layer/core/main; what Forgejo's database shows"
+  title "FG10 an upstream push moves layer/core/main; Forgejo's branch API and table follow (the bot pushes through Forgejo)"
   let rd = $fw | path join reader
   ^git clone -q $mono $rd
-  write ($rd | path join core fg10.txt) "fg10"
-  ^git -C $rd add -A
-  ^git -C $rd commit -qm "core: fg10"
-  with-env {LAYER_OWNERS: "@core-team", LAYER_READERS: ""} { ^git -C $rd push -q origin HEAD:main }
+  let pr = fg-upstream $rd fg10.txt "fg10"
   let git_tip = git-out -C $pub rev-parse layer/core/main
-  let api_tip = fg-api $c get $"repos/($c.repo)/branches/layer/core/main" | get body | get -o commit.id | default ""
-  let rows = open $db | query db "select name, commit_id from branch"
-  let git_refs = ^git -C $pub for-each-ref '--format=%(refname:lstrip=2) %(objectname)' refs/heads/layer | lines | parse "{name} {oid}"
-  let stale = $git_refs | where {|g| ($rows | where name == $g.name and commit_id == $g.oid | is-empty) } | get name
-  print $"  branch API = git: ($git_tip == $api_tip); branch table rows that differ from git: ($stale | length) of ($git_refs | length)"
-  $results = $results | append {id: "FG10 branch API after refresh", result: (if $git_tip == $api_tip { "INFO: in sync" } else { "INFO: stale" })}
-  $results = $results | append {id: "FG10 branch table after refresh", result: (if ($stale | is-empty) { "INFO: in sync" } else { $"INFO: ($stale | length) stale" })}
+  mut sync = {api: false, table: false, stale: []}
+  for i in 1..60 {
+    let api_tip = fg-api $c get $"repos/($c.repo)/branches/layer/core/main" | get body | get -o commit.id | default ""
+    let rows = open ($x.fjw | path join forgejo.db) | query db "select name, commit_id from branch where is_deleted = 0"
+    let git_refs = ^git -C $pub for-each-ref '--format=%(refname:lstrip=2) %(objectname)' refs/heads/layer | lines | parse "{name} {oid}"
+    let stale = $git_refs | where {|g| ($rows | where name == $g.name and commit_id == $g.oid | is-empty) } | get name
+    $sync = {api: ($git_tip == $api_tip), table: ($stale | is-empty), stale: $stale}
+    if $sync.api and $sync.table { break }
+    sleep 250ms
+  }
+  print $"  upstream push: exit ($pr.exit_code); branch API = git: ($sync.api); branch table rows that differ from git: ($sync.stale | length)"
+  $results = $results | append {id: "FG10 branch API and table in sync", result: (verdict ($pr.exit_code == 0 and $sync.api and $sync.table))}
 
   $results = $results | append (fg-race $x $ca)
   $results = $results | append (fg-env $x $rd)
   $results = $results | append (fg-isolation $x $probe $rd)
+  $results = $results | append (fg-hostile-config $x $rd)
+  $results = $results | append (fg-sandbox $x)
+  $results = $results | append (fg-bot $x $rd)
   $results = $results | append (fg-rename $x $ca)
+  $results = $results | append (fg-locks $x $ca)
+  $results = $results | append (fg-revoke $x $rd)
   $results
 }
 
 # FR1: a refresh between the upstream push of a forge merge and the
 # receive-pack update of the layer ref. The test delay holds the merge
-# after the upstream push, and a refresh runs meanwhile. With the inflight
-# marker on the layer ref, the refresh leaves the ref and the merge lands.
-# The negative control marks another ref (`test-mark-ref`): the refresh
-# moves the layer ref, and the forge merge fails with the commit upstream.
+# after the upstream push, and a refresh runs meanwhile (over HTTP, as the
+# bot, into the repo whose receive-pack waits in the hook). With the
+# inflight marker on the layer ref, the refresh leaves the ref and the
+# merge lands. The negative control marks another ref (`test-mark-ref`):
+# the refresh moves the layer ref, and the forge merge fails with the
+# commit upstream.
 def fg-race-once [x: record, ca: path, tag: string, wrong: bool] {
   let c = $x.c
   let state = $x.state
@@ -1854,7 +1946,7 @@ def fg-race-once [x: record, ca: path, tag: string, wrong: bool] {
   for i in 1..600 { if ($state | path join test-delayed | path exists) { break }; sleep 100ms }
   let upstream_has = (^git -C $x.mono log --format=%s -n 1 main | str trim) == $"platform: ($tag)"
   let t0 = date now
-  let rf = ^nu $x.am refresh --state $state | complete
+  let rf = svc-run $x refresh --state $state
   let rf_ms = ((date now) - $t0) / 1ms | math round
   let during = not ($out | path exists)
   let after_refresh = git-out -C $x.pub rev-parse layer/platform/main
@@ -1863,14 +1955,15 @@ def fg-race-once [x: record, ca: path, tag: string, wrong: bool] {
   let m = open $out
   rm -f ($state | path join test-mark-ref)
   let lr = git-out -C $x.pub rev-parse layer/platform/main
-  print $"  ($tag): upstream had the commit before the refresh: ($upstream_has); refresh exit ($rf.exit_code) in ($rf_ms) ms while the merge waited: ($during); layer ref moved by the refresh: ($after_refresh != $before); merge HTTP ($m.status); layer ref = head: ($lr == $p.head.sha)"
-  {p: $p, m: $m, upstream_has: $upstream_has, during: $during, moved: ($after_refresh != $before), head_ok: ($lr == $p.head.sha), refresh_ok: ($rf.exit_code == 0)}
+  let st = fg-pr-state $c $p.number
+  print $"  ($tag): upstream had the commit before the refresh: ($upstream_has); refresh exit ($rf.exit_code) in ($rf_ms) ms while the merge waited: ($during); layer ref moved by the refresh: ($after_refresh != $before); merge HTTP ($m.status); layer ref = head: ($lr == $p.head.sha); PR: ($st | to nuon)"
+  {p: $p, m: $m, st: $st, upstream_has: $upstream_has, during: $during, moved: ($after_refresh != $before), head_ok: ($lr == $p.head.sha), refresh_ok: ($rf.exit_code == 0)}
 }
 
 def fg-race [x: record, ca: path] {
   title "FR1 a refresh lands between the upstream push and the forge's ref update"
   let ok = fg-race-once $x $ca fr1 false
-  let good = $ok.upstream_has and $ok.during and $ok.refresh_ok and (not $ok.moved) and $ok.m.status == 200 and $ok.head_ok and (tips-ok $x.state [$x.pub $x.vlt])
+  let good = $ok.upstream_has and $ok.during and $ok.refresh_ok and (not $ok.moved) and $ok.m.status == 200 and $ok.head_ok and $ok.st.merged and (tips-ok $x.state [$x.pub $x.vlt])
   title "FR1n negative control: the marker on another ref (the spike's form)"
   let bad = fg-race-once $x $ca fr1n true
   let control = $bad.upstream_has and $bad.during and $bad.moved and $bad.m.status != 200
@@ -1885,7 +1978,9 @@ def fg-race [x: record, ca: path] {
 # GIT_CONFIG_PARAMETERS: core.hooksPath = accept-all hooks). Control: the
 # same env on a plain push to a copy of the upstream skips its hook, and a
 # sealed edit lands there. The forge path refused the sealed edits (FG1,
-# FG7), and no canary appeared.
+# FG7), and no canary appeared. FE1b: a hostile HTTP env (the forge URL
+# and all HTTP sent to a dead port) on a refresh and on the upstream
+# post-receive does not reach the git calls to the forge.
 def fg-env [x: record, rd: path] {
   title "FE1 clean env: a hostile core.hooksPath in the service env does not skip the upstream hook"
   let served = glob ($x.hostile | path join "canary-*") | length
@@ -1903,11 +1998,43 @@ def fg-env [x: record, rd: path] {
   print $"  canaries after all forge cases: ($served); control: plain push refused: ($plain.exit_code != 0); hostile push accepted: ($hostile.exit_code == 0); canaries: ($canaries | str join ', ')"
   let control = $plain.exit_code != 0 and $hostile.exit_code == 0 and ($canaries | is-not-empty)
   for f in (glob ($x.hostile | path join "canary-*")) { rm $f }
-  {id: "FE1 clean env (control + FG1/FG7 refused, no canary)", result: (verdict ($control and $served == 0))}
+
+  title "FE1b a hostile HTTP env (url.insteadOf, http.proxy to a dead port) on the refresh and the upstream post-receive"
+  let hh = {GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "url.http://127.0.0.1:9/.insteadOf", GIT_CONFIG_VALUE_0: $x.c.url, GIT_CONFIG_KEY_1: "http.proxy", GIT_CONFIG_VALUE_1: "http://127.0.0.1:9"}
+  let ctl = with-env $hh { ^git ls-remote $"($x.c.url)root/public.git" | complete }
+  let pu = fg-upstream $rd fe1b.txt "fe1b" --vars $hh
+  let moved = (^git -C $x.pub show layer/core/main:core/fe1b.txt | complete | get stdout | str trim) == "fe1b"
+  let rf = with-env $hh { svc-run $x refresh --state $x.state }
+  print $"  control: ls-remote with that env fails: ($ctl.exit_code != 0); upstream push: exit ($pu.exit_code), forge ref moved by its post-receive: ($moved); refresh with that env: exit ($rf.exit_code)"
+  let fe1b = $ctl.exit_code != 0 and $pu.exit_code == 0 and $moved and $rf.exit_code == 0 and (tips-ok $x.state [$x.pub $x.vlt])
+  [
+    {id: "FE1 clean env (control + FG1/FG7 refused, no canary)", result: (verdict ($control and $served == 0))}
+    {id: "FE1b hostile HTTP env does not reach forge git", result: (verdict $fe1b)}
+  ]
 }
 
-# FI1: the forge side never opens the state. FI2: service git in the forge
-# repo runs none of its hooks, and a mirror with alternates is refused.
+# A canary script: it appends `<key> <side>` to `log`. The side shows
+# which sandbox runs it: only the forge side cannot read the state, only
+# the service cannot read the forge's app.ini, and a process outside both
+# reads both.
+def fg-canary [x: record, dir: path, key: string, log: path] {
+  let f = $dir | path join $"canary-($key)"
+  let body = [
+    "#!/bin/sh"
+    $"s=no; cat '($x.state)/config.nuon' >/dev/null 2>&1 && s=yes"
+    $"f=no; cat '($x.ini)' >/dev/null 2>&1 && f=yes"
+    "case \"$s$f\" in noyes) side=forge;; yesno) side=service;; yesyes) side=outside;; *) side=none;; esac"
+    $"echo \"($key) $side\" >> '($log)'"
+    "exit 0"
+  ] | str join "\n"
+  $"($body)\n" | save --force $f
+  chmod +x $f
+  $f
+}
+
+# FI1: the forge side never opens the state. FI2: hooks and alternates
+# planted in the forge repo act only inside the forge: the service never
+# opens the repo (and Forgejo runs its hooks from its own hooks path).
 def fg-isolation [x: record, probe: bool, rd: path] {
   let c = $x.c
   title "FI1 isolation: Forgejo and its hooks cannot read the state; the path guard; no state data in the forge"
@@ -1925,32 +2052,144 @@ def fg-isolation [x: record, probe: bool, rd: path] {
   print $"  forge outputs: upstream commit IDs ($leaked_ids | length), state path named: ($named_state), guard errors: ($guard_hit)"
   let fi1 = $probe and $inside.exit_code != 0 and $outside and $guard.exit_code != 0 and ($guard.stderr =~ "forge side: refused") and ($leaked_ids | is-empty) and (not $named_state) and (not $guard_hit)
 
-  title "FI2 hooks and alternates planted in the forge repo: the service runs none of them"
-  let canary = $x.fw | path join planted-canary
+  title "FI2 hooks and alternates planted in the forge repo: they never run in the service"
+  let cd = $x.fw | path join fi2-canary
+  mkdir $cd
+  let log = $cd | path join log
   for hname in [pre-receive update post-receive post-update reference-transaction pre-auto-gc] {
-    let f = $x.pub | path join hooks $hname
-    $"#!/bin/sh\necho ($hname) >> '($canary)'\nexit 0\n" | save --force $f
-    chmod +x $f
+    let f = fg-canary $x $cd $hname $log
+    ^cp $f ($x.pub | path join hooks $hname)
   }
-  ^git -C $rd pull -q --ff-only
-  write ($rd | path join core fi2.txt) "fi2"
-  ^git -C $rd add -A
-  ^git -C $rd commit -qm "core: fi2"
-  let p = with-env {LAYER_OWNERS: "@core-team", LAYER_READERS: ""} { ^git -C $rd push -q origin HEAD:main | complete }
-  let moved = (^git -C $x.pub show layer/core/main:core/fi2.txt | complete | get stdout | str trim) == "fi2"
-  let g = ^nu $x.am gc --state $x.state | complete
-  let ran = if ($canary | path exists) { open --raw $canary | lines } else { [] }
   let alt = $x.pub | path join objects info alternates
   $"($x.state | path join builder.git objects)\n" | save --force $alt
-  let r = ^nu $x.am refresh --state $x.state | complete
+  let p = fg-upstream $rd fi2.txt "fi2"
+  let g = svc-run $x gc --state $x.state
+  let r = svc-run $x refresh --state $x.state
   rm $alt
-  let refused = $r.exit_code != 0 and ($r.stderr =~ "alternates")
-  let r2 = ^nu $x.am refresh --state $x.state | complete
-  print $"  refresh into the forge repo: ($moved); gc: exit ($g.exit_code); planted hooks that ran: ($ran | length) ($ran | str join ', '); refresh with alternates refused: ($refused); after removal: exit ($r2.exit_code)"
+  for hname in [pre-receive update post-receive post-update reference-transaction pre-auto-gc] { rm -f ($x.pub | path join hooks $hname) }
+  let moved = (^git -C $x.pub show layer/core/main:core/fi2.txt | complete | get stdout | str trim) == "fi2"
+  let ran = if ($log | path exists) { open --raw $log | lines } else { [] }
+  let svc_ran = $ran | where ($it =~ ' (service|outside)$')
+  print $"  upstream push: exit ($p.exit_code), forge ref moved: ($moved); gc: exit ($g.exit_code); refresh with alternates planted: exit ($r.exit_code); planted hooks that ran: ($ran | length) \(in the service or outside the forge: ($svc_ran | length)\)"
   [
     {id: "FI1 forge side cannot read the state", result: (verdict $fi1)}
-    {id: "FI2 no planted hook runs, alternates refused", result: (verdict ($p.exit_code == 0 and $moved and $g.exit_code == 0 and ($ran | is-empty) and $refused and $r2.exit_code == 0))}
+    {id: "FI2 planted hooks, alternates: never in the service", result: (verdict ($p.exit_code == 0 and $moved and $g.exit_code == 0 and $r.exit_code == 0 and ($svc_ran | is-empty) and (tips-ok $x.state [$x.pub $x.vlt])))}
   ]
+}
+
+# FH1: a hostile `config` in the forge repo. Each key runs a canary
+# (fg-canary). Positive control: the transport that the service used
+# before the split (a local push into the forge repo) runs the planted
+# `core.alternateRefsCommand` of the included file, outside the forge
+# sandbox. Then the service runs a refresh after an upstream push (in its
+# sandbox), a refresh outside its sandbox, a gc and a refresh: no canary
+# runs in the service or outside the forge, and the forge refs end at the
+# filtered tips. Canaries that Forgejo's own git runs (it reads its repo
+# config) are counted, not refused: the forge is trusted for its own repo.
+def fg-hostile-config [x: record, rd: path] {
+  title "FH1 a hostile config in the forge repo (core.fsmonitor, core.hooksPath, filters, core.sshCommand, include.path, ...): nothing runs in the service"
+  let cd = $x.fw | path join fh1
+  mkdir ($cd | path join hooks)
+  # An alternate is used for refs only if it is `<repo>/objects` of a repo.
+  ^git init -q --bare ($cd | path join alt.git)
+  let log = $cd | path join log
+  let k = {|key| fg-canary $x $cd $key $log }
+  for hname in [pre-receive update post-receive post-update reference-transaction proc-receive push-to-checkout pre-auto-gc] {
+    ^cp (do $k $"hook-($hname)") ($cd | path join hooks $hname)
+  }
+  let inc = $cd | path join included.config
+  [
+    "[core]" $"\talternateRefsCommand = (do $k alternateRefsCommand)" $"\tpager = (do $k pager)" $"\teditor = (do $k editor)" $"\taskPass = (do $k askPass)"
+    "[credential]" $"\thelper = !(do $k credential)"
+    "[gpg]" $"\tprogram = (do $k gpg)"
+    "[diff]" $"\texternal = (do $k diff)"
+  ] | str join "\n" | save --force $inc
+  let cfg = $x.pub | path join config
+  let orig = open --raw $cfg
+  let hostile = [
+    $orig
+    "[core]" $"\tfsmonitor = (do $k fsmonitor)" $"\thooksPath = ($cd | path join hooks)" $"\tsshCommand = (do $k sshCommand)"
+    "[filter \"evil\"]" $"\tclean = (do $k filter-clean)" $"\tsmudge = (do $k filter-smudge)" $"\tprocess = (do $k filter-process)"
+    "[include]" $"\tpath = ($inc)"
+  ] | str join "\n"
+  $"($hostile)\n" | save --force $cfg
+  mkdir ($x.pub | path join info)
+  "* filter=evil\n" | save --force ($x.pub | path join info attributes)
+  let alt = $x.pub | path join objects info alternates
+  $"($cd | path join alt.git objects)\n" | save --force $alt
+
+  # Positive control: the transport of the old service refresh, a local
+  # push from the builder (its receive-pack runs in the forge repo and
+  # reads its config; a dry run sends nothing), outside both sandboxes.
+  let b = $x.state | path join builder.git
+  let ctl = ^git -C $b push --dry-run --porcelain $x.pub "refs/filtered/core/heads/main:refs/heads/fh1-control" | complete
+  let ctl_ran = if ($log | path exists) { open --raw $log | lines } else { [] }
+  rm -f $log
+
+  let pu = fg-upstream $rd fh1.txt "fh1"
+  let r_out = ^nu $x.am refresh --state $x.state | complete
+  let g = svc-run $x gc --state $x.state
+  let r_in = svc-run $x refresh --state $x.state
+  let ran = if ($log | path exists) { open --raw $log | lines } else { [] }
+
+  $orig | save --force $cfg
+  rm -f ($x.pub | path join info attributes) $alt
+  let tips = tips-ok $x.state [$x.pub $x.vlt]
+  let moved = (^git -C $x.pub show layer/core/main:core/fh1.txt | complete | get stdout | str trim) == "fh1"
+  let bad = $ran | where ($it =~ ' (service|outside)$')
+  let forge = $ran | where ($it =~ ' forge$') | each { split row " " | first } | uniq
+  print $"  control \(old local transport, exit ($ctl.exit_code)\): ($ctl_ran | str join ', ')"
+  print $"  service: upstream push exit ($pu.exit_code); refresh outside the sandbox exit ($r_out.exit_code); gc exit ($g.exit_code); refresh exit ($r_in.exit_code); forge refs at the filtered tips: ($tips); fh1.txt in the forge: ($moved)"
+  print $"  canaries in the service or outside the forge: ($bad | length) ($bad | str join ', '); in the forge \(Forgejo's own git\): ($forge | str join ', ')"
+  let control = $ctl_ran | any {|l| $l == "alternateRefsCommand outside" }
+  [{id: "FH1 hostile forge repo config: nothing runs in the service", result: (verdict ($control and $pu.exit_code == 0 and $r_out.exit_code == 0 and $g.exit_code == 0 and $r_in.exit_code == 0 and ($bad | is-empty) and $tips and $moved))}]
+}
+
+# FS1: the service sandbox. From inside it the forge repo and database
+# cannot be read or written, the state can; the git call of the old
+# transport (into the forge repo) fails there (negative control). `forge
+# serve` ran in it for every forge case and handled requests.
+def fg-sandbox [x: record] {
+  title "FS1 the service sandbox: no read or write of the forge's files; the old transport fails in it"
+  let sb = {|...a| ^sandbox-exec -f $x.svc_sb ...$a | complete }
+  let r_cfg = do $sb /bin/cat ($x.pub | path join config)
+  let r_db = do $sb /bin/cat ($x.fjw | path join forgejo.db)
+  let r_tok = do $sb /bin/cat ($x.fw | path join forge-side hook.token)
+  let w_pub = do $sb /usr/bin/touch ($x.pub | path join fs1)
+  let r_state = do $sb /bin/cat ($x.state | path join config.nuon)
+  let w_state = do $sb /usr/bin/touch ($x.state | path join fs1)
+  rm -f ($x.state | path join fs1)
+  let old = ^sandbox-exec -f $x.svc_sb git -C $x.pub -c core.hooksPath=/dev/null for-each-ref refs/heads/layer | complete
+  let handled = open --raw $x.svc_log | lines | where ($it starts-with "forge serve: request") | length
+  print $"  from the service sandbox: read forge config: exit ($r_cfg.exit_code), forgejo.db: exit ($r_db.exit_code), hook token: exit ($r_tok.exit_code); write into the forge repo: exit ($w_pub.exit_code); read state: exit ($r_state.exit_code), write state: exit ($w_state.exit_code)"
+  print $"  old transport \(git -C forge repo\) in the sandbox: exit ($old.exit_code); requests handled by the sandboxed serve: ($handled)"
+  let ok = $r_cfg.exit_code != 0 and $r_db.exit_code != 0 and $r_tok.exit_code != 0 and $w_pub.exit_code != 0 and $r_state.exit_code == 0 and $w_state.exit_code == 0 and $old.exit_code != 0 and $handled > 0
+  [{id: "FS1 service sandbox denies the forge", result: (verdict $ok)}]
+}
+
+# FB1: a bot push (the refresh) makes no spool request. With a wrong bot
+# ID in forge.nuon, the bot push goes to the service as a user push and is
+# refused at once (unknown forge user): the refresh fails, nothing hangs.
+def fg-bot [x: record, rd: path] {
+  title "FB1 bot pushes make no spool request; a wrong bot ID fails the refresh at once"
+  let count = { open --raw $x.svc_log | lines | where ($it starts-with "forge serve: request") | length }
+  let n0 = do $count
+  let p1 = fg-upstream $rd fb1a.txt "fb1a"
+  let moved1 = (^git -C $x.pub show layer/core/main:core/fb1a.txt | complete | get stdout | str trim) == "fb1a"
+  let n1 = do $count
+  let conf = open $x.conf
+  $conf | upsert bot 999999 | to nuon | save --force $x.conf
+  let t0 = date now
+  let p2 = fg-upstream $rd fb1b.txt "fb1b"
+  let s2 = ((date now) - $t0) / 1sec
+  let moved2 = (^git -C $x.pub show layer/core/main:core/fb1b.txt | complete | get stdout | str trim) == "fb1b"
+  let refused = $p2.stderr =~ "unknown forge user"
+  $conf | to nuon | save --force $x.conf
+  let rf = svc-run $x refresh --state $x.state
+  let moved3 = (^git -C $x.pub show layer/core/main:core/fb1b.txt | complete | get stdout | str trim) == "fb1b"
+  print $"  bot push: forge ref moved: ($moved1), spool requests: ($n1 - $n0); wrong bot ID: refresh refused \(unknown forge user\): ($refused) in ($s2 | math round --precision 1) s, ref moved: ($moved2); fixed: refresh exit ($rf.exit_code), ref moved: ($moved3)"
+  let ok = $p1.exit_code == 0 and $moved1 and $n1 == $n0 and $p2.exit_code == 0 and $refused and (not $moved2) and $s2 < 60 and $rf.exit_code == 0 and $moved3 and (tips-ok $x.state [$x.pub $x.vlt])
+  [{id: "FB1 bot push: no request; wrong bot fails fast", result: (verdict $ok)}]
 }
 
 # FG11: users keyed on the Forgejo user ID. The admin renames erin: her
@@ -1984,4 +2223,72 @@ def fg-rename [x: record, ca: path] {
   print $"  erin2 web edit: HTTP ($we.status), rename refused: ($we_msg =~ 'renames are refused'); merge with only erin2's approval: HTTP ($m.status), approval dropped: ($m.msg =~ 'does not count'); new erin: HTTP ($we2.status), unknown: ($we2_msg =~ 'unknown forge user'); upstream unchanged: ($same)"
   fg-api $c patch $"repos/($c.repo)/pulls/($p.number)" --body {state: closed} | ignore
   [{id: "FG11 rename refused (ID key)", result: (verdict ($we.status != 201 and ($we_msg =~ "renames are refused") and $m.status != 200 and ($m.msg =~ "no approval by an owner of layer platform") and $we2.status != 201 and ($we2_msg =~ "unknown forge user") and $same))}]
+}
+
+# FL1: three rounds of a forge merge, two refreshes and a gc started
+# together, all in the service sandbox. Each branch refresh holds for 2 s
+# before its mirror pushes (`test-refresh-hold`), so the merge's push-back,
+# its post-receive refresh, the refreshes and the gc overlap on the locks.
+# All finish before a deadline far below the lock timeout, no lock is
+# taken over, no lock file is left, the merges land, the tips are right.
+def fg-locks [x: record, ca: path] {
+  let c = $x.c
+  let state = $x.state
+  title "FL1 lock stress: forge merge + refresh + refresh + gc at once, three rounds"
+  let hold = $state | path join test-refresh-hold
+  let rounds = 1..3 | each {|i|
+    fg-sync $c alice $ca layer/platform/main
+    write ($ca | path join platform $"fl1-($i).txt") $"fl1 ($i)"
+    fg-push $c alice $ca $"refs/for/layer/platform/main/fl1-($i)" $"platform: fl1 ($i)" | ignore
+    let p = fg-newest-pr $c
+    fg-approve $c dave $p.number $p.head.sha | ignore
+    sleep 1sec
+    "2" | save --force $hold
+    let d = $x.fw | path join $"fl1-($i)"
+    mkdir $d
+    let t0 = date now
+    job spawn { svc-run $x refresh --state $state | to nuon | save --force ($d | path join refresh1.nuon) } | ignore
+    sleep 300ms
+    job spawn { fg-merge $c dave $p.number $p.head.sha | to nuon | save --force ($d | path join merge.nuon) } | ignore
+    sleep 300ms
+    job spawn { svc-run $x gc --state $state | to nuon | save --force ($d | path join gc.nuon) } | ignore
+    job spawn { svc-run $x refresh --state $state | to nuon | save --force ($d | path join refresh2.nuon) } | ignore
+    let files = [refresh1 merge gc refresh2] | each {|n| $d | path join $"($n).nuon" }
+    for k in 1..1800 { if ($files | all { path exists }) { break }; sleep 100ms }
+    sleep 200ms
+    rm -f $hold
+    let secs = ((date now) - $t0) / 1sec
+    let done = $files | all { path exists }
+    let rs = if $done { $files | each { open } } else { [] }
+    let text = $rs | each {|r| ($r.stderr? | default "") + ($r.msg? | default "") } | str join "\n"
+    let took = $text =~ "taking over a stale lock|another process took over"
+    let codes = $rs | each {|r| $r.exit_code? | default $r.status? }
+    let landed = (git-out -C $x.pub rev-parse layer/platform/main) == $p.head.sha
+    let left = ls -a ($state | path join locks) | get name | path basename
+    print $"  round ($i): all done: ($done) in ($secs | math round --precision 1) s; exits/HTTP: ($codes | str join ' '); merge landed: ($landed); takeovers: ($took); lock files left: ($left | str join ', ')"
+    $done and ($codes == [0 200 0 0]) and $landed and (not $took) and ($left | is-empty) and $secs < 180
+  }
+  let tips = tips-ok $state [$x.pub $x.vlt]
+  [{id: "FL1 lock stress: no deadlock, no takeover", result: (verdict (($rounds | all { $in }) and $tips))}]
+}
+
+# FV1: revocation through the forge. A push to main closes the product
+# layer (readers): the refresh deletes layer/product/main as the bot, the
+# forge hook runs the gc, and no object that only product reached stays in
+# the forge repo.
+def fg-revoke [x: record, rd: path] {
+  title "FV1 revocation: product leaves the public allowlist; the bot deletes its ref; the forge gc drops its objects"
+  let others = ^git -C $x.pub for-each-ref '--format=%(refname)' | lines | where ($it !~ '^refs/heads/layer/product/')
+  let reach_others = ^git -C $x.pub rev-list --objects ...$others | lines | each { split row " " | first }
+  let only = ^git -C $x.pub rev-list --objects refs/heads/layer/product/main | lines | each { split row " " | first } | where $it not-in $reach_others
+  ^git -C $rd pull -q --ff-only
+  $"(open --raw ($rd | path join product LAYER.toml) | str trim)\nreaders  = [\"@product-team\"]\n" | save --force ($rd | path join product LAYER.toml)
+  ^git -C $rd commit -qam "product: close"
+  let p = with-env {LAYER_READERS: "@product-team", LAYER_OWNERS: "@product-team"} { ^git -C $rd push origin HEAD:main | complete }
+  let refs = ^git -C $x.pub for-each-ref '--format=%(refname)' refs/heads/layer | lines | where ($it =~ '/product/')
+  let all = ^git -C $x.pub cat-file --batch-all-objects '--batch-check=%(objectname)' | lines
+  let kept = $only | where $it in $all
+  let s = store $x.pub (hidden $x.mono)
+  print $"  upstream push: exit ($p.exit_code); product refs left in the forge: ($refs | length); objects only product reached: ($only | length), still in the forge store: ($kept | length); unreachable objects: ($s.unreachable)"
+  [{id: "FV1 revocation: ref and objects leave the forge", result: (verdict ($p.exit_code == 0 and ($refs | is-empty) and ($only | is-not-empty) and ($kept | is-empty) and $s.unreachable == 0 and (tips-ok $x.state [$x.pub $x.vlt])))}]
 }
