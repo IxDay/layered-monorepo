@@ -1,7 +1,10 @@
 #!/usr/bin/env nu
 # Josh filter cost on a real repo (docs/josh.md §10): the DHHwasRight
-# monorepo (scripts/dhh-fixture.nu --history) through josh-proxy, as a
-# snapshot (1 commit) and with the real history of its 11 repos.
+# monorepo (scripts/dhh-fixture.nu --history --interleaved) through
+# josh-proxy, as a snapshot (1 commit) and with the real history of its 11
+# repos, in two shapes: joined by merges ("history") and on one
+# interleaved mainline ("interleaved"). Each step runs layer by layer, with
+# the variants in turn, so that they see about the same machine load.
 #
 # Per variant and layer: the josh-filter CLI (cold, warm), a clone with an
 # empty josh-proxy cache, a clone with a warm mirror and a new filter, a
@@ -27,8 +30,8 @@ const LAYERS = [
   [org DHHwasRight]
   [repo DHHwasRight/jt]
   [repo DHHwasRight/brocanth]
-  ["crate, 93 commits" DHHwasRight/brocanth/crates/brocanth-scaffold]
-  ["crate, 5 commits" DHHwasRight/brocanth/crates/brocanth-bundle]
+  ["crate, many commits" DHHwasRight/brocanth/crates/brocanth-scaffold]
+  ["crate, few commits" DHHwasRight/brocanth/crates/brocanth-bundle]
   [include-heavy DHHwasRight/brocanth/crates/brocanth-cli]
 ]
 
@@ -177,6 +180,7 @@ def clone-facts [dir: path] {
   let objs = git-in $dir count-objects -v | lines | parse "{k}: {v}" | transpose -r -d
   {
     commits: (git-in $dir rev-list --count HEAD | into int)
+    merges: (git-in $dir rev-list --count --merges HEAD | into int)
     files: (git-in $dir ls-tree -r --name-only HEAD | lines | length)
     tree: (git-in $dir rev-parse "HEAD^{tree}" | str trim)
     objects: (($objs.count | into int) + ($objs.in-pack | into int))
@@ -204,7 +208,7 @@ def main [
   --port: int = 18790     # josh-proxy port; the upstream uses port + 1
   --bin: path             # Folder with layer and examples/git-http. Default: target/release
   --max-load: float = 12  # Wait while the 1-minute load is higher
-  --variants: string = "snapshot,history"                 # Comma list
+  --variants: string = "snapshot,history,interleaved"     # Comma list
   --steps: string = "cli,base,clone,fetch,push,mapping"  # Comma list
   --layers: string        # Comma list of layer IDs. Default: all in LAYERS
 ] {
@@ -234,9 +238,12 @@ def main [
   $env.GIT_COMMITTER_EMAIL = "t@example.invalid"
   $env.LAYER_OWNERS = "@dhh"
 
+  let sources = {snapshot: "mono.git", history: "mono-history.git", interleaved: "mono-interleaved.git"}
   let variants = $variants | split row "," | each {|v|
-    let src = $dhh | path join (if $v == snapshot { "mono.git" } else { "mono-history.git" })
-    if not ($src | path exists) { error make {msg: $"($src) is missing: run `nu scripts/dhh-fixture.nu --history`"} }
+    let name = $sources | get -o $v
+    if $name == null { error make {msg: $"unknown variant ($v): use ($sources | columns | str join ', ')"} }
+    let src = $dhh | path join $name
+    if not ($src | path exists) { error make {msg: $"($src) is missing: run `nu scripts/dhh-fixture.nu --history --interleaved`"} }
     {name: $v, src: $src}
   }
   let layers = if $layers == null { $LAYERS } else {
@@ -269,20 +276,34 @@ def main [
   mut rows = []
   mut facts = []
   try {
-    for v in $variants {
-      restore $ctx $v.name
-      if "cli" in $steps {
-        for l in $layers {
+    # Layer by layer, each variant in turn, so that the variants of one
+    # layer run under about the same machine load.
+    if "cli" in $steps {
+      for l in $layers {
+        mut ids = {}
+        for v in $variants {
+          restore $ctx $v.name
           let r = cli-rows $ctx $v.name $l.layer
+          $ids = $ids | insert $v.name $r.ids
+          # Filtered commits with the same ID as in the merge-chain variant.
+          let same = if $v.name != history and "history" in ($ids | columns) {
+            let h = $ids | get history
+            $r.ids | where {|x| $x in $h } | length
+          } else { null }
           $rows = $rows | append ($r.rows | insert variant $v.name | insert kind $l.kind)
-          $facts = $facts | append ($r.facts | insert variant $v.name | insert kind $l.kind | insert layer $l.layer)
+          $facts = $facts | append ($r.facts | insert variant $v.name | insert kind $l.kind | insert layer $l.layer | insert same_ids_as_history $same)
         }
       }
-      if "base" in $steps {
+    }
+    if "base" in $steps {
+      for v in $variants {
+        restore $ctx $v.name
         $rows = $rows | append (base-rows $ctx $v.name | insert variant $v.name | insert kind baseline)
       }
+    }
+    if ($steps | any {|s| $s in [clone fetch push] }) {
       for l in $layers {
-        if ($steps | any {|s| $s in [clone fetch push] }) {
+        for v in $variants {
           print $"== ($v.name) ($l.layer)"
           restore $ctx $v.name
           let r = proxy-rows $ctx $v.name $l.layer $steps
@@ -291,11 +312,14 @@ def main [
         }
       }
     }
-    if "mapping" in $steps and ($variants | any {|v| $v.name == history }) {
-      restore $ctx history
-      let r = mapping $ctx $layers
-      $rows = $rows | append ($r.rows | insert variant history | insert kind mapping)
-      $facts = $facts | append ($r.facts | insert variant history | insert kind mapping)
+    if "mapping" in $steps {
+      for v in ($variants | where name != snapshot) {
+        print $"== ($v.name) mapping"
+        restore $ctx $v.name
+        let r = mapping $ctx $v.name $layers
+        $rows = $rows | append ($r.rows | insert variant $v.name | insert kind mapping)
+        $facts = $facts | append ($r.facts | insert variant $v.name | insert kind mapping)
+      }
     }
   } catch {|e|
     job kill $gh
@@ -337,12 +361,15 @@ def cli-rows [ctx: record, variant: string, layer: string] {
     filter_bytes: ($filter | str length)
     parts: ($filter | split row "::" | length | $in - 1)
     filtered_commits: (git-in $tmp rev-list --count refs/heads/filtered | into int)
+    filtered_merges: (git-in $tmp rev-list --count --merges refs/heads/filtered | into int)
+    filtered_trees: (git-in $tmp log --format=%T refs/heads/filtered | lines | uniq | length)
     cli_tree: (git-in $tmp rev-parse "refs/heads/filtered^{tree}" | str trim)
     upstream_commits: (git-in $tmp rev-list --count main | into int)
   }
+  let ids = git-in $tmp rev-list refs/heads/filtered | lines
   rm -r $tmp
   print $"  cli ($variant) ($layer): (stat $runs cold | get median) s cold, ($facts.filtered_commits) commits"
-  {rows: [(row $layer "cli: first filter" $runs cold) (row $layer "cli: again" $runs warm)], facts: $facts}
+  {rows: [(row $layer "cli: first filter" $runs cold) (row $layer "cli: again" $runs warm)], facts: $facts, ids: $ids}
 }
 
 # Baselines: a clone straight from the upstream, the upstream fetch that
@@ -474,13 +501,12 @@ def proxy-rows [ctx: record, variant: string, layer: string, steps: list] {
   {rows: $rows, facts: $facts}
 }
 
-# A new mapping on the history variant: the layer MAPPED gets one more
+# A new mapping on a variant with history: the layer MAPPED gets one more
 # include per run, pushed through its own (old) filter. Each run then
 # clones the new filter, never seen by the warm proxy.
-def mapping [ctx: record, layers: list] {
-  let variant = "history"
+def mapping [ctx: record, variant: string, layers: list] {
   let up = $ctx.up | path join $"($variant).git"
-  let local = fresh-local $ctx.work mapping
+  let local = fresh-local $ctx.work $"mapping-($variant)"
   let id = start-proxy $ctx.work $local $ctx.port $ctx.upport
   # Warm the proxy with the filters of all measured layers.
   for l in $layers {

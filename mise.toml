@@ -52,7 +52,7 @@ description = "Generate a large repo: <dir> [--files N] [--layers N] [--seed N]"
 run = "nu fixtures/gen-large.nu"
 
 [tasks.dhh-fixture]
-description = "Build the DHHwasRight tree monorepo from the pins in fixtures/dhh/repos.toml (docs/usage.md §3.5): [--work DIR] [--offline] [--history]"
+description = "Build the DHHwasRight tree monorepo from the pins in fixtures/dhh/repos.toml (docs/usage.md §3.5): [--work DIR] [--offline] [--history] [--interleaved]"
 run = "nu scripts/dhh-fixture.nu"
 
 [tasks.e2e-dhh]
@@ -126,7 +126,7 @@ depends = ["release"]
 run = "nu scripts/cross-client.nu"
 
 [tasks.josh-real]
-description = "Josh filter cost on the DHHwasRight monorepo, snapshot and real history (docs/josh.md §10): [--runs N] [--steps S,...] [--layers L,...]"
+description = "Josh filter cost on the DHHwasRight monorepo: snapshot, history joined by merges, interleaved history (docs/josh.md §10): [--runs N] [--variants V,...] [--steps S,...] [--layers L,...]"
 depends = ["release"]
 run = "nu scripts/josh-real.nu"
 
