@@ -20,6 +20,10 @@ Short answer:
   shape gives the exact `layer view` tree, and edits to existing
   contributions go back to `<layer>/.layer/tree/` on push. New, deleted and
   whited-out files do not work, and one case loses an edit with no error.
+- **Real repo (§10): measured.** On a real monorepo with 1,328
+  commits, a clone through josh-proxy takes 1.8-4.0 s cold and 0.5-1.2 s
+  warm; a fetch or a push takes 0.6-2.0 s. A new mapping needs no
+  server-side commit.
 
 ## 1. Setup
 
@@ -251,7 +255,8 @@ Layer: `group0/l45` (48k files in view) in the 100k-file, 50-layer repo;
 The filtered trees have the expected size: model A 285,247 files (with the layer's own `.layer/`), model B
 285,248 files (= `layer view` line count) on the 1M repo.
 Limit: the 1000 extra commits each change one file of the measured layer;
-no test with a deep history of commits outside the layer.
+no test with a deep history of commits outside the layer here; §10
+measures a real history of 1,328 commits.
 
 Notes:
 
@@ -382,8 +387,8 @@ Notes:
   takes one 4 KiB disk block. This is not a Josh cost.
 - A warm Josh cache does not make the second clone faster: the time is in
   pack transfer and checkout, not in the filter.
-- The generated repos have 2 commits. A deep history outside the layer was
-  not tested with the proxy.
+- The generated repos have 2 commits. §10 measures the proxy on a real
+  repo with 1,328 commits.
 
 ## 8. Server-side enforcement: `layer hook pre-receive`
 
@@ -839,3 +844,223 @@ repo's `Cargo.lock` pins each dependency with its checksum.
   code; not tested to the limit).
 - Run a shared, long-running josh-proxy with `--gc` and background
   housekeeping, so that the overlay repacks at 500 packs.
+
+## 10. A real repo with history, 2026-12-31
+
+Question: what does the Josh filter cost on a real repo, with real
+history, through josh-proxy? And what does a new layer mapping cost?
+
+Short answer:
+
+- On the real repo, each step through josh-proxy takes 0.5-4 s. The
+  upstream fetch and the pack transfer take most of the time. The filter
+  itself takes 0.1-1.8 s for 1,328 commits, once per filter.
+- The filter time grows with the filter size, not only with the number
+  of commits. A 1-part filter walks the 1,328 commits in 0.14 s. A
+  79-part filter (the org layer) takes 1.82 s.
+- A new mapping needs no server-side commit in our design. The note in
+  the plan comes from Josh `workspace.josh` files, which we do not use.
+  A new `include` is a normal `LAYER.toml` commit. The clone of the new
+  filter is a normal clone of a new URL: 0.68 s on a warm proxy. The
+  cost is elsewhere: 51 of 79 filters change, and a clone that moves to
+  the new filter gets new commit IDs for its whole history.
+
+### 10.1 Setup
+
+| Item | Value |
+|---|---|
+| Repo | The DHHwasRight monorepo (`scripts/dhh-fixture.nu`, `docs/usage.md` §3.5): 11 public repos, 2,646 files, 79 layers. |
+| Snapshot variant | `mono.git`: one commit (plus the bench commit). |
+| History variant | `mono-history.git` (`dhh-fixture.nu --history`): the same tip tree, with the full history of each repo at its pin: 1,327 commits, 1,328 with the bench commit. brocanth has 1,155 commits and 86 merges; the other 10 repos have 4-32 commits each. |
+| Bench commit | `scripts/josh-real.nu` adds one commit to each variant. Each brocanth crate includes its workspace dependencies (`[dependencies]` and `[build-dependencies]` of its `Cargo.toml`: the real graph; 57 crates get an `include`). The org layer gets `owners = ["@dhh"]`, so that a `LAYER.toml` change can pass the pre-receive hook. The shared fixture does not change: other results say "the crate includes nothing" (`docs/jj.md`). |
+| josh-proxy | 26.12.4, `--no-background`, default `--cache-duration 0`. Upstream: `examples/git-http.rs`, with the pre-receive hook. |
+| Client | git 2.56.1, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`. Clones use `--no-checkout`; the checkout is its own row. |
+| Machine | Apple M4 Pro, shared; the macOS file cache is warm (no `purge`). Run 2026-12-31 17:50-18:56 UTC. |
+| Timings | Median of 5 runs; min and max are in the script output. Before each run, the script waits while the 1-minute load is over 12 (it waited about 40 times). Load at the runs: 8.2-12.0. No run crossed a machine sleep (wall time against monotonic time). |
+
+To repeat:
+
+```sh
+mise install
+mise run dhh-fixture -- --history   # fetches the 11 full histories once
+mise run josh-real -- --runs 5      # about 65 min on a busy machine
+```
+
+How the history is built (`history` in `dhh-fixture.nu`): Git fetches
+each repo at its pinned commit with its full history into
+`.work.noindex/dhh/history.git` (Git checks each object by its ID). One
+`git fast-import` stream replays each repo under `DHHwasRight/<repo>/`:
+the same commit graph and dates, and one file command per commit
+(`M 040000 <original tree> DHHwasRight/<repo>`), so no blob data goes
+through the stream. The author is the test identity, and the message is
+`<repo> <original commit>` (original messages can carry e-mail
+addresses). A chain of 2-parent merges then joins the 11 histories, as a
+subtree-merge import does. The last merge takes the snapshot tree. The
+script checks that the tip tree is the snapshot tree. The build takes
+5 s and gives the same commit ID each time.
+
+### 10.2 Layers
+
+| Kind | Layer | Filter parts / bytes | Commits in the clone (history) | Files | Clone objects / pack (history) |
+|---|---|---|---|---|---|
+| org | `DHHwasRight` | 79 / 3,495 | 2 | 2 | 9 / 36 KiB |
+| repo (control) | `DHHwasRight/jt` | 1 / 20 | 8 | 54 | 140 / 133 KiB |
+| repo | `DHHwasRight/brocanth` | 68 / 3,264 | 681 | 213 | 5,537 / 2.9 MiB |
+| crate, many commits | `.../crates/brocanth-scaffold` | 1 / 51 | 106 | 6 | 784 / 232 KiB |
+| crate, few commits | `.../crates/brocanth-bundle` | 1 / 49 | 6 | 4 | 42 / 180 KiB |
+| include-heavy | `.../crates/brocanth-cli` | 56 / 2,680 | 977 | 1,476 | 30,249 / 23.3 MiB |
+
+The org layer is 2 files and 78 excludes. brocanth has 68 parts: the
+repo minus its 69 crates. brocanth-cli includes 55 crates (its
+transitive workspace dependencies).
+
+Check: for each layer and variant, the tree of the josh-proxy clone is
+the tree of the josh-filter CLI output.
+
+### 10.3 Results
+
+Seconds, median of 5. "Proxy-cold": a new josh-proxy process and an
+empty `--local`, so the mirror fetch is in the time. "New filter": a new
+process whose mirror is fetched first (an untimed `git ls-remote` of the
+unfiltered URL). Then `ls-remote` of the layer URL runs the upstream
+fetch and the full filter, with no pack. "Warm": the same filter again on
+the same process.
+
+| Step | org | jt | brocanth | scaffold | bundle | cli |
+|---|---|---|---|---|---|---|
+| **Snapshot (2 commits)** | | | | | | |
+| CLI: first filter / again | 0.11 / 0.03 | 0.09 / 0.03 | 0.10 / 0.03 | 0.09 / 0.03 | 0.09 / 0.03 | 0.10 / 0.03 |
+| Proxy-cold clone | 0.84 | 0.95 | 0.99 | 0.86 | 0.78 | 1.11 |
+| New filter: ls-remote / clone after it | 0.26 / 0.63 | 0.29 / 0.74 | 0.39 / 1.30 | 0.22 / 0.60 | 0.27 / 0.67 | 0.31 / 0.80 |
+| Warm clone / warm ls-remote | 0.65 / 0.28 | 0.66 / 0.28 | 0.68 / 0.32 | 0.71 / 0.31 | 0.56 / 0.24 | 0.79 / 0.30 |
+| Fetch after 1 upstream commit | 0.71 | 1.06 | 0.99 | 0.75 | 0.76 | 0.84 |
+| Push 1 commit, with hook / no hook | 1.40 / 1.42 | 2.03 / 0.87 | 1.27 / 0.86 | 1.14 / 0.91 | 1.09 / 1.01 | 1.21 / 1.22 |
+| **History (1,328 commits)** | | | | | | |
+| CLI: first filter / again | 1.82 / 0.03 | 0.14 / 0.03 | 1.72 / 0.04 | 0.22 / 0.04 | 0.22 / 0.03 | 1.42 / 0.04 |
+| CLI first filter per 1k upstream commits | 1.37 | 0.11 | 1.30 | 0.17 | 0.17 | 1.07 |
+| Proxy-cold clone | 3.37 | 2.26 | 3.33 | 2.35 | 1.78 | 4.04 |
+| Checkout after the clone | 0.01 | 0.03 | 0.04 | 0.02 | 0.01 | 0.33 |
+| New filter: ls-remote / clone after it | 1.49 / 1.66 | 0.75 / 1.08 | 1.26 / 1.70 | 0.58 / 0.82 | 0.90 / 0.98 | 1.46 / 2.43 |
+| Warm clone / warm ls-remote | 0.67 / 0.33 | 0.52 / 0.25 | 0.66 / 0.27 | 0.58 / 0.25 | 0.88 / 0.44 | 1.23 / 0.24 |
+| Fetch after 1 upstream commit | 0.75 | 0.65 | 0.74 | 1.25 | 0.87 | 0.62 |
+| Push 1 commit, with hook / no hook | 1.23 / 1.31 | 0.99 / 0.85 | 1.16 / 1.28 | 1.03 / 0.91 | 1.70 / 1.04 | 1.48 / 1.41 |
+
+Baselines (no layer filter):
+
+| Step | Snapshot | History |
+|---|---|---|
+| Clone straight from the upstream, no proxy | 0.38 | 1.11 |
+| Proxy: `ls-remote` of the unfiltered URL (the upstream fetch on each request) | 0.25 | 0.33 |
+| Proxy: warm clone of the unfiltered URL | 0.70 | 1.83 |
+
+The josh-proxy `--local` after the steps of one layer (history): mirror
+29 MiB (the monorepo is 28.6 MiB packed), sled cache 1-4.5 MiB, overlay
+0.3-34 MiB. The overlay holds the filtered objects: 34 MiB for brocanth,
+24 MiB for brocanth-cli. Snapshot: 11 MiB in total.
+
+Notes:
+
+- **The filter cost is per filter part and per commit.** The jt and
+  crate filters (1 part) walk 1,328 commits in 0.14-0.22 s. The org,
+  brocanth and cli filters (56-79 parts) take 1.4-1.8 s. The generated
+  1M-file repo (§5) took 0.75 s for 1,002 commits with a 2.8 KB filter;
+  here a 3.5 KB filter takes 1.82 s for 1,328 real commits. The number
+  of commits in the result does not set the cost: the org filter keeps
+  2 commits and costs the most.
+- **The filter runs once per filter.** After the first run, the same
+  filter takes 0.03-0.04 s (CLI). A warm `ls-remote` costs the same as
+  the unfiltered one (0.24-0.44 s): only the upstream fetch is left.
+- **A cold proxy pays the mirror fetch once, then each filter.** The
+  history proxy-cold clone (1.8-4.0 s) is about the "new filter"
+  ls-remote plus the clone, plus the mirror fetch.
+- **Fetch and push do not depend on the history.** A fetch after one
+  upstream commit takes 0.6-1.3 s, and a push of one commit takes
+  0.9-2.0 s, in both variants. Josh filters only the new commit. The
+  hook adds 0-0.7 s in most rows, but in 4 of 12 rows the push without
+  the hook is slower: at a load of 8-12, the hook cost is in the noise.
+- **The pack transfer sets the warm clone time.** The warm clone of
+  brocanth-cli (977 commits, 30k objects) takes 1.23 s; the other warm
+  clones take 0.5-0.9 s. Josh builds a new pack for each clone.
+- **The checkout is small here.** 0.33 s for the 1,476 files of
+  brocanth-cli, at most 0.04 s for the others. At 1M files (§7.3) the
+  checkout was most of the clone.
+
+### 10.4 A new mapping
+
+Each run adds one more `include` to `brocanth-scaffold` (a crate with no
+includes and 106 commits in its clone), on one long-running josh-proxy
+that has served the 6 layers. Each new include is a crate that includes
+nothing, so the include graph has no cycle. The `LAYER.toml` change goes
+through the old filter, as a normal push. Then the run clones the new
+filter, which this proxy has not seen. A copy of the upstream gives the
+CLI time of the same filter.
+
+| Step (history variant) | Median of 5 (min-max) |
+|---|---|
+| Push of the `LAYER.toml` change through the old filter (the pre-receive hook passes) | 0.94 s (0.91-1.06) |
+| First clone of the new filter, warm proxy | 0.68 s (0.64-0.70) |
+| CLI: first filter of the new filter | 0.23 s (0.21-0.24) |
+
+What else changes (after 5 includes: assets, bundle, command-macros,
+events, image):
+
+| Fact | Value |
+|---|---|
+| Layers whose filter changes | 51 of 79: scaffold and the 50 crates whose closure contains it (45 crates include it directly). |
+| Layers whose filter does not change | The same filtered tip before and after, for the 4 measured layers that do not include scaffold. |
+| Commits in the scaffold clone | 106 before, 126 after (the history of the 5 included crates joins). |
+| Old clone, old filter | Still served. `git fetch`, rebase and push of a local commit: accepted, and it lands upstream. |
+| Old clone moves to the new filter (`git remote set-url`, `git fetch`) | 1.05 s. All 127 commits of the new history are new commit IDs: the old history shares no commit with it. |
+| Rebase of 1 local commit onto the new history (`git rebase --onto origin/main <old origin/main>`) | 0.04 s; the push to the new filter lands. |
+
+So "a new mapping needs a server-side commit" does not apply to our
+design:
+
+1. That limit is about Josh workspaces: a `workspace.josh` file maps
+   paths, and a new mapping needs a commit that josh-proxy makes
+   (`research/ecosystem/README.md` §3.1). We put the filter in the URL
+   and generate it from the `LAYER.toml` files (§2).
+2. A new `include` is a normal commit, pushed through any filter that
+   contains the `LAYER.toml`. The hook checks it like any change.
+3. The first clone of the new filter costs one filter run: 0.2 s of
+   filter on this repo, and 0.68 s for the clone on a warm proxy.
+4. The real cost is for clients. Each layer whose closure grows has a
+   new filter, so a new URL and new commit IDs for the whole history.
+   The old URL keeps working, so no client breaks. A client that wants
+   the new files must move: `git remote set-url`, `git fetch`,
+   `git rebase --onto` of its local branches, and `layer setup` again,
+   because `.git/layer-excluded` comes from the URL (§8.3).
+
+### 10.5 Limits
+
+- 1,328 commits is a small history. Do not extrapolate the "per 1k
+  commits" row: it depends on the filter size and on the shape.
+- Merges join the histories, so a commit of one repo does not carry the
+  later changes of the other repos. A monorepo with one interleaved line
+  can cost more per commit for a filter that skips most commits. One
+  reviewer asked for that shape; it is not measured.
+- All "cold" rows are Josh-cold, not OS-cold: macOS keeps the files in
+  its cache.
+- The upstream and the proxy run on one machine (localhost): no network
+  time.
+- `--no-background` makes the rows repeatable. With background
+  maintenance, josh-proxy pre-filters `::X/` for the directories at
+  depth 1 and 2 every 60 s and filters the known filters again. So a
+  deployed proxy often has the org and repo filters warm.
+- Each fetch run and each push run adds one upstream commit. The script
+  restores the upstream before each layer.
+
+### 10.6 Design decisions (2026-12-31)
+
+Four reviewers (two read the repo, two read only a design bundle)
+answered seven questions. Taken:
+
+| Question | Decision | Why |
+|---|---|---|
+| Include-heavy layer | Each crate includes its workspace dependencies (the real Cargo graph, no dev-dependencies), in a bench-only commit. Measure brocanth-cli. | All four reviewers. Closures are recursive (spec §2). Dev-dependencies can make a cycle (E8). |
+| History import | A `git fast-import` stream from `git log`, one `M 040000 <tree>` per commit, tip tree checked. | All four. No blob data, no Josh in the input, and the tree check proves the result. Messages replaced (two reviewers): they can carry e-mail addresses. |
+| Which history | All 11 repos, joined by a chain of 2-parent merges. | Both repo reviewers. One bundle reviewer asked for an octopus merge, the other for one interleaved line (§10.5). |
+| Cold | Three states: empty cache, new filter with a warm mirror, warm. A new process for each cold run, `--no-background`. | All four: memory caches and background maintenance make a restart alone, or a copied cache, not cold. |
+| Push | With and without the hook. | Three of four. |
+| Layers | org, jt (control), brocanth, a crate with many commits and one with few, brocanth-cli. | Three of four: choose crates by commit count. |
+| New mapping | 5 different includes on one warm proxy (no copied cache), plus fan-out, old-clone push, switch and rebase. | No copied cache (one reviewer: a copy can break the sled cache); fan-out and rebase (three reviewers). |

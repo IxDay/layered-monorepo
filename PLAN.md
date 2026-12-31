@@ -164,8 +164,16 @@ Status (2026-12-28):
   (§8.8). With one lock and one refresh round per upstream branch, push
   throughput at 1M files with 2-4 branches is 1.3-2.2x the single lock,
   and the refresh of one push is 1.8-2.2 s (§8.4, T1; `docs/scale.md`).
-- Open: no measurement of the Josh filter cost on a real repo. A new
-  mapping needs a server-side commit. At 1M, the branch lock hold is
+- Real repo (`docs/josh.md` §10, 2026-12-31): on the DHHwasRight
+  monorepo with its real history (1,328 commits), a clone through
+  josh-proxy takes 1.8-4.0 s with an empty cache and 0.5-1.2 s warm; a
+  fetch or a push takes 0.6-2.0 s. The first filter costs 0.1-1.4 s per
+  1k commits and grows with the filter parts. A new mapping needs no
+  server-side commit (that limit is about `workspace.josh`): it is a
+  normal `LAYER.toml` push, and the first clone of the new filter takes
+  0.68 s. It changes the filter of each layer whose closure grows (51 of
+  79), so those clones get new commit IDs and must rebase to move.
+- Open: at 1M, the branch lock hold is
   now 1.7-2.6 s, and the wall-time gain is 1.56-1.95x. The refresh
   (2-4 s) now costs more than the push-back under its lock (§8.4). A
   push still returns only when all mirrors have the commit (decided,

@@ -48,7 +48,8 @@ Test: `checkout_fills_a_no_checkout_clone`. The hook also prints at most
   (spec §7.3).
 - The hook loads the full file list (1 s at 1M files). It could read only
   the `LAYER.toml` files. Done: "Hooks, 2026-12-27".
-- No test with deep history (only 2 commits) or large blobs.
+- No test with deep history (only 2 commits) or large blobs. Josh on a
+  real history: "Josh on a real repo with history, 2026-12-31" below.
 
 ## jj-layer, 2026-12-26
 
@@ -681,3 +682,33 @@ DHHwasRight: 0.11 / 0.11 / 0.10 s before, 0.10 / 0.10 / 0.09 s after;
 no other step changed beyond the noise. The Git tree clone needs no
 change: its post-checkout refresh recomputes the closures and the cone,
 and Git updates only the entries that change.
+
+## Josh on a real repo with history, 2026-12-31
+
+`mise run josh-real` (`scripts/josh-real.nu`) serves the DHHwasRight
+monorepo through josh-proxy 26.12.4: the snapshot (2 commits) and the
+history variant (`dhh-fixture.nu --history`: the real history of the 11
+repos, 1,328 commits). Median of 5 runs, 1-minute load 8.2-12.0, no run
+crossed a sleep. Full tables, setup and limits: `docs/josh.md` §10.
+
+| Step, history variant | org (79 parts) | jt (1 part) | brocanth (68 parts) | crate (1 part, 106 commits) | brocanth-cli (56 parts, 977 commits) |
+|---|---|---|---|---|---|
+| josh-filter CLI, first filter | 1.82 s | 0.14 s | 1.72 s | 0.22 s | 1.42 s |
+| josh-filter CLI, again | 0.03 s | 0.03 s | 0.04 s | 0.04 s | 0.04 s |
+| Clone, empty proxy cache | 3.37 s | 2.26 s | 3.33 s | 2.35 s | 4.04 s |
+| Clone, warm | 0.67 s | 0.52 s | 0.66 s | 0.58 s | 1.23 s |
+| Fetch after 1 upstream commit | 0.75 s | 0.65 s | 0.74 s | 1.25 s | 0.62 s |
+| Push 1 commit with the hook | 1.23 s | 0.99 s | 1.16 s | 1.03 s | 1.48 s |
+
+- The first filter costs 0.11-1.37 s per 1,000 upstream commits. The
+  cost grows with the number of filter parts, not with the commits that
+  the layer keeps. The snapshot filters all take 0.09-0.11 s.
+- A warm clone, a fetch and a push cost about the same on the snapshot
+  and on the history: the upstream fetch (0.25-0.33 s per request) and
+  the pack set the time.
+- A new mapping (one more `include`) on a warm proxy: the push of the
+  `LAYER.toml` change takes 0.94 s, the first clone of the new filter
+  0.68 s. 51 of 79 filters change; a clone that moves to the new filter
+  gets new commit IDs and must rebase its local commits (0.04 s here).
+- josh-proxy cache after one layer: mirror 29 MiB, overlay up to 34 MiB,
+  sled cache up to 4.5 MiB.
