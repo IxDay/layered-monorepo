@@ -21,6 +21,10 @@ as long as it runs; before, a second `serve` took it over after the
 600 s lock timeout. Every lock holder now refreshes its lock. Decision
 D22.
 
+Follow-up (2027-01-01): the CI job `e2e-forge` runs group F on every
+pull request, on Linux, with two OS users in place of `sandbox-exec`.
+Decision D23.
+
 ## 1. How to run
 
 ```sh
@@ -31,12 +35,27 @@ nu scripts/review-forge.nu build          # Forgejo 17.0.5 from the checked sour
 nu scripts/audience-mirror-e2e.nu --only F [--forge-port 3939] [--forgejo <bin>]
 ```
 
-Group F is not in `mise run ci`: it needs the Forgejo build (Go, about
-1.5 min with 2 jobs) and macOS `sandbox-exec`. The build downloads
+Group F is not in `mise run ci`. On macOS it needs the Forgejo build
+(Go, about 1.5 min with 2 jobs) and `sandbox-exec`. The build downloads
 `forgejo-src-17.0.5.tar.gz` to a file, checks its SHA-256 against the
 pinned value and the release's `.sha256` file, and only then extracts
 it. It deletes the source and the Go caches after the build. All files
 stay under `.work.noindex/forge`.
+
+On Linux (the CI job `e2e-forge`, D23), `review-forge.nu build`
+downloads the official `forgejo-17.0.5-linux-amd64` to a file and
+checks it with `sha256sum -c` against the pinned SHA-256 (and the pin
+against the release's `.sha256` file) before it installs it. It checks
+an installed binary again before each use. Two OS users replace
+`sandbox-exec`; they need sudo, so run this on a CI runner only:
+
+```sh
+cargo build --release --locked --bin layer --example git-http
+nu scripts/review-forge.nu build
+nu scripts/forge-users.nu                 # sudo: users lmforge, lmsvc; group lmspool
+sudo -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" MISE_EXEC_AUTO_INSTALL=false sh -c \
+  'umask 007 && exec mise x nushell cargo:https://github.com/josh-project/josh.git -- nu scripts/audience-mirror-e2e.nu --only F'
+```
 
 Set up a forge for one audience (commands of a host; the e2e does the
 same):
@@ -184,7 +203,7 @@ round covered eight questions.
 | D10 | Clean env | `env -i` allowlist for the handler and for the upstream push; HOME and global config in the state | all four | HOME was the spike's leak path. A file in the state (not `/dev/null`) for the global config, so a host can add `safe.directory` when users are split (C2, F2). |
 | D11 | Service git in the forge repo | `core.hooksPath=/dev/null` on every call, `--receive-pack` for pushes, refuse alternates; production rule documented; a forge-side sync is the later step | C1, C2, F2 (F1: forge-side sync now) | Superseded by D14 (the service no longer runs git in the forge repo). Git has no switch to ignore repo config, so this boundary was partial. |
 | D12 | Identity | `forge_id` column; renames and unknown IDs refused; a renamed approver does not count | all four (drop rule: F2) | Dropping an approver only lowers the count, so it adds no risk; a refused pusher, poster or merger fails the push. |
-| D13 | Isolation proof without sudo | Forgejo (and every hook) under `sandbox-exec` with the state, upstream and fixture denied; the path guard; a probe from inside the hook; store and output oracles | all four (sandbox is one proof, not the whole proof) | The OS enforces the deny for the whole Forgejo process tree. The guard is defence in depth. A Linux CI job with two users is the later full proof. |
+| D13 | Isolation proof without sudo | Forgejo (and every hook) under `sandbox-exec` with the state, upstream and fixture denied; the path guard; a probe from inside the hook; store and output oracles | all four (sandbox is one proof, not the whole proof) | The OS enforces the deny for the whole Forgejo process tree. The guard is defence in depth. The Linux CI job `e2e-forge` is the full proof with two OS users (D23). |
 
 Reviewer facts checked:
 
@@ -282,6 +301,56 @@ reviewers (bundle: a brief with the options and the lock code).
 | # | Choice | Taken | Votes | Reason |
 |---|---|---|---|---|
 | D22 | Lock of a long holder | The age of a lock is the mtime of its symlink. A thread of the holder (`lock-keep`, a nushell job) touches the symlink every quarter of the timeout (at least each second) while the process lives, and stops when the lock is no longer its own. For every lock: `with-lock`, `request-refresh`, `forge serve`. A waiter judges a lock again under the `.takeover` guard. `serve` stops when its lock is no longer its own. Health: a live holder over the timeout is an action ("keeps the lock: hangs or runs long"); an old heartbeat with a live, refreshed `serve.lock` is an action ("holds serve.lock but hangs: restart it") | serve: C1, F1 (C2: the loop touches the lock; F2: the loop rewrites `since`). Other locks: C1, C2, F1 (F2: leave them) | D17 holds for long holds too: a live holder is never replaced, and a dead or reused PID only delays. A lock refreshed by the loop (C2, F2) replaces a hung `serve` after 600 s, and the owner wants a hung `serve` reported, not replaced. Dead-only for `serve.lock` (option B) blocks for ever on a reused PID after a reboot, or on another host (C1, F1, F2). The same gap existed for gc or a full refresh longer than the timeout (§3 second round). |
+
+| D23 | Linux CI with two OS users | The job `e2e-forge` runs group F on every pull request. `scripts/forge-users.nu` makes `lmforge` (Forgejo and its hooks), `lmsvc` (the service) and the group `lmspool` (both, for the spool). Each side's directories belong to its user, setgid, no access for others. Spool root and `res/` 2750 (`lmsvc:lmspool`), `req/` 2770, `work/` 2700. Umask 027 for the service, 007 for the forge. The harness user is in all three groups (a new login with `sudo -u`, umask 007) and adds `safe.directory=*` only to its own git env. Forgejo: the official linux-amd64 binary, pinned by SHA-256 | C1, C2, F2 (model); C1, F1, F2 (spool root 2750) | The harness reads and writes both sides (about 100 git calls into the forge repo and the upstream, the database, state files). Group read keeps those calls as they are on macOS. It writes files that Forgejo made (hooks, `config`, `gc`) and admin commands as `lmforge`, because Go's fixed modes can drop group write. macOS keeps `sandbox-exec` and the source build. |
+
+Reviewer facts checked (fifth round, D23):
+
+- C1, F1, F2: with a spool root of 2770 the forge can rename `res/` and
+  write its own answers, or plant a symlink that the service then
+  writes. Taken: the root is 2750 (`lmsvc:lmspool`); the harness writes
+  `stop` as `lmsvc`.
+- F2: with umask 007 the service makes answers that the forge can
+  write. Taken: the service runs with umask 027. The upstream, which the
+  harness and the service both write, gets `core.sharedRepository =
+  group`.
+- C1, C2, F2: `sudo` resets `PATH`, and glibc drops `TMPDIR` before a
+  setuid program. CI showed more: the runner's sudo (sudo-rs) ignores
+  `-E`, so the first run passed FE1 with no hostile env in the service.
+  Taken: the wrapper passes every string variable of the caller through
+  `env -i` (so FE1 keeps its hostile `HOME`, FI1 its probe variable).
+  The upstream post-receive goes through the same wrapper (the `fg-as`
+  subcommand of the e2e).
+- C1, C2, F2: `kill` of a process of another user fails. Taken: `fg-stop`
+  kills a Forgejo that its `sudo` left through `sudo kill`.
+- C1: the work directories were 0770 under umask 007. Taken: `o+x` on
+  `.work.noindex`, the work directory and the forge directory.
+- C1, C2: Forgejo writes `app.ini` back. Taken: on Linux `app.ini` is in
+  the forge user's work path; the e2e checks the exit code of `migrate`.
+- C1: FG11 runs admin commands during the run. Taken: all Forgejo admin
+  commands run as `lmforge`.
+- C2: `mise x` installs every missing tool, and the service cannot use
+  mise shims with its clean `HOME`. Taken: `mise x` names its tools, with
+  `MISE_EXEC_AUTO_INSTALL=false`, and puts the real tool paths first.
+- C1, C2, F1, F2: cache the Forgejo marker with the binary; restore on
+  every run, save only on main; check the hash of a cached binary again.
+  Taken. F1: `persist-credentials: false` on checkout, because the side
+  users pass through `$HOME`. Taken.
+- Canaries (FH1, FI2): on Linux the side is the OS user (`id -un`);
+  Forgejo may make `app.ini` 0600, so the file test cannot tell the
+  harness from the forge.
+- Not taken (F1): take the harness out of the groups and do every read
+  through `sudo -u`. That changes about 100 calls of the cases; the group
+  model keeps them as on macOS, and the harness is test code, not a side.
+- Not taken (F1, F2): the first `build vault` as `lmsvc`. `build` makes
+  the state, and the state's parent is the harness's work directory. The
+  build is setup, not a case (C1, C2); every later service command runs
+  as `lmsvc`.
+- Not taken: FH1's refresh outside the service sandbox. On Linux the OS
+  user is the sandbox, and only `lmsvc` can read the bot token in the
+  state, so that refresh runs as `lmsvc`. macOS still runs it outside.
+- Not taken (F2): `hidepid` on `/proc`. Argv holds no token (the token
+  is in the env header, D19); the runner is a test machine.
 
 Reviewer facts checked (fourth round):
 
@@ -397,10 +466,12 @@ returns in 1.3-2.3 s (FR1n waits for its 5 s test delay).
    and the service process, not the integrity of approvals.
 5. **Spike §7 items 3, 7, 8 stay open:** Forgejo settings as code
    (protected tags, one organization per audience), CI status on the PR,
-   and Linux packaging (official binary or container by digest). Item 5
+   and Linux packaging (a container by digest; the CI job uses the
+   official binary, pinned by SHA-256, D23). Item 5
    (the branch table sync) is done: the bot pushes through Forgejo
    (FG10). Revocation deletes `refs/pull/*` of a gone layer before the
    gc (D20, D21; FV1). It must also delete `refs/tags/*` of a gone layer:
    not built (protect tags instead, item 2).
-6. **Linux CI.** A GitHub job with two users and the forge group would
-   prove the user split (runners have sudo). Not added.
+6. **Linux CI.** Done: the job `e2e-forge` runs the forge group on every
+   pull request with the two OS users of item 1 (`lmforge`, `lmsvc`) in
+   place of `sandbox-exec` (D23).

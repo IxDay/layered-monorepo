@@ -110,7 +110,7 @@ description = "Mirror per audience, cases G1'-G6', C, K, B, GC, N, RV, A, T (doc
 run = "cargo build --release --locked --bin layer --example git-http && nu scripts/audience-mirror-e2e.nu"
 
 [tasks.audience-mirror-forge-e2e]
-description = "Forge mode with Forgejo (macOS, sandbox-exec), cases FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1 (docs/review-forge.md); builds Forgejo once; not in ci"
+description = "Forge mode with Forgejo (macOS: sandbox-exec; Linux: two OS users, the CI job e2e-forge), cases FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1 (docs/review-forge.md); builds (macOS) or fetches (Linux) Forgejo once"
 depends = ["release"]
 run = [
   "nu scripts/review-forge.nu build",
