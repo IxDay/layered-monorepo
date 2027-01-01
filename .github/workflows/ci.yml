@@ -70,7 +70,75 @@ jobs:
           cache_key: "mise-v1-{{platform}}-{{install_args_hash}}-p{{cache_period}}-${{ hashFiles('mise.lock') }}"
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       # Swatinem/rust-cache v2.9.3; bump the tag and the SHA together.
+      # e2e-forge makes the same release build: one shared cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          shared-key: e2e-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: mise run audience-mirror-e2e
+
+  # Audience mirror e2e, the forge group F, on Linux: two OS users
+  # (scripts/forge-users.nu) replace macOS sandbox-exec
+  # (docs/review-forge.md §6 item 6).
+  e2e-forge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # actions/checkout v7.0.1; bump the tag and the SHA together. The side
+      # users pass through $HOME: keep the token out of .git/config.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # jdx/mise-action v5.6.0; bump the tag and the SHA together. The same
+      # tools and cache key as the job e2e.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          install_args: rust nushell cargo:https://github.com/josh-project/josh.git
+          cache_key: "mise-v1-{{platform}}-{{install_args_hash}}-p{{cache_period}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      # Swatinem/rust-cache v2.9.3; bump the tag and the SHA together.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: e2e-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --bin layer --example git-http
+        timeout-minutes: 20
+      # actions/cache v6.1.0 (restore and save); bump the tag and both SHAs
+      # together. scripts/review-forge.nu pins the Forgejo version and its
+      # SHA-256, so the key hashes it. The build step checks the hash of a
+      # restored binary again.
+      - id: forgejo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            .work.noindex/forge/.review-forge
+            .work.noindex/forge/bin/forgejo
+          key: forgejo-linux-${{ hashFiles('scripts/review-forge.nu') }}
+      - run: nu scripts/review-forge.nu build
+        timeout-minutes: 5
+      - if: github.ref == 'refs/heads/main' && steps.forgejo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            .work.noindex/forge/.review-forge
+            .work.noindex/forge/bin/forgejo
+          key: ${{ steps.forgejo.outputs.cache-primary-key }}
+      # A wrong SHA-256 must fail the check and install nothing.
+      - name: Forgejo download with a wrong hash fails
+        timeout-minutes: 5
+        shell: nu {0}
+        run: |
+          let r = nu scripts/review-forge.nu build --force --sha256 ("" | fill -c "0" -w 64) | complete
+          print $r.stdout $r.stderr
+          if $r.exit_code == 0 or ($r.stderr !~ "SHA-256 check failed") { error make {msg: "a wrong hash did not fail the check"} }
+      - run: nu scripts/forge-users.nu
+      # A new login, so that the new groups apply; umask 007; `mise x` puts
+      # the real tool paths first (the side users cannot use mise shims).
+      - name: e2e group F as two OS users
+        timeout-minutes: 20
+        env:
+          MISE_EXEC_AUTO_INSTALL: "false"
+        run: sudo -n -E -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" sh -c 'umask 007 && exec mise x nushell cargo:https://github.com/josh-project/josh.git -- nu scripts/audience-mirror-e2e.nu --only F'
+      - if: failure()
+        name: Forge logs
+        run: sudo -n tail -n 80 .work.noindex/audience-mirror-e2e/forge/serve.log .work.noindex/audience-mirror-e2e/forge/fj/web.log .work.noindex/audience-mirror-e2e/forge/fj/log/forgejo.log || true

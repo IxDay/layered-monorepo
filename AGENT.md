@@ -17,15 +17,22 @@ the goal and `spec/layers.md` for the layer model first.
   (`cargo.binstall = false`, `locked = true`).
 - Run project commands through mise tasks (`mise tasks` lists them):
   `mise run test`, `mise run lint`, `mise run ci`.
-- CI (`.github/workflows/ci.yml`) has three parallel jobs, each one mise
-  task. `test` runs `mise run ci` (root workspace, script tests).
-  `server` runs `mise run ci-server` (fmt, clippy and tests of `crates/jj-layer-server`,
-  its own workspace). `e2e` runs `mise run audience-mirror-e2e` (all
-  groups but the forge group F; josh-filter from mise). `mise run ci-all`
-  runs all three locally. Each job installs only its own tools
+- CI (`.github/workflows/ci.yml`) has four parallel jobs. `test` runs
+  `mise run ci` (root workspace, script tests). `server` runs `mise run
+  ci-server` (fmt, clippy and tests of `crates/jj-layer-server`, its own
+  workspace). `e2e` runs `mise run audience-mirror-e2e` (all groups but
+  the forge group F; josh-filter from mise). `e2e-forge` runs the forge
+  group F on Linux: the official Forgejo binary (pinned by SHA-256 in
+  `scripts/review-forge.nu`, with a wrong-hash step that must fail), two
+  OS users from `scripts/forge-users.nu` in place of macOS
+  `sandbox-exec`, and the e2e in a new login with umask 007
+  (docs/review-forge.md D23). `mise run ci-all` runs the first three
+  locally. Each job installs only its own tools
   (`MISE_TASK_RUN_AUTO_INSTALL=false`). Only main saves the caches of
-  `server` and `e2e`. The e2e mise cache key hashes `mise.lock`, so a task
-  edit in `mise.toml` does not rebuild josh-filter.
+  `server`, `e2e` and `e2e-forge`. The e2e mise cache key hashes
+  `mise.lock`, so a task edit in `mise.toml` does not rebuild
+  josh-filter; `e2e-forge` uses the same key, and the same release build
+  cache as `e2e`.
 
 ## Scripts: nushell
 

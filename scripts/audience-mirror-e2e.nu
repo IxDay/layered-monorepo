@@ -2126,12 +2126,113 @@ def svc-profile [rw: list, ro: list, hide: path, deny: list] {
 def --wrapped svc-run [x: record, ...args] {
   let tmp = $x.state | path join tmp
   let t = if ($tmp | path exists) { {TMPDIR: $tmp} } else { {} }
-  with-env $t { ^sandbox-exec -f $x.svc_sb $nu.current-exe $x.am ...$args | complete }
+  with-env $t { fg-svc-run $x.svc_sb $nu.current-exe $x.am ...$args | complete }
+}
+
+# Linux: two OS users replace sandbox-exec (docs/review-forge.md §6 item
+# 1; scripts/forge-users.nu makes them). lmforge runs Forgejo and its
+# hooks, lmsvc the service. Each side's files: owner and group of its
+# user, setgid, nothing for others. The spool: group lmspool (both). This
+# process runs in all three groups with umask 007, so it reads and writes
+# both sides (.github/workflows/ci.yml, job e2e-forge).
+const FG_FORGE = "lmforge"
+const FG_SVC = "lmsvc"
+const FG_SPOOL = "lmspool"
+
+def fg-linux [] { $nu.os-info.name == linux }
+
+# Run a command as a side user with this env. sudo resets PATH and glibc
+# drops TMPDIR, so both go through env, with HOME. The service's umask
+# 027 keeps the forge out of its answers in the spool; the forge's 007
+# lets this process write the forge repo. This process's safe.directory
+# entry (fg-safe) stays here.
+def --wrapped fg-as [user: string, ...cmd] {
+  let mask = if $user == $FG_SVC { "027" } else { "007" }
+  let n = $env.GIT_CONFIG_COUNT? | default "0" | into int
+  let mine = $n > 0 and ($env | get -o $"GIT_CONFIG_KEY_($n - 1)") == "safe.directory"
+  let e = if $mine { {GIT_CONFIG_COUNT: ($n - 1 | into string)} } else { {} }
+  let vars = [$"PATH=($env.PATH | str join (char esep))" $"HOME=($env.HOME)"] ++ (if "TMPDIR" in $env { [$"TMPDIR=($env.TMPDIR)"] } else { [] })
+  with-env $e { ^sudo -n -E -u $user -- /usr/bin/env ...$vars /bin/sh -c $"umask ($mask); exec \"$@\"" sh ...$cmd }
+}
+
+# The forge side (Forgejo, its hooks, `forge install`): sandbox-exec with
+# the forge profile on macOS, the user lmforge on Linux.
+def --wrapped fg-forge-run [profile: string, ...cmd] {
+  if (fg-linux) { fg-as $FG_FORGE ...$cmd } else { ^sandbox-exec -p $profile ...$cmd }
+}
+
+# The service side: sandbox-exec with the service profile on macOS, the
+# user lmsvc on Linux.
+def --wrapped fg-svc-run [sb: path, ...cmd] {
+  if (fg-linux) { fg-as $FG_SVC ...$cmd } else { ^sandbox-exec -f $sb ...$cmd }
+}
+
+# The Forgejo admin CLI: as lmforge on Linux (it owns the database).
+def --wrapped fg-forgejo [...cmd] {
+  if (fg-linux) { fg-as $FG_FORGE ...$cmd } else { run-external ...$cmd }
+}
+
+# Linux: this process opens repos of lmforge and lmsvc, which git refuses
+# without safe.directory. Add it as the last GIT_CONFIG_* pair of `vars`
+# (command scope); fg-as drops it for the side users.
+def fg-safe [vars: record] {
+  if not (fg-linux) { return $vars }
+  let n = $vars.GIT_CONFIG_COUNT | into int
+  $vars | merge {GIT_CONFIG_COUNT: ($n + 1 | into string), $"GIT_CONFIG_KEY_($n)": "safe.directory", $"GIT_CONFIG_VALUE_($n)": "*"}
+}
+
+# Linux: fail early unless the users, the groups, sudo and the umask of
+# this process are as the CI job sets them.
+def fg-linux-check [] {
+  let groups = ^id -Gn | str trim | split row " "
+  let miss = [$FG_FORGE $FG_SVC $FG_SPOOL] | where $it not-in $groups
+  if ($miss | is-not-empty) { error make {msg: $"group F on Linux: this user is not in ($miss | str join ', '): run `nu scripts/forge-users.nu`, then start the e2e in a new login \(sudo -u $USER\)"} }
+  if (^sh -c umask | str trim) != "0007" { error make {msg: "group F on Linux: run with umask 007"} }
+  if (^sudo -n true | complete).exit_code != 0 { error make {msg: "group F on Linux needs sudo without a password"} }
+}
+
+# Linux: give each side its files. The spool root and res/ are the
+# service's (the forge reads them), req/ is for both, work/ only for the
+# service. `reach`: directories on the way, which the users pass through.
+def fg-handover [forge: list, svc: list, spool: path, reach: list] {
+  ^chmod o+x ...$reach
+  for s in [[user paths]; [$FG_FORGE $forge] [$FG_SVC $svc]] {
+    ^sudo -n chown -R $"($s.user):($s.user)" ...$s.paths
+    ^sudo -n chmod -R g+rwX,o-rwx ...$s.paths
+    ^sudo -n find ...$s.paths -type d -exec chmod g+s "{}" +
+  }
+  ^sudo -n chown $"($FG_SVC):($FG_SPOOL)" $spool
+  ^sudo -n chmod 2750 $spool
+  for d in [[name mode]; [req "2770"] [res "2750"] [work "2700"]] {
+    ^sudo -n install -d -o $FG_SVC -g $FG_SPOOL -m $d.mode ($spool | path join $d.name)
+  }
+}
+
+# Linux: a directory that both side users may write (the canary logs).
+def fg-share [dir: path] {
+  if not (fg-linux) { return }
+  ^sudo -n chgrp -R $FG_SPOOL $dir
+  ^sudo -n chmod -R g+rwX $dir
+  ^sudo -n find $dir -type d -exec chmod g+s "{}" +
+}
+
+# Git that writes the forge repo: as lmforge on Linux.
+def --wrapped fg-forge-git [repo: path, ...args] {
+  if (fg-linux) { fg-as $FG_FORGE git -C $repo ...$args } else { ^git -C $repo ...$args }
+}
+
+# Write a file of the forge side as the forge user would (Linux: through
+# a copy in `tmp`, which lmforge can read).
+def fg-forge-write [dst: path, text: string, tmp: path] {
+  if not (fg-linux) { $text | save --force $dst; return }
+  let f = $tmp | path join $"write-($dst | path basename)"
+  $text | save --force $f
+  fg-as $FG_FORGE /bin/cp $f $dst
 }
 
 def forge-cases [work: path, root: path, fj: path, port: int] {
   if not ($fj | path exists) { error make {msg: $"no Forgejo binary at ($fj): run `nu scripts/review-forge.nu build`"} }
-  if (which sandbox-exec | is-empty) { error make {msg: "group F needs sandbox-exec (macOS) for the isolation cases"} }
+  if (fg-linux) { fg-linux-check } else if (which sandbox-exec | is-empty) { error make {msg: "group F needs sandbox-exec (macOS) or two OS users (Linux) for the isolation cases"} }
   let am = $root | path join scripts audience-mirror.nu
   let fw = $work | path join forge
   mkdir $fw
@@ -2156,7 +2257,9 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   let fjw = $fw | path join fj
   mkdir $secrets $svcsec $fside $fjw
   chmod 700 $secrets $svcsec
-  let ini = $fw | path join app.ini
+  # Forgejo writes its generated secrets back into app.ini: on Linux it
+  # lives in the forge user's directory.
+  let ini = if (fg-linux) { $fjw | path join app.ini } else { $fw | path join app.ini }
 
   # The hostile env of the service (FE1): a global config in HOME and in
   # XDG, and GIT_CONFIG_* and GIT_CONFIG_PARAMETERS, all with
@@ -2191,11 +2294,24 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
 
   # The upstream: its post-receive (a refresh) runs in the service sandbox.
   # A push-back's post-receive does nothing and already runs in that
-  # sandbox (a nested sandbox-exec fails), so it exits first.
+  # sandbox (a nested sandbox-exec fails), so it exits first. On Linux the
+  # post-receive runs as lmsvc (as fg-as does: the same env, without this
+  # process's safe.directory entry).
+  let n0 = $env.GIT_CONFIG_COUNT
+  let to_svc = if (fg-linux) {
+    $"GIT_CONFIG_COUNT=($n0) exec sudo -n -E -u ($FG_SVC) -- /usr/bin/env \"PATH=$PATH\" \"HOME=$HOME\" \"TMPDIR=($state)/tmp\" /bin/sh -c 'umask 027; exec \"$@\"' sh"
+  } else { $"exec sandbox-exec -f '($svc_sb)'" }
   write ($mono | path join hooks pre-receive) "#!/bin/sh\nexec layer hook pre-receive"
-  write ($mono | path join hooks post-receive) $"#!/bin/sh\nin=`cat`\necho \"$in\" | layer hook post-receive\n[ -n \"$LAYER_MIRROR_PUSHBACK\" ] && exit 0\necho \"$in\" | TMPDIR='($state)/tmp' exec sandbox-exec -f '($svc_sb)' '($nu.current-exe)' --stdin '($am)' post-receive '($state)'"
+  write ($mono | path join hooks post-receive) $"#!/bin/sh\nin=`cat`\necho \"$in\" | layer hook post-receive\n[ -n \"$LAYER_MIRROR_PUSHBACK\" ] && exit 0\necho \"$in\" | TMPDIR='($state)/tmp' ($to_svc) '($nu.current-exe)' --stdin '($am)' post-receive '($state)'"
   chmod +x ($mono | path join hooks pre-receive) ($mono | path join hooks post-receive)
-  let b = svc-run $x0 build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt
+  # Linux: `build` makes the state, whose parent is this process's: the
+  # first build (setup, not a case) runs here, then fg-handover gives the
+  # state to lmsvc. Every later service command runs as lmsvc.
+  let b = if (fg-linux) {
+    ^nu $am build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt | complete
+  } else {
+    svc-run $x0 build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt
+  }
   if $b.exit_code != 0 { error make {msg: $"build vault in the service sandbox: ($b.stderr)"} }
   mkdir ($state | path join tmp)
 
@@ -2209,28 +2325,39 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
     "[service]" "DISABLE_REGISTRATION = true" "REQUIRE_SIGNIN_VIEW = true"
     "[mailer]" "ENABLED = false" "[actions]" "ENABLED = false"
     "[log]" "MODE = file" $"ROOT_PATH = ($fjw)/log" "LEVEL = Info"
-  ] | str join "\n" | save --force $ini
-  ^$fj --config $ini --work-path $fjw migrate o+e>| ignore
+  ] | prepend (if (fg-linux) { [$"RUN_USER = ($FG_FORGE)"] } else { [] }) | str join "\n" | save --force $ini
+  if (fg-linux) {
+    # Both this process and the service push into the upstream.
+    ^git -C $mono config core.sharedRepository group
+    fg-handover [$repos $fjw $fside $secrets] [$state $up ($fw | path join mirrors) $svcsec $hostile] $spool [($work | path dirname) $work $fw]
+    load-env (fg-safe {GIT_CONFIG_COUNT: $env.GIT_CONFIG_COUNT})
+  }
+  let mg = fg-forgejo $fj --config $ini --work-path $fjw migrate | complete
+  if $mg.exit_code != 0 { error make {msg: $"forgejo migrate: ($mg.stdout)($mg.stderr)"} }
   for u in [root alice carol dave erin mirror-bot] {
     let pw = random chars --length 24
     $pw | save --force ($secrets | path join $"($u).pw")
     let admin = if $u == root { [--admin] } else { [] }
-    ^$fj --config $ini --work-path $fjw admin user create ...$admin --username $u --email $"($u)@example.invalid" --password $pw --must-change-password=false o+e>| ignore
+    fg-forgejo $fj --config $ini --work-path $fjw admin user create ...$admin --username $u --email $"($u)@example.invalid" --password $pw --must-change-password=false o+e>| ignore
     if $u != mirror-bot {
-      let tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u $u -t e2e --scopes all --raw | str trim
+      let tok = fg-forgejo $fj --config $ini --work-path $fjw admin user generate-access-token -u $u -t e2e --scopes all --raw | str trim
       $tok | save --force ($secrets | path join $"($u).token")
       $"http://($u):($tok)@127.0.0.1:($port)\n" | save --force ($secrets | path join $"($u).cred")
     }
   }
   # The bot's token (write to the repo) is the service's: `build
   # --forge-token` copies it into the state.
-  let bot_tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u mirror-bot -t mirror --scopes write:repository --raw | str trim
+  let bot_tok = fg-forgejo $fj --config $ini --work-path $fjw admin user generate-access-token -u mirror-bot -t mirror --scopes write:repository --raw | str trim
   $bot_tok | save --force ($svcsec | path join bot.token)
   # The forge side: its own directory (forge.nuon, the read-only hook
   # token) and the spool. It knows no state path.
-  let hook_tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u root -t hook --scopes read:repository --raw | str trim
+  let hook_tok = fg-forgejo $fj --config $ini --work-path $fjw admin user generate-access-token -u root -t hook --scopes read:repository --raw | str trim
   $hook_tok | save --force ($fside | path join hook.token)
   ^chmod 600 ...(ls $secrets | get name) ($fside | path join hook.token) ($svcsec | path join bot.token)
+  if (fg-linux) {
+    ^sudo -n chown $"($FG_FORGE):($FG_FORGE)" ($fside | path join hook.token)
+    ^sudo -n chown $"($FG_SVC):($FG_SVC)" ($svcsec | path join bot.token)
+  }
   let conf = $fside | path join forge.nuon
   let c = {url: $url, repo: "root/public", secrets: $secrets, outputs: ($fw | path join outputs.log)}
   "" | save --force $c.outputs
@@ -2238,10 +2365,10 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   let svc_log = $fw | path join serve.log
   let fj_log = $fjw | path join web.log
   let fjob = job spawn {
-    with-env {AUDIENCE_MIRROR_FORGE_PROBE: ($state | path join config.nuon)} { ^sandbox-exec -p $fj_profile $fj --config $ini --work-path $fjw web o+e> $fj_log }
+    with-env {AUDIENCE_MIRROR_FORGE_PROBE: ($state | path join config.nuon)} { fg-forge-run $fj_profile $fj --config $ini --work-path $fjw web o+e> $fj_log }
   }
   let svc = job spawn {
-    with-env ($hostile_env | merge {TMPDIR: ($state | path join tmp)}) { ^sandbox-exec -f $svc_sb $nu.current-exe $am forge serve --state $state --spool $spool o+e> $svc_log }
+    with-env ($hostile_env | merge {TMPDIR: ($state | path join tmp)}) { fg-svc-run $svc_sb $nu.current-exe $am forge serve --state $state --spool $spool o+e> $svc_log }
   }
   let ctx = {c: $c, conf: $conf, am: $am, fw: $fw, mono: $mono, state: $state, pub: $pub, vlt: $vlt, spool: $spool, hostile: $hostile, hostile_env: $hostile_env, fj_profile: $fj_profile, svc_sb: $svc_sb, svcsec: $svcsec, fj: $fj, ini: $ini, fjw: $fjw, svc_log: $svc_log, bot_tok: $bot_tok}
   let res = try {
@@ -2264,12 +2391,16 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   $res
 }
 
+# On Linux the spool root and Forgejo belong to the side users: the stop
+# file goes in as lmsvc, and a Forgejo left after its sudo is killed stops
+# through sudo.
 def fg-stop [spool: path, svc: int, fjob: int, ini: path] {
-  touch ($spool | path join stop)
+  if (fg-linux) { fg-as $FG_SVC /usr/bin/touch ($spool | path join stop) | complete | ignore } else { touch ($spool | path join stop) }
   sleep 500ms
   for j in [$svc $fjob] { try { job kill $j } }
   sleep 1sec
-  ps --long | where {|p| $p.name =~ forgejo and ($p.command | str contains $ini) } | each {|p| kill $p.pid } | ignore
+  let left = ps --long | where {|p| $p.name =~ forgejo and ($p.command | str contains $ini) }
+  if (fg-linux) { $left | each {|p| ^sudo -n kill $p.pid | complete } | ignore } else { $left | each {|p| kill $p.pid } | ignore }
 }
 
 # An upstream commit in the reader clone `rd`, pushed as a core owner. The
@@ -2300,13 +2431,14 @@ def fg-run [x: record] {
   # No branch protection on layer/**: Forgejo refuses a delete of a
   # protected branch even for the bot (revocation). The forge hook refuses
   # git deletes and non-fast-forwards of users (FG9).
-  let ins = ^sandbox-exec -p $x.fj_profile $nu.current-exe $x.am forge install --repo $pub --conf $x.conf | complete
+  let ins = fg-forge-run $x.fj_profile $nu.current-exe $x.am forge install --repo $pub --conf $x.conf | complete
   let shim = open --raw ($pub | path join hooks pre-receive.d layer) | lines
   let b = svc-run $x build public --forge --readers "" --upstream $mono --state $state --out $"($c.url)root/public.git" --forge-token ($x.svcsec | path join bot.token)
   print-lines "  build: " ($b.stderr | str trim)
   let refs = ^git -C $pub for-each-ref '--format=%(refname:lstrip=2)' refs/heads | lines
   let filled = tips-ok $state [$pub $vlt]
-  let tok_in_state = open --raw ($state | path join forge public.token) | str trim
+  let tf = $state | path join forge public.token
+  let tok_in_state = if (fg-linux) { fg-as $FG_SVC /bin/cat $tf | str trim } else { open --raw $tf | str trim }
   print $"  settings: HTTP ($s.status); shims: ($shim | length) lines \(install exit ($ins.exit_code)\); build in the service sandbox: exit ($b.exit_code); forge refs: ($refs | str join ', '); all = filtered tips: ($filled)"
   $results = $results | append {id: "FG0 create + shims + fill as bot", result: (verdict ($r.status == 201 and $s.status == 200 and $ins.exit_code == 0 and ($shim | length) == 2 and $b.exit_code == 0 and $filled and $tok_in_state == $x.bot_tok))}
 
@@ -2562,7 +2694,7 @@ def fg-env [x: record, rd: path] {
   for f in (glob ($x.hostile | path join "canary-*")) { rm $f }
 
   title "FE1b a hostile HTTP env (url.insteadOf, http.proxy to a dead port) on the refresh and the upstream post-receive"
-  let hh = {GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "url.http://127.0.0.1:9/.insteadOf", GIT_CONFIG_VALUE_0: $x.c.url, GIT_CONFIG_KEY_1: "http.proxy", GIT_CONFIG_VALUE_1: "http://127.0.0.1:9"}
+  let hh = fg-safe {GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "url.http://127.0.0.1:9/.insteadOf", GIT_CONFIG_VALUE_0: $x.c.url, GIT_CONFIG_KEY_1: "http.proxy", GIT_CONFIG_VALUE_1: "http://127.0.0.1:9"}
   let ctl = with-env $hh { ^git ls-remote $"($x.c.url)root/public.git" | complete }
   let pu = fg-upstream $rd fe1b.txt "fe1b" --vars $hh
   let moved = (^git -C $x.pub show layer/core/main:core/fe1b.txt | complete | get stdout | str trim) == "fe1b"
@@ -2578,14 +2710,19 @@ def fg-env [x: record, rd: path] {
 # A canary script: it appends `<key> <side>` to `log`. The side shows
 # which sandbox runs it: only the forge side cannot read the state, only
 # the service cannot read the forge's app.ini, and a process outside both
-# reads both.
+# reads both. On Linux the side is the OS user.
 def fg-canary [x: record, dir: path, key: string, log: path] {
   let f = $dir | path join $"canary-($key)"
-  let body = [
-    "#!/bin/sh"
-    $"s=no; cat '($x.state)/config.nuon' >/dev/null 2>&1 && s=yes"
-    $"f=no; cat '($x.ini)' >/dev/null 2>&1 && f=yes"
-    "case \"$s$f\" in noyes) side=forge;; yesno) side=service;; yesyes) side=outside;; *) side=none;; esac"
+  let side = if (fg-linux) {
+    [$"case `id -un` in ($FG_FORGE)\) side=forge;; ($FG_SVC)\) side=service;; *\) side=outside;; esac"]
+  } else {
+    [
+      $"s=no; cat '($x.state)/config.nuon' >/dev/null 2>&1 && s=yes"
+      $"f=no; cat '($x.ini)' >/dev/null 2>&1 && f=yes"
+      "case \"$s$f\" in noyes) side=forge;; yesno) side=service;; yesyes) side=outside;; *) side=none;; esac"
+    ]
+  }
+  let body = ["#!/bin/sh"] ++ $side ++ [
     $"echo \"($key) $side\" >> '($log)'"
     "exit 0"
   ] | str join "\n"
@@ -2602,7 +2739,7 @@ def fg-isolation [x: record, probe: bool, rd: path] {
   title "FI1 isolation: Forgejo and its hooks cannot read the state; the path guard; no state data in the forge"
   let cfg = $x.state | path join config.nuon
   let outside = (open --raw $cfg | is-not-empty)
-  let inside = ^sandbox-exec -p $x.fj_profile /bin/cat $cfg | complete
+  let inside = fg-forge-run $x.fj_profile /bin/cat $cfg | complete
   let guard = with-env {AUDIENCE_MIRROR_SIDE: forge} { ^nu $x.am review list --state $x.state --audience public | complete }
   let outs = open --raw $c.outputs
   let up_ids = ^git -C $x.mono rev-list --all | lines
@@ -2618,9 +2755,11 @@ def fg-isolation [x: record, probe: bool, rd: path] {
   let cd = $x.fw | path join fi2-canary
   mkdir $cd
   let log = $cd | path join log
-  for hname in [pre-receive update post-receive post-update reference-transaction pre-auto-gc] {
-    let f = fg-canary $x $cd $hname $log
-    ^cp $f ($x.pub | path join hooks $hname)
+  let planted = [pre-receive update post-receive post-update reference-transaction pre-auto-gc] | each {|hname| {name: $hname, f: (fg-canary $x $cd $hname $log)} }
+  fg-share $cd
+  for p in $planted {
+    let dst = $x.pub | path join hooks $p.name
+    if (fg-linux) { fg-as $FG_FORGE /bin/cp $p.f $dst } else { ^cp $p.f $dst }
   }
   let alt = $x.pub | path join objects info alternates
   $"($x.state | path join builder.git objects)\n" | save --force $alt
@@ -2674,7 +2813,8 @@ def fg-hostile-config [x: record, rd: path] {
     "[filter \"evil\"]" $"\tclean = (do $k filter-clean)" $"\tsmudge = (do $k filter-smudge)" $"\tprocess = (do $k filter-process)"
     "[include]" $"\tpath = ($inc)"
   ] | str join "\n"
-  $"($hostile)\n" | save --force $cfg
+  fg-share $cd
+  fg-forge-write $cfg $"($hostile)\n" $cd
   mkdir ($x.pub | path join info)
   "* filter=evil\n" | save --force ($x.pub | path join info attributes)
   let alt = $x.pub | path join objects info alternates
@@ -2689,12 +2829,14 @@ def fg-hostile-config [x: record, rd: path] {
   rm -f $log
 
   let pu = fg-upstream $rd fh1.txt "fh1"
-  let r_out = ^nu $x.am refresh --state $x.state | complete
+  # Linux: the OS user is the sandbox, and only lmsvc reads the bot token
+  # in the state, so this refresh runs as lmsvc too.
+  let r_out = if (fg-linux) { svc-run $x refresh --state $x.state } else { ^nu $x.am refresh --state $x.state | complete }
   let g = svc-run $x gc --state $x.state
   let r_in = svc-run $x refresh --state $x.state
   let ran = if ($log | path exists) { open --raw $log | lines } else { [] }
 
-  $orig | save --force $cfg
+  fg-forge-write $cfg $orig $cd
   rm -f ($x.pub | path join info attributes) $alt
   let tips = tips-ok $x.state [$x.pub $x.vlt]
   let moved = (^git -C $x.pub show layer/core/main:core/fh1.txt | complete | get stdout | str trim) == "fh1"
@@ -2713,7 +2855,7 @@ def fg-hostile-config [x: record, rd: path] {
 # serve` ran in it for every forge case and handled requests.
 def fg-sandbox [x: record] {
   title "FS1 the service sandbox: no read or write of the forge's files; the old transport fails in it"
-  let sb = {|...a| ^sandbox-exec -f $x.svc_sb ...$a | complete }
+  let sb = {|...a| fg-svc-run $x.svc_sb ...$a | complete }
   let r_cfg = do $sb /bin/cat ($x.pub | path join config)
   let r_db = do $sb /bin/cat ($x.fjw | path join forgejo.db)
   let r_tok = do $sb /bin/cat ($x.fw | path join forge-side hook.token)
@@ -2721,7 +2863,7 @@ def fg-sandbox [x: record] {
   let r_state = do $sb /bin/cat ($x.state | path join config.nuon)
   let w_state = do $sb /usr/bin/touch ($x.state | path join fs1)
   rm -f ($x.state | path join fs1)
-  let old = ^sandbox-exec -f $x.svc_sb git -C $x.pub -c core.hooksPath=/dev/null for-each-ref refs/heads/layer | complete
+  let old = fg-svc-run $x.svc_sb git -C $x.pub -c core.hooksPath=/dev/null for-each-ref refs/heads/layer | complete
   let handled = open --raw $x.svc_log | lines | where ($it starts-with "forge serve: request") | length
   print $"  from the service sandbox: read forge config: exit ($r_cfg.exit_code), forgejo.db: exit ($r_db.exit_code), hook token: exit ($r_tok.exit_code); write into the forge repo: exit ($w_pub.exit_code); read state: exit ($r_state.exit_code), write state: exit ($w_state.exit_code)"
   print $"  old transport \(git -C forge repo\) in the sandbox: exit ($old.exit_code); requests handled by the sandboxed serve: ($handled)"
@@ -2774,8 +2916,8 @@ def fg-rename [x: record, ca: path] {
   fg-keep $c $we_msg
   let m = fg-merge $c alice $p.number $p.head.sha
   let pw = random chars --length 24
-  ^$x.fj --config $x.ini --work-path $x.fjw admin user create --username erin --email "erin-new@example.invalid" --password $pw --must-change-password=false o+e>| ignore
-  let tok = ^$x.fj --config $x.ini --work-path $x.fjw admin user generate-access-token -u erin -t e2e2 --scopes all --raw | str trim
+  fg-forgejo $x.fj --config $x.ini --work-path $x.fjw admin user create --username erin --email "erin-new@example.invalid" --password $pw --must-change-password=false o+e>| ignore
+  let tok = fg-forgejo $x.fj --config $x.ini --work-path $x.fjw admin user generate-access-token -u erin -t e2e2 --scopes all --raw | str trim
   $tok | save --force ($c.secrets | path join "erin-new.token")
   fg-api $c put $"repos/($c.repo)/collaborators/erin" --body {permission: write} | ignore
   let we2 = fg-api $c post $"repos/($c.repo)/contents/platform/fg11-new.txt" --as erin-new --body {content: $content, message: "platform: by new erin", branch: "layer/platform/main"}
@@ -2886,9 +3028,9 @@ def fg-revoke [x: record, rd: path] {
   # The control's ref keeps product objects; then it goes by hand.
   let all0 = ^git -C $x.pub cat-file --batch-all-objects '--batch-check=%(objectname)' | lines
   let control_kept = $only | where $it in $all0 | is-not-empty
-  ^git -C $x.pub update-ref -d $"refs/pull/($ps.1.pr)/head"
-  ^git -C $x.pub reflog expire --expire=now --all
-  ^git -C $x.pub gc -q --prune=now
+  fg-forge-git $x.pub update-ref -d $"refs/pull/($ps.1.pr)/head"
+  fg-forge-git $x.pub reflog expire --expire=now --all
+  fg-forge-git $x.pub gc -q --prune=now
   glob ($x.pub | path join "test-*") | each {|f| rm -f $f } | ignore
   let refs = ^git -C $x.pub for-each-ref '--format=%(refname)' refs/heads/layer | lines | where ($it =~ '/product/')
   let all = ^git -C $x.pub cat-file --batch-all-objects '--batch-check=%(objectname)' | lines
