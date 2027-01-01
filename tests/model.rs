@@ -944,6 +944,108 @@ fn readable_layers_need_a_readable_closure() {
     );
 }
 
+/// Blobs by path, as bytes: the blob ID of a file is its path.
+struct Bytes(BTreeMap<String, Vec<u8>>);
+
+impl Blobs for Bytes {
+    fn read(&mut self, oid: &str) -> Result<Vec<u8>> {
+        Ok(self.0[oid].clone())
+    }
+}
+
+fn repo_bytes(files: &[(&str, &[u8])]) -> Repo {
+    let mut b = Bytes(
+        files
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_vec()))
+            .collect(),
+    );
+    let ids = b.0.keys().map(|p| (p.clone(), p.clone())).collect();
+    Repo::load(ids, &mut b).unwrap()
+}
+
+/// A secret `LAYER.toml` broken three ways: invalid TOML, a byte that is
+/// not UTF-8 (in a comment), a field of the wrong type.
+fn broken_secret() -> [(&'static str, Vec<u8>); 3] {
+    let ok = "include = [\"core\"]\nreaders = [\"@vault\"]\n";
+    let mut non_utf8 = format!("# team \n{ok}").into_bytes();
+    non_utf8.insert(7, 0xff);
+    [
+        (
+            "invalid TOML",
+            format!("{ok}readers = [\"@vault\"\n").into_bytes(),
+        ),
+        ("non-UTF-8 byte", non_utf8),
+        (
+            "wrong type",
+            format!("{ok}owners = \"@vault\"\n").into_bytes(),
+        ),
+    ]
+}
+
+/// Spec §2 rule 9: nobody may read a layer whose `LAYER.toml` does not
+/// parse, nor a layer below it. A layer that includes it is hidden too,
+/// and gets E11 if it is not secret.
+#[test]
+fn bad_config_is_read_by_nobody() {
+    for (how, bad) in broken_secret() {
+        let r = repo_bytes(&[
+            (CORE.0, CORE.1.as_bytes()),
+            ("vault/LAYER.toml", &bad),
+            ("vault/sub/LAYER.toml", b""),
+            ("pub/LAYER.toml", b"include = [\"vault\"]"),
+        ]);
+        assert!(
+            r.diags
+                .iter()
+                .any(|d| d.code == "E8" && d.path == "vault/LAYER.toml"),
+            "{how}: {:?}",
+            r.diags
+        );
+        assert!(r.layers["vault"].bad, "{how}");
+        assert!(r.is_secret("vault") && r.is_secret("vault/sub"), "{how}");
+        let lists: [&[&str]; 3] = [&[], &["@vault"], &["@vault", "@sub", "@pub"]];
+        for list in lists {
+            let n = names(list);
+            assert!(!r.can_read("vault", &n), "{how} {list:?}");
+            assert!(!r.can_read("vault/sub", &n), "{how} {list:?}");
+            assert_eq!(r.readable_layers(&n), ["core"], "{how} {list:?}");
+        }
+        assert!(
+            r.diags
+                .iter()
+                .any(|d| d.code == "E11" && d.layer == "pub" && d.msg.contains("vault")),
+            "{how}: {:?}",
+            r.diags
+        );
+    }
+}
+
+/// Spec §8: in the server hooks, a layer that the new tip breaks keeps
+/// its readers and owners of the base. Bad at the base too, or not at
+/// the base: nobody reads it.
+#[test]
+fn bad_config_keeps_the_readers_of_the_base() {
+    let ok = "include = [\"core\"]\nowners = [\"@o\"]\nreaders = [\"@vault\"]";
+    for (how, bad) in broken_secret() {
+        let tip = || repo_bytes(&[(CORE.0, CORE.1.as_bytes()), ("vault/LAYER.toml", &bad)]);
+        let base = repo_bytes(&[
+            (CORE.0, CORE.1.as_bytes()),
+            ("vault/LAYER.toml", ok.as_bytes()),
+        ]);
+        let mut r = tip();
+        r.keep_base_readers(&base);
+        assert!(r.can_read("vault", &names(&["@vault"])), "{how}");
+        assert!(!r.can_read("vault", &names(&[])), "{how}");
+        assert_eq!(r.resolved_owners("vault"), names(&["@o"]), "{how}");
+        for base in [tip(), repo_bytes(&[(CORE.0, CORE.1.as_bytes())])] {
+            let mut r = tip();
+            r.keep_base_readers(&base);
+            assert!(!r.can_read("vault", &names(&["@vault"])), "{how}");
+        }
+    }
+}
+
 /// Spec §3.5: the layer of a path is the deepest layer directory at or
 /// above it, the path itself included.
 #[test]

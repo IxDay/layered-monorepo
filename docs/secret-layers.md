@@ -258,6 +258,7 @@ Use it only for a few config secrets, not for a layer.
 | R2 | A secret layer marks itself with `readers = ["@team", ...]` in its `LAYER.toml`. No `readers` = public. A nested layer of S is secret with at least the readers of S. | The layer spec stays a file in the tree (`PLAN.md` §3.2). `readers` and `owners` are separate, as in Piper (`research/google/README.md` §2.1). |
 | R3 | `readers` is a protected path (spec §8 rule 3 already protects `LAYER.toml`). | A restricted user must not add itself. |
 | R4 | A secret layer should not be under the directory of a public layer, and its layer ID should not tell its topic. | A model A filter of the public layer excludes the nested dir, but the parent's own files (build files, docs) can name it. |
+| R5 | A layer whose `LAYER.toml` does not parse (E8, also a byte that is not UTF-8) is read by nobody, nor a layer below it (spec §2 rule 9, decided 2027-01-01). | Its `readers` are not known. A default config with no `readers` made one stray byte turn a secret layer public to every audience. |
 
 With R1, the existing model A filter of every public layer already
 excludes all secret layers: the closure has none, and nested layers that

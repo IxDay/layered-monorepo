@@ -2,7 +2,8 @@
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
 # loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
 # killed push-back and stale locks (K1-K6), release branches (B1-B4), gc
-# (GC1), a public push that breaks only a hidden layer (N1), review
+# (GC1), a public push that breaks only a hidden layer (N1), a bad
+# vault/LAYER.toml that hides vault from every audience (N2), review
 # topics with approvals, merges, policy, topic CI and gc (RV1-RV18, RV9b,
 # docs/secret-layers.md §10), revocation (A1-A5), the operator's `health`
 # (H1-H8, last) and a throughput run (T1, `--bench`). Group F (opt-in, `--only F`): the forge mode with
@@ -216,7 +217,10 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   }
   if B in $groups { $results = $results | append (branch-cases $work $mono $state $pub $vlt $clone $rd) }
   if GC in $groups { $results = $results | append (gc-case $work $base $mono $state $pub $vlt) }
-  if N in $groups { $results = $results | append (notify-case $mono $state $pub $vlt $cc $rd) }
+  if N in $groups {
+    $results = $results | append (notify-case $mono $state $pub $vlt $cc $rd)
+    $results = $results | append (bad-config-case $mono $state $pub $vlt $rd)
+  }
   if R in $groups { $results = $results | append (review-cases $work $base $mono $state $pub $vlt $clone $cc $rd) }
   if A in $groups { $results = $results | append (final-cases $work $base $mono $state $pub $vlt $clone $cc $rd ("R" in $groups)) }
   if H in $groups { $results = $results | append (health-cases $work $base $mono $state $pub $vlt $clone) }
@@ -661,6 +665,44 @@ def notify-case [mono: path, state: path, pub: path, vlt: path, cc: path, rd: pa
   let fixed = $f.exit_code == 0 and (notify-records $mono "@vault-team" | length) == ($before + ($records | length))
   print $"  fix: exit ($f.exit_code), no new record: ($fixed)"
   [{id: "N1 hidden breakage", result: (verdict ($carol_ok and $notified and $broken and $mirror_ok and $fixed))}]
+}
+
+# N2 (spec §2 rule 9): a vault/LAYER.toml with a byte that is not UTF-8.
+# The upstream refuses the push of a reader (E8). An operator writes it
+# without the hook: then no audience gets vault, and the public mirror
+# holds no vault object. The operator fix brings vault back.
+def bad-config-case [mono: path, state: path, pub: path, vlt: path, rd: path] {
+  title "N2 a bad vault/LAYER.toml hides vault from every audience"
+  let vault = {LAYER_READERS: "@vault-team", LAYER_OWNERS: "@vault-team"}
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let build = {||
+    let p = ^nu $script build public --readers "" --upstream $mono --state $state --out $pub | complete
+    let v = ^nu $script build vault --readers "@vault-team" --upstream $mono --state $state --out $vlt | complete
+    $p.exit_code == 0 and $v.exit_code == 0
+  }
+  cd $rd
+  ^git pull -q --ff-only
+  let good = open --raw vault/LAYER.toml | into binary
+  [0x[23 20 ff 0a] $good] | bytes collect | save --raw --force vault/LAYER.toml
+  ^git commit -qam "vault: bad config"
+  let r = with-env $vault { ^git push origin HEAD:main | complete }
+  let refused = $r.exit_code != 0 and ($r.stderr =~ "E8\tvault\tvault/LAYER.toml")
+  ^git -C $mono fetch -q $rd "+HEAD:refs/heads/main"
+  let built = do $build
+  let vault_refs = {|m| mirror-refs $m | where ($it =~ '^layer/vault/') }
+  let s = store $pub (hidden $mono)
+  let hidden_ok = (do $vault_refs $pub | is-empty) and (do $vault_refs $vlt | is-empty) and (clean $s)
+  print $"  reader push: exit ($r.exit_code), E8 shown: ($refused); builds ok: ($built)"
+  print $"  vault refs: public (do $vault_refs $pub | length), vault (do $vault_refs $vlt | length)"
+  print ($s | table --width 160)
+
+  $good | save --raw --force vault/LAYER.toml
+  ^git commit -qam "vault: fix config"
+  ^git -C $mono fetch -q $rd "+HEAD:refs/heads/main"
+  let rebuilt = do $build
+  let back = ("layer/vault/main" in (mirror-refs $vlt)) and (do $vault_refs $pub | is-empty) and (clean (store $pub (hidden $mono))) and (tips-ok $state [$pub $vlt])
+  print $"  after the fix: builds ok: ($rebuilt), vault back and public clean: ($back)"
+  [{id: "N2 bad config", result: (verdict ($refused and $built and $hidden_ok and $rebuilt and $back))}]
 }
 
 # Review refs of a repo (topics and approvals).

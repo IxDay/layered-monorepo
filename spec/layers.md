@@ -49,6 +49,55 @@ Rules:
    layer that is not secret must not include a secret layer (E11).
    `readers` is in `LAYER.toml`, so rule 7 and §8 protect it. `readers`
    and `owners` are separate lists.
+9. **Bad `LAYER.toml` fails closed** (decision 2027-01-01). A
+   `LAYER.toml` that does not parse is E8: invalid TOML, an unknown
+   field, a field of the wrong type, a duplicate key, or a byte that is
+   not UTF-8 anywhere in the file (a comment too). Then:
+   - The layer gets the default config (no include, no owners), and no
+     principal may read it or a layer below it: it counts as secret,
+     with a `readers` list that no name meets. So `layer acl` (the
+     mirror build) gives it to no audience, a layer that includes it is
+     hidden too (and gets E11 if it is not secret), the hooks redact
+     its errors, and `notify list` and `notify health` show its records
+     and errors to nobody. This holds for a config that is bad in
+     history that did not pass the hook (imported history, a server
+     without the hook, an operator's direct write).
+   - The server refuses each push that changes the layer (§8 rule 9,
+     E12), its fix too. Only an operator fixes it, with a write that
+     does not pass the hook. Its own `owners` and `readers` are not
+     known, so no principal can prove a right to change them.
+   - In the server hooks (§8), a layer that the new tip breaks but that
+     parses at the base B keeps its `readers` and `owners` of B. So a
+     push that breaks it shows the E8 to its readers at B, not an E12
+     (§8 rule 1 refuses it). A layer that is bad at B too, or that B
+     does not have, stays unreadable.
+   - Clients do not change: `layer enter` and the tree clone refuse a
+     closure with a bad `LAYER.toml` (E8), a jj view reads it as the
+     default config. A client only has what its mirror gives it, and no
+     mirror gives it this layer.
+   - Other E8s of a config that parses (unknown include, cycle, a
+     `readonly`, `slots`, `dropins` or `sealed` entry that is not
+     valid) keep the parsed `readers`.
+   - Decision (review of 2027-01-01, 4 reviewers, all for this rule).
+     Before, a bad config gave the default config with no `readers`, so
+     one stray byte made a secret layer public to every audience.
+     Rejected: the last good `readers` from history (a history walk in
+     each consumer, a result that differs per branch, and no answer for
+     a history with no good version); a parse of the `readers` key
+     alone (a guess from a file that is bad, and the bad line can be
+     that key); `layer acl` fails for the whole rev (it closes only the
+     mirror, not the hooks and notify); a fix by the owners of a parent
+     layer (S3 stops a parent owner who is not a reader today; a fix
+     path would let such an owner write itself into `readers`). Strict
+     UTF-8: TOML requires it, and one rule is simple to test. A file
+     with a Latin-1 comment that parsed before is now E8: run `layer
+     check` on each branch before an upgrade.
+   - Limits: a mirror that got the layer before this rule keeps its old
+     objects until its refs and a gc remove them (docs/secret-layers.md
+     §8, revocation). While a layer is bad, `notify health` shows its
+     error lines to nobody, because nobody reads every layer; the
+     operator reads `layer check` and `layer-notify.err` on the server.
+     A bad root `LAYER.toml` hides every layer.
 
 ## 3. Model A: selection
 
@@ -361,7 +410,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | E5 | Whiteout of a path that does not exist |
 | E6 | Two contributions to one path from unordered layers |
 | E7 | Unresolved conflict after `layer rebase` |
-| E8 | Include cycle, unknown layer ID, or bad `LAYER.toml` |
+| E8 | Include cycle, unknown layer ID, or bad `LAYER.toml`. A `LAYER.toml` that does not parse (or is not UTF-8) makes its layer readable by nobody (§2 rule 9) |
 | E9 | Commit changes a file that is not writable in this checkout (§3.3) |
 | E10 | Proposed (§8): push or pull request changes a protected path, and the pusher or author is not an owner |
 | E11 | Proposed (§2 rule 8): a public layer includes a secret layer |
@@ -450,7 +499,10 @@ A server that receives a push of ref R from old tip O to new tip N:
    (a root commit has no parent, so each of its errors is new). Errors are
    compared by code, layer and path. Warnings (W1, W2) do not refuse a
    push. Exception: a new error whose layer the pusher may not read does
-   not refuse the push (rule 10).
+   not refuse the push (rule 10). A `LAYER.toml` that stops parsing
+   (§2 rule 9) is a new error also when a parent has another E8 on that
+   file, and rule 10 never accepts it: the pull request check has no S3
+   to catch it.
 2. **Protected paths, on the net change.** Let B be O. If R is new, let B
    be the tip of the default branch, or the empty tree if there is none.
    Each path that differs between B and N is checked, whatever commits the

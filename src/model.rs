@@ -38,9 +38,11 @@ pub struct LayerToml {
 
 impl LayerToml {
     /// Parse a `LAYER.toml`. The error is the message of an E8 diagnostic.
+    /// A byte that is not UTF-8 is an error anywhere in the file (spec §2 rule 9).
     pub fn parse(content: &[u8]) -> Result<Self, String> {
-        toml::from_str(&String::from_utf8_lossy(content))
-            .map_err(|e: toml::de::Error| e.message().to_string())
+        let text = std::str::from_utf8(content)
+            .map_err(|e| format!("not UTF-8 at byte {}", e.valid_up_to()))?;
+        toml::from_str(text).map_err(|e: toml::de::Error| e.message().to_string())
     }
 }
 
@@ -132,6 +134,9 @@ pub struct Layer {
     pub id: String,
     pub cfg: LayerToml,
     pub contribs: Vec<Contrib>,
+    /// Its `LAYER.toml` does not parse (E8): `cfg` is the default, and no
+    /// name may read the layer or a layer below it (spec §2 rule 9).
+    pub bad: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -287,12 +292,14 @@ impl Repo {
         let ids: Vec<String> = repo.files.keys().filter_map(|p| layer_file_id(p)).collect();
         for id in ids {
             let file = format!("{}{LAYER_FILE}", prefix(&id));
+            let mut bad = false;
             let cfg = if !reads(&id) {
                 repo.unread.insert(id.clone());
                 LayerToml::default()
             } else {
                 LayerToml::parse(&blobs.read(&repo.files[&file])?).unwrap_or_else(|msg| {
                     repo.diags.push(Diag::new("E8", &id, &file, msg));
+                    bad = true;
                     LayerToml::default()
                 })
             };
@@ -302,6 +309,7 @@ impl Repo {
                     id,
                     cfg,
                     contribs: Vec::new(),
+                    bad,
                 },
             );
         }
@@ -450,6 +458,7 @@ impl Repo {
                 id: id.to_string(),
                 cfg,
                 contribs: Vec::new(),
+                bad: false,
             },
         );
         self.closures.insert(id.to_string(), closure);
@@ -557,14 +566,18 @@ impl Repo {
 
     /// The `readers` lists that guard a layer: its own and those of each
     /// layer whose directory contains it (spec §2). Empty lists are left out.
+    /// A layer whose `LAYER.toml` does not parse gives an empty list, which
+    /// no name meets (spec §2 rule 9).
     fn reader_lists(&self, id: &str) -> Vec<&[String]> {
         let mut out = Vec::new();
         let mut cur = Some(id);
         while let Some(dir) = cur {
-            if let Some(l) = self.layers.get(dir)
-                && !l.cfg.readers.is_empty()
-            {
-                out.push(l.cfg.readers.as_slice());
+            if let Some(l) = self.layers.get(dir) {
+                if l.bad {
+                    out.push(&[][..]);
+                } else if !l.cfg.readers.is_empty() {
+                    out.push(l.cfg.readers.as_slice());
+                }
             }
             cur = match dir.rsplit_once('/') {
                 Some((parent, _)) => Some(parent),
@@ -573,6 +586,24 @@ impl Repo {
             };
         }
         out
+    }
+
+    /// For the server hooks (spec §8): a layer whose `LAYER.toml` does not
+    /// parse here but parses at `base` gets the readers and owners it has
+    /// at `base`. So a push that breaks it shows its E8 to the readers at
+    /// the base, not an E12. A layer that is bad at `base` too, or that
+    /// `base` does not have, stays bad: nobody reads it (spec §2 rule 9).
+    pub fn keep_base_readers(&mut self, base: &Repo) {
+        for (id, l) in self.layers.iter_mut().filter(|(_, l)| l.bad) {
+            if let Some(b) = base.layers.get(id)
+                && !b.bad
+                && !base.unread.contains(id)
+            {
+                l.cfg.readers = b.cfg.readers.clone();
+                l.cfg.owners = b.cfg.owners.clone();
+                l.bad = false;
+            }
+        }
     }
 
     /// A layer is secret when it or a layer whose directory contains it
