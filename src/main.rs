@@ -12,7 +12,7 @@ use layer::explicit::{self, Op};
 use layer::git::{Git, is_layer_toml};
 use layer::model::{
     Blobs, Diag, Kind, LAYER_FILE, Oid, ROOT, Record, Repo, check_paths, is_reserved,
-    layer_candidates, layer_file_id, layers_under, prefix, under,
+    layer_candidates, layer_file_id, layers_under, name_set, prefix, under,
 };
 use layer::notify;
 use layer::rebase;
@@ -1053,7 +1053,7 @@ fn pre_commit(git: &Git, rev: &str) -> Result<ExitCode> {
 }
 
 /// Env var with the owner names (`owners` entries of `LAYER.toml`) of the
-/// pusher, separated by commas or spaces. Only the Git host may set it.
+/// pusher, separated by commas or whitespace (`name_set`). Only the Git host may set it.
 const OWNERS_ENV: &str = "LAYER_OWNERS";
 /// Env var with the reader names (`readers` entries) of the pusher. Only
 /// the Git host or the gate may set it.
@@ -1064,14 +1064,6 @@ const MAX_CHECKS: usize = 200;
 
 fn is_zero(oid: &str) -> bool {
     oid.bytes().all(|b| b == b'0')
-}
-
-/// Names separated by commas or spaces.
-fn name_set(list: &str) -> BTreeSet<String> {
-    list.split([',', ' '])
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// "pusher owns a,b", or `unset` if no owner names were given.
@@ -1812,23 +1804,9 @@ fn notify_cmd(git: &Git, rev: &str, cmd: NotifyCmd) -> Result<ExitCode> {
                 if !shown(&l, &layer) || !want {
                     continue;
                 }
-                let line = match l.refused {
-                    None => l.record.line(),
-                    Some(also) if also.iter().all(|a| readable(a)) => l.record.line() + "\trefused",
-                    // The text names a layer that the principal may not
-                    // read: show it as the pusher saw it.
-                    Some(_) => {
-                        notify::Record {
-                            path: String::new(),
-                            msg: "error in a hidden layer".to_string(),
-                            ..l.record.clone()
-                        }
-                        .line()
-                            + "\trefused"
-                    }
-                };
-                let rest = line.split_once('\t').map_or("", |(_, rest)| rest);
-                println!("{}\t{rest}", l.id);
+                if let Some(line) = notify::list_line(&l, readable) {
+                    println!("{line}");
+                }
             }
         }
         NotifyCmd::Ack { layer, upto } => {

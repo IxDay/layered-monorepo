@@ -439,8 +439,8 @@ Environment, set only by the Git host:
 
 | Variable | Meaning |
 |---|---|
-| `LAYER_OWNERS` | Owner names of the pusher, comma or space separated. Not set: every protected change is refused. |
-| `LAYER_READERS` | Reader names of the pusher, for secret layers (E12). Not set: the pusher reads no secret layer. |
+| `LAYER_OWNERS` | Owner names of the pusher, separated by commas or whitespace (space, tab, newline). Not set: every protected change is refused. |
+| `LAYER_READERS` | Reader names of the pusher, for secret layers (E12), separated as in `LAYER_OWNERS`. Not set: the pusher reads no secret layer. |
 | `LAYER_MAX_CHECKS` | Most full tree checks in one push. Default 200. |
 
 Git settings of the bare monorepo:

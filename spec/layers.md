@@ -541,6 +541,12 @@ A server that receives a push of ref R from old tip O to new tip N:
       sweep, with a line in `layer-notify.err`. The log is written before
       the pending file, so a crash leaves a pending record, never a lost
       one.
+    - A line that a writer did not finish (a crash in a write) is no
+      record, in the log and in the pending file. The next write first
+      ends that line with a DEL character, so the line keeps its ID but
+      never parses, and a new line never joins it. A line that is not
+      UTF-8 is no record either. A torn copy of a record in the log does
+      not count as logged, so its pending entry lands again.
     - Then the post-receive hook runs the command in the Git setting
       `layer.notifyHook`, if set, with the new lines on stdin. The push
       does not wait for the command, and its output goes nowhere. A

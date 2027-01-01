@@ -97,6 +97,54 @@ pub fn ack_line(time: &str, layer: &str, upto: usize) -> String {
     format!("ack\t{}\t{}\t{upto}", clean(time), clean(layer))
 }
 
+/// Marks a line that is not whole. `clean` replaces it in each field.
+const BAD: char = '\u{7f}';
+
+/// Written before the lines of an append when the file does not end with
+/// a newline: it ends the torn line of a writer that stopped and marks it
+/// bad, so the torn line never merges with a new line and never parses
+/// (`whole_lines`).
+const END_TORN: &str = "\u{7f}\n";
+
+/// The lines of the log or the pending file that a writer wrote whole,
+/// with their IDs (line numbers, from 1). Not whole: a last line with no
+/// newline (a torn write), or a line with `BAD` (a torn line that
+/// `END_TORN` ended, or a line that is not UTF-8, see `decode`).
+fn whole_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let last = if text.ends_with('\n') {
+        usize::MAX
+    } else {
+        text.lines().count()
+    };
+    text.lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .filter(move |(id, l)| *id != last && !l.contains(BAD))
+}
+
+/// The text of a file, with each line that is not UTF-8 (a torn write
+/// can cut a character) replaced by `BAD`: it keeps its ID, but gives no
+/// entry.
+fn decode(bytes: &[u8]) -> String {
+    let lines: Vec<std::borrow::Cow<str>> = bytes
+        .split(|b| *b == b'\n')
+        .map(|l| match std::str::from_utf8(l) {
+            Ok(s) => s.into(),
+            Err(_) => BAD.to_string().into(),
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// `decode` of a file. No file: empty.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    match fs::read(path) {
+        Ok(b) => Ok(decode(&b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Parse the log. Lines that do not parse keep their ID, but give no entry.
 pub fn parse(text: &str) -> Vec<Entry> {
     let record = |f: &[&str]| Record {
@@ -110,15 +158,13 @@ pub fn parse(text: &str) -> Vec<Entry> {
         msg: f[7].into(),
     };
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (id, line) in whole_lines(text) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[..] {
-            ["error", ref rest @ ..] if rest.len() == 8 => {
-                out.push(Entry::Error(i + 1, record(rest)))
-            }
+            ["error", ref rest @ ..] if rest.len() == 8 => out.push(Entry::Error(id, record(rest))),
             ["refused", ref rest @ ..] if rest.len() >= 8 => {
                 let also = rest[8..].iter().map(|a| a.to_string()).collect();
-                out.push(Entry::Refused(i + 1, record(rest), also))
+                out.push(Entry::Refused(id, record(rest), also))
             }
             ["ack", _, layer, upto] => {
                 if let Ok(upto) = upto.parse() {
@@ -182,6 +228,31 @@ pub fn listed(entries: &[Entry], all: bool) -> Vec<Listed<'_>> {
         .collect()
 }
 
+/// The `layer notify list` line of `l` (`id<TAB>time<TAB>...`), or `None`
+/// when the principal may not read its layer. `readable`: the principal
+/// may read a layer at the current tip. A refusal whose text names a
+/// layer that the principal may not read shows as the pusher saw it.
+pub fn list_line(l: &Listed, readable: impl Fn(&str) -> bool) -> Option<String> {
+    if !readable(&l.record.layer) {
+        return None;
+    }
+    let line = match l.refused {
+        None => l.record.line(),
+        Some(also) if also.iter().all(|a| readable(a)) => l.record.line() + "\trefused",
+        Some(_) => {
+            Record {
+                path: String::new(),
+                msg: "error in a hidden layer".to_string(),
+                ..l.record.clone()
+            }
+            .line()
+                + "\trefused"
+        }
+    };
+    let rest = line.split_once('\t').map_or("", |(_, rest)| rest);
+    Some(format!("{}\t{rest}", l.id))
+}
+
 /// Append lines to the log, under an exclusive lock.
 pub fn append(log: &Path, lines: &[String]) -> Result<()> {
     append_within(log, lines, None)
@@ -203,8 +274,26 @@ fn write_lines(mut f: &File, lines: &[String]) -> Result<()> {
         return Ok(());
     }
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    f.write_all(text.as_bytes())?;
+    append_whole(f, &text)?;
     f.flush()?;
+    Ok(())
+}
+
+/// Append `text` to a file open for read and append, under the log lock.
+/// If the file does not end with a newline (a writer stopped in a line),
+/// `END_TORN` comes first, in the same write.
+fn append_whole(mut f: &File, text: &str) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let len = f.metadata()?.len();
+    let mut last = *b"\n";
+    if len > 0 {
+        f.read_exact_at(&mut last, len - 1)?;
+    }
+    if last[0] == b'\n' {
+        f.write_all(text.as_bytes())?;
+    } else {
+        f.write_all(format!("{END_TORN}{text}").as_bytes())?;
+    }
     Ok(())
 }
 
@@ -212,6 +301,7 @@ fn write_lines(mut f: &File, lines: &[String]) -> Result<()> {
 fn lock(log: &Path, wait: Option<Duration>) -> Result<File> {
     let f = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(log)
         .with_context(|| format!("open {}", log.display()))?;
@@ -244,9 +334,9 @@ pub fn read(log: &Path) -> Result<String> {
         Err(e) => return Err(e).with_context(|| format!("open {}", log.display())),
     };
     f.lock_shared()?;
-    let mut text = String::new();
-    f.read_to_string(&mut text)?;
-    Ok(text)
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(decode(&bytes))
 }
 
 /// The state of the cap on refused records (rule 12), in the Git
@@ -437,7 +527,7 @@ pub fn append_refused(
             if w.dropped == 0 {
                 w.first = now;
             }
-            w.dropped += 1;
+            w.dropped = w.dropped.saturating_add(1);
             w.last = now;
             w.line = line.clone();
         };
@@ -466,7 +556,7 @@ pub fn append_refused(
             count(w);
             continue;
         }
-        w.written += 1;
+        w.written = w.written.saturating_add(1);
         st.map.entry(same).or_insert_with(|| Window {
             since: now,
             written: 1,
@@ -590,10 +680,13 @@ pub fn now_nanos() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-fn read_pending(pending: &Path) -> Vec<Pending> {
-    fs::read_to_string(pending)
-        .map(|t| t.lines().filter_map(Pending::parse).collect())
-        .unwrap_or_default()
+/// The whole entries of the pending file. An entry that a hook did not
+/// write whole is dropped: that hook failed, so Git refused its push.
+fn read_pending(pending: &Path) -> Result<Vec<Pending>> {
+    let text = read_text(pending).with_context(|| format!("read {}", pending.display()))?;
+    Ok(whole_lines(&text)
+        .filter_map(|(_, l)| Pending::parse(l))
+        .collect())
 }
 
 /// Write the pending file. The caller holds the log lock, so the temp
@@ -633,13 +726,13 @@ pub fn add_pending(
             .text()
         })
         .collect();
-    let mut p = OpenOptions::new()
+    let p = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(pending)
         .with_context(|| format!("open {}", pending.display()))?;
-    p.write_all(text.as_bytes())
-        .with_context(|| format!("write {}", pending.display()))?;
+    append_whole(&p, &text).with_context(|| format!("write {}", pending.display()))?;
     drop(f);
     Ok(())
 }
@@ -689,7 +782,7 @@ pub fn confirm(
         return Ok(Confirmed::default());
     }
     let f = lock(log, wait)?;
-    let entries = read_pending(pending);
+    let entries = read_pending(pending)?;
     if entries.is_empty() {
         return Ok(Confirmed::default());
     }
@@ -721,13 +814,11 @@ pub fn confirm(
     if !take.is_empty() {
         // The log lock is held on another open file, so read it without
         // the shared lock of `read`.
-        let text = match fs::read_to_string(log) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("read {}", log.display())),
-        };
-        let mut seen: BTreeSet<String> = text
-            .lines()
+        let text = read_text(log).with_context(|| format!("read {}", log.display()))?;
+        // Only whole lines: a torn copy is no record, so its pending
+        // entry lands again.
+        let mut seen: BTreeSet<String> = whole_lines(&text)
+            .map(|(_, l)| l)
             .filter(|l| l.starts_with("error\t"))
             .map(record_key)
             .collect();
@@ -753,6 +844,7 @@ pub fn confirm(
 /// For `layer notify health`.
 pub fn stale_pending(pending: &Path, now: u64) -> (usize, u64) {
     let old: Vec<u64> = read_pending(pending)
+        .unwrap_or_default()
         .iter()
         .map(Pending::secs)
         .filter(|s| now.saturating_sub(*s) >= PENDING_GRACE)
@@ -768,7 +860,11 @@ pub fn cap_layers(state: &Path) -> Vec<(String, usize, usize, usize)> {
     for ((_, slot), w) in &st.map {
         if let Slot::Layer(l) = slot {
             let e = out.entry(l.clone()).or_default();
-            *e = (e.0 + 1, e.1 + w.written, e.2 + w.dropped);
+            *e = (
+                e.0 + 1,
+                e.1.saturating_add(w.written),
+                e.2.saturating_add(w.dropped),
+            );
         }
     }
     out.into_iter().map(|(l, (p, w, d))| (l, p, w, d)).collect()
@@ -979,7 +1075,8 @@ mod tests {
             "junk".into(),
             r("a").line(),
         ]
-        .join("\n");
+        .join("\n")
+            + "\n";
         let entries = parse(&text);
         let ids = |all| {
             records(&entries, all)
@@ -1013,7 +1110,8 @@ mod tests {
             // Too few fields: no entry.
             "refused\tt\tref\tc\tE10\tvault\tp\t@o".into(),
         ]
-        .join("\n");
+        .join("\n")
+            + "\n";
         assert!(text.starts_with("refused\tt\trefs/heads/main\tc\tE11\tcore\t"));
         let entries = parse(&text);
         let got: Vec<_> = listed(&entries, true)
@@ -1288,7 +1386,7 @@ mod tests {
         // Nothing landed: no change.
         let c = confirm(&log, &pend, &[], 110, &never, Some(w)).unwrap();
         assert_eq!(c, Confirmed::default());
-        assert_eq!(read_pending(&pend).len(), 1);
+        assert_eq!(read_pending(&pend).unwrap().len(), 1);
         assert_eq!(stale_pending(&pend, 110), (0, 0));
         assert_eq!(stale_pending(&pend, 102 + PENDING_GRACE), (1, 102));
 
@@ -1300,13 +1398,13 @@ mod tests {
             confirm(&log, &pend, &[], t, &off, Some(w)).unwrap(),
             Confirmed::default()
         );
-        assert_eq!(read_pending(&pend).len(), 1);
+        assert_eq!(read_pending(&pend).unwrap().len(), 1);
         let t = 102 + PENDING_MAX_AGE;
         assert_eq!(
             confirm(&log, &pend, &[], t, &off, Some(w)).unwrap(),
             Confirmed::default()
         );
-        assert_eq!(read_pending(&pend).len(), 0);
+        assert_eq!(read_pending(&pend).unwrap().len(), 0);
         assert_eq!(read(&log).unwrap().lines().count(), 1);
     }
 
@@ -1335,7 +1433,7 @@ mod tests {
         assert_eq!((c.late, c.dupes), (2, 1));
         // One Git call per ref update.
         assert_eq!(calls.borrow().len(), 2);
-        assert_eq!(read_pending(&pend).len(), 0);
+        assert_eq!(read_pending(&pend).unwrap().len(), 0);
         assert_eq!(read(&log).unwrap().lines().count(), 3);
     }
 
@@ -1365,13 +1463,13 @@ mod tests {
         for w in writers {
             w.join().unwrap();
         }
-        let e = read_pending(&pend);
+        let e = read_pending(&pend).unwrap();
         assert_eq!(e.len(), threads * each);
         let landed: Vec<Landed> = e.iter().map(|p| p.key.clone()).collect();
         let off = |_: &str, _: &str| false;
         let c = confirm(&log, &pend, &landed, now_secs(), &off, None).unwrap();
         assert_eq!(c.lines.len(), threads * each);
-        assert_eq!(read_pending(&pend).len(), 0);
+        assert_eq!(read_pending(&pend).unwrap().len(), 0);
     }
 
     #[test]

@@ -39,14 +39,21 @@ impl LayerIndex {
         Ok(Self { tree, files })
     }
 
-    /// The index in the file at `path`. None: no file, or not an index.
+    /// The index in the file at `path`. None: no file, or not an index as
+    /// `write` makes it (the caller then walks the tree). A cut or bad
+    /// file is not an index: the incremental update keeps its entries
+    /// across tree changes.
     pub fn read(path: &Path) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;
-        let mut lines = text.lines();
+        let body = text.strip_suffix('\n')?;
+        let mut lines = body.split('\n');
         let tree = lines.next()?.strip_prefix("tree ")?.to_string();
         let mut files = BTreeMap::new();
         for l in lines {
             let (value, p) = l.split_once(' ')?;
+            if layer_file_id(p).is_none() || p.contains('\r') {
+                return None;
+            }
             files.insert(p.to_string(), value.to_string());
         }
         Some(Self { tree, files })
