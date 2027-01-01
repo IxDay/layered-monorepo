@@ -53,7 +53,7 @@ def layer-entries [id: string, toml: string, n: int, kind: string] {
 }
 
 # Generate the bare monorepo `mono` (one commit).
-def generate [mono: path, repos: int, files: int] {
+export def generate [mono: path, repos: int, files: int] {
   let crate_repos = 0..<$repos | where {|i| $i mod 3 == 0 } | length
   let layers = 1 + $repos + 2 * $crate_repos
   let per = $files // $layers

@@ -77,6 +77,11 @@ description = "Tree clone timings on a generated 1M-file tree of layers (docs/sc
 depends = ["release"]
 run = "nu scripts/tree-scale.nu"
 
+[tasks.tree-history]
+description = "Tree clone size and times against history depth on the 1M-file tree (docs/scale.md, Tree clone and history depth): [--steps 0,1000,...] [--tree0] [--jj <jj-layer bin>] [--out FILE] [--resume] [--keep]"
+depends = ["release"]
+run = "nu scripts/tree-history.nu"
+
 [tasks.josh-scale]
 description = "Josh timings: <repo> <layer> [extra commits] (docs/josh.md §5)"
 depends = ["release"]

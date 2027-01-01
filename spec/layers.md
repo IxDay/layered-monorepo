@@ -421,10 +421,18 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
    1M files in one commit, `docs/scale.md`). The sparse index holds one
    entry per checked-out file and per directory outside the cone, not
    one per file of the repo. Tree data grows with
-   history, so a repo of Google size (billions of files, millions of
-   commits) does not fit. For that size, jj-server is the planned store,
-   and plain Git users use per-layer Josh clones (PLAN.md §5, question
-   14).
+   history. Measured at 1M files and up to 100k synthetic commits
+   (`docs/scale.md`, "Tree clone and history depth"): the clone grows by
+   3.1 KB per commit (2.1 KB of trees, 23 new trees per commit), so
+   `.git` = 33.8 MB + 3.08 KB × N. That is about 3.1 GB at 1M commits
+   and 31 GB at 10M. Enter, `git status`, `git log` and the fetch and
+   merge of one commit do not depend on history (0.01-0.4 s at 100k).
+   Only the first clone grows (26 s at 100k over file://). The clone
+   passes 5 GB at about 0.5-1.6M commits, by the number of directories
+   that a commit touches. Past that point, and at Google size (billions
+   of files, millions of commits), a server-side store is necessary:
+   jj-server is the planned store, and plain Git users use per-layer
+   Josh clones (PLAN.md §5, question 14).
 
 ## 8. Server enforcement (PROPOSED ADDITION, Phase 2b)
 
