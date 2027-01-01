@@ -684,6 +684,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     cmd,
                 },
         } => {
+            notify::close_inherited_fds();
             notify::run_hook(&cmd, &git.git_path(notify::ERR)?, records, timeout);
             Ok(ExitCode::SUCCESS)
         }

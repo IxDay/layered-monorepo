@@ -774,6 +774,34 @@ pub fn cap_layers(state: &Path) -> Vec<(String, usize, usize, usize)> {
     out.into_iter().map(|(l, (p, w, d))| (l, p, w, d)).collect()
 }
 
+/// Close each inherited file descriptor above 2. Only for the helper
+/// process of the notify hook (`layer notify run-hook`), at its start.
+/// Git can give a hook extra descriptors without close-on-exec, for
+/// example a copy of the pipe that receive-pack reads the hook output
+/// from, until every copy is closed. A helper (or a process of the hook)
+/// that kept one would make the push wait for it.
+pub fn close_inherited_fds() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // Collect first: the directory handle is closed when the list is done.
+    let fds: Vec<i32> = match fs::read_dir("/dev/fd") {
+        Ok(d) => d
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|fd| *fd > 2)
+            .collect(),
+        Err(_) => return,
+    };
+    for fd in fds {
+        // Skip a descriptor that is not open (the directory handle).
+        if fs::metadata(format!("/dev/fd/{fd}")).is_err() {
+            continue;
+        }
+        // SAFETY: called at the start of the helper, before it opens any
+        // file or starts a thread, so no Rust object owns these
+        // descriptors; each is open (checked just above).
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+}
+
 /// The prefix of the notify hook failures in the error file.
 pub const HOOK_FAILED: &str = "notifyHook: ";
 
@@ -781,10 +809,14 @@ pub const HOOK_FAILED: &str = "notifyHook: ";
 /// records) and its output to /dev/null: its text can name a hidden
 /// layer. A failure (exit status, signal, timeout after `timeout` seconds,
 /// 0: none) goes to `err` with `HOOK_FAILED` first. For the helper
-/// process that `spawn` starts.
+/// process that `spawn` starts. The command runs in its own process
+/// group, and a timeout kills the whole group: a child that the shell
+/// forked must not live on.
 pub fn run_hook(cmd: &str, err: &Path, records: usize, timeout: u64) {
+    use std::os::unix::process::CommandExt;
     let child = std::process::Command::new("sh")
         .args(["-c", cmd])
+        .process_group(0)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
@@ -798,6 +830,12 @@ pub fn run_hook(cmd: &str, err: &Path, records: usize, timeout: u64) {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if end.is_some_and(|e| Instant::now() >= e) => {
+                let group = format!("-{}", child.id());
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", "--", group.as_str()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
                 let _ = child.kill();
                 let _ = child.wait();
                 return note(
