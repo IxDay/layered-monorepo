@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::durable::replace;
 use crate::git::Git;
-use crate::layer_index::{LayerIndex, write_atomic};
+use crate::layer_index::LayerIndex;
 use crate::model::{
     Blobs, Cone, LAYER_FILE, LayerToml, Oid, ROOT, cone_for, containing_layer, layer_candidates,
     layer_file_id, prefix, writable_from,
@@ -93,7 +94,7 @@ impl State {
     }
 
     fn write(&self, git: &Git) -> Result<()> {
-        write_atomic(&git.git_path(STATE)?, self.text().as_bytes())
+        replace(&git.git_path(STATE)?, self.text().as_bytes())
     }
 }
 
@@ -366,14 +367,14 @@ impl Tree {
             return Ok(());
         }
         fs::create_dir_all(path.parent().unwrap())?;
-        write_atomic(&path, text.as_bytes())?;
+        replace(&path, text.as_bytes())?;
         // Its messages go to the terminal: for example a file in the way
         // that Git keeps.
         let args = ["sparse-checkout", "reapply"].map(String::from);
         let code = self.git.run_inherit(&args)?;
         if code != 0 {
             match old {
-                Some(old) => write_atomic(&path, old.as_bytes())?,
+                Some(old) => replace(&path, old.as_bytes())?,
                 None => fs::remove_file(&path)?,
             }
             bail!("git sparse-checkout reapply failed (exit {code})");

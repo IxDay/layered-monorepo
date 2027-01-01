@@ -637,6 +637,16 @@ A server that receives a push of ref R from old tip O to new tip N:
       sweep, with a line in `layer-notify.err`. The log is written before
       the pending file, so a crash leaves a pending record, never a lost
       one.
+    - Each write survives a power loss before it counts. An append to
+      the log or to the pending file is synced (fdatasync; `F_FULLFSYNC`
+      on macOS) before the writer releases the lock, and the first
+      create of either file also syncs the Git directory. The rewrite of
+      the pending file writes a temp file, syncs it, renames it and then
+      syncs the Git directory, still under the lock: the next pre-receive
+      hook appends to the new file, and a lost rename would lose that
+      append. A failed sync fails the step, so confirm keeps the pending
+      records. Git's own ref update is as durable as Git's `core.fsync`
+      setting makes it.
     - A line that a writer did not finish (a crash in a write) is no
       record, in the log and in the pending file. The next write first
       ends that line with a DEL character, so the line keeps its ID but
@@ -779,7 +789,11 @@ A server that receives a push of ref R from old tip O to new tip N:
     - The cap state is the file `layer-notify.cap` in the Git directory
       (Git does not serve it). The step reads and writes it under the
       lock of the log, and writes it after the log. A missing or bad
-      state restarts the cap. The state keeps at most 2000 entries; past
+      state restarts the cap. The log append is synced before the lock
+      goes, as in rule 10. The state is not synced: a crash can restart
+      the cap, which logs more records, never fewer, and a sync would
+      hold the lock longer during a storm of refused pushes. The state
+      keeps at most 2000 entries; past
       that, a record with a new text is a drop. A clock that goes back
       ends the window. A bad setting gives the default and a line in
       `layer-notify.err`.

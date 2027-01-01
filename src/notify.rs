@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::durable;
+
 /// The log file, in the Git directory.
 pub const LOG: &str = "layer-notify.log";
 /// Errors of the notify step, in the Git directory. Never shown to the
@@ -264,25 +266,24 @@ pub fn append_within(log: &Path, lines: &[String], wait: Option<Duration>) -> Re
         return Ok(());
     }
     let f = lock(log, wait)?;
-    write_lines(&f, lines)
+    write_lines(&f, log, lines)
 }
 
-/// Borrows `f`: the caller keeps the lock, for example until it has
-/// written the cap state.
-fn write_lines(mut f: &File, lines: &[String]) -> Result<()> {
+/// Borrows `f` (the log at `log`): the caller keeps the lock, for example
+/// until it has written the cap state.
+fn write_lines(f: &File, log: &Path, lines: &[String]) -> Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    append_whole(f, &text)?;
-    f.flush()?;
-    Ok(())
+    append_whole(f, log, &text)
 }
 
 /// Append `text` to a file open for read and append, under the log lock.
 /// If the file does not end with a newline (a writer stopped in a line),
-/// `END_TORN` comes first, in the same write.
-fn append_whole(mut f: &File, text: &str) -> Result<()> {
+/// `END_TORN` comes first, in the same write. Synced before the caller
+/// drops the lock: a record must survive a crash once the hook returns.
+fn append_whole(mut f: &File, path: &Path, text: &str) -> Result<()> {
     use std::os::unix::fs::FileExt;
     let len = f.metadata()?.len();
     let mut last = *b"\n";
@@ -294,17 +295,12 @@ fn append_whole(mut f: &File, text: &str) -> Result<()> {
     } else {
         f.write_all(format!("{END_TORN}{text}").as_bytes())?;
     }
-    Ok(())
+    durable::sync_data(f, path)
 }
 
 /// Open the log for append and take its exclusive lock.
 fn lock(log: &Path, wait: Option<Duration>) -> Result<File> {
-    let f = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(log)
-        .with_context(|| format!("open {}", log.display()))?;
+    let f = durable::open_append(log)?;
     match wait {
         None => f.lock()?,
         Some(wait) => {
@@ -506,7 +502,7 @@ pub fn append_refused(
     }
     let f = lock(log, Some(wait))?;
     if cap.window == 0 {
-        return write_lines(&f, lines);
+        return write_lines(&f, log, lines);
     }
     let mut st = read_state(state);
     let mut out = st.flush(now, cap);
@@ -567,7 +563,7 @@ pub fn append_refused(
         });
         out.push(line.clone());
     }
-    write_lines(&f, &out)?;
+    write_lines(&f, log, &out)?;
     write_state(state, &st)?;
     // The state is part of the locked step: another push reads it.
     drop(f);
@@ -587,7 +583,7 @@ pub fn flush_cap(log: &Path, state: &Path, cap: &Cap, now: u64) -> Result<()> {
     if out.is_empty() {
         return Ok(());
     }
-    write_lines(&f, &out)?;
+    write_lines(&f, log, &out)?;
     write_state(state, &st)?;
     drop(f);
     Ok(())
@@ -601,7 +597,9 @@ fn read_state(state: &Path) -> CapState {
 }
 
 /// Write the cap state. The caller holds the log lock, so the temp name
-/// is fixed.
+/// is fixed. No sync: a crash can reset the cap (`read_state`), which
+/// logs more records, never fewer, and a sync would hold the lock longer
+/// in a storm of refused pushes.
 fn write_state(state: &Path, st: &CapState) -> Result<()> {
     let tmp = state.with_extension("cap.tmp");
     fs::write(&tmp, st.text()).with_context(|| format!("write {}", tmp.display()))?;
@@ -689,14 +687,12 @@ fn read_pending(pending: &Path) -> Result<Vec<Pending>> {
         .collect())
 }
 
-/// Write the pending file. The caller holds the log lock, so the temp
-/// name is fixed.
+/// Write the pending file, with a sync of its directory before the
+/// caller drops the lock: the next pre-receive hook appends to the new
+/// file, and a lost rename would lose that append.
 fn write_pending(pending: &Path, entries: &[Pending]) -> Result<()> {
-    let tmp = pending.with_extension("pending.tmp");
     let text: String = entries.iter().map(Pending::text).collect();
-    fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, pending).with_context(|| format!("rename to {}", pending.display()))?;
-    Ok(())
+    durable::write_atomic(pending, text.as_bytes())
 }
 
 /// Rule 10, pre-receive: keep the records of an accepted push as pending,
@@ -726,13 +722,8 @@ pub fn add_pending(
             .text()
         })
         .collect();
-    let p = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(pending)
-        .with_context(|| format!("open {}", pending.display()))?;
-    append_whole(&p, &text).with_context(|| format!("write {}", pending.display()))?;
+    let p = durable::open_append(pending)?;
+    append_whole(&p, pending, &text).with_context(|| format!("write {}", pending.display()))?;
     drop(f);
     Ok(())
 }
@@ -832,7 +823,7 @@ pub fn confirm(
         }
         out.late = late;
     }
-    write_lines(&f, &out.lines)?;
+    write_lines(&f, log, &out.lines)?;
     if keep.len() != entries.len() {
         write_pending(pending, &keep)?;
     }
@@ -1435,6 +1426,51 @@ mod tests {
         assert_eq!(calls.borrow().len(), 2);
         assert_eq!(read_pending(&pend).unwrap().len(), 0);
         assert_eq!(read(&log).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn records_are_synced_before_the_lock_goes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (log, pend) = (dir.join("log"), dir.join("pending"));
+        let main = key("refs/heads/main", "n");
+        let rec = |c: &str| [(main.clone(), error_line(c, "a"))];
+        durable::take_synced();
+        // New log and pending file: their directory entries, then the data.
+        add_pending(&log, &pend, 1, &rec("c1")).unwrap();
+        assert_eq!(
+            durable::take_synced(),
+            [dir.clone(), dir.clone(), pend.clone()]
+        );
+        add_pending(&log, &pend, 2, &rec("c2")).unwrap();
+        assert_eq!(durable::take_synced(), std::slice::from_ref(&pend));
+        // Confirm: the log first, then the new pending file and its
+        // directory (the next pre-receive appends to the new file).
+        let off = |_: &str, _: &str| false;
+        let c = confirm(&log, &pend, std::slice::from_ref(&main), 2, &off, None).unwrap();
+        assert_eq!(c.lines.len(), 2);
+        let synced = durable::take_synced();
+        assert_eq!(synced.len(), 3, "{synced:?}");
+        assert_eq!(synced[0], log);
+        assert!(
+            synced[1].to_string_lossy().contains("pending.tmp"),
+            "{synced:?}"
+        );
+        assert_eq!(synced[2], dir);
+        // Refused records: the log only; the cap state has no sync.
+        let state = dir.join("cap");
+        let lines = [refused("c", "vault", "p")];
+        append_refused(
+            &log,
+            &state,
+            &lines,
+            &cap(60, 5),
+            10,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(durable::take_synced(), std::slice::from_ref(&log));
+        assert!(state.exists());
     }
 
     #[test]

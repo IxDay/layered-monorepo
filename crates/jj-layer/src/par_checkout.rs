@@ -518,9 +518,8 @@ pub(crate) async fn first_check_out(
         s.mtime_millis_since_epoch = *mtime;
         s.size = *size;
     }
-    let tmp = dir.join("tree_state.tmp");
-    fs::write(&tmp, state.encode_to_vec())?;
-    fs::rename(&tmp, dir.join("tree_state"))?;
+    // Synced: `finish` renames it into the state directory.
+    layer::durable::replace(&dir.join("tree_state"), &state.encode_to_vec())?;
     let mut tree_state = TreeState::load(store.clone(), wc.clone(), dir.clone(), settings)?;
 
     // The state lists each file with its stat, and the tree is the view.

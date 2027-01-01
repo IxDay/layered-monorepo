@@ -1,3 +1,4 @@
+pub mod durable;
 pub mod explicit;
 pub mod git;
 pub mod layer_index;
