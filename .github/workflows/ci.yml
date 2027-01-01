@@ -134,11 +134,10 @@ jobs:
       - run: nu scripts/forge-users.nu
       # A new login, so that the new groups apply; umask 007; `mise x` puts
       # the real tool paths first (the side users cannot use mise shims).
+      # sudo keeps no env (sudo-rs has no -E): env passes what the step needs.
       - name: e2e group F as two OS users
         timeout-minutes: 20
-        env:
-          MISE_EXEC_AUTO_INSTALL: "false"
-        run: sudo -n -E -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" sh -c 'umask 007 && exec mise x nushell cargo:https://github.com/josh-project/josh.git -- nu scripts/audience-mirror-e2e.nu --only F'
+        run: sudo -n -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" MISE_EXEC_AUTO_INSTALL=false sh -c 'umask 007 && exec mise x nushell cargo:https://github.com/josh-project/josh.git -- nu scripts/audience-mirror-e2e.nu --only F'
       - if: failure()
         name: Forge logs
         run: sudo -n tail -n 80 .work.noindex/audience-mirror-e2e/forge/serve.log .work.noindex/audience-mirror-e2e/forge/fj/web.log .work.noindex/audience-mirror-e2e/forge/fj/log/forgejo.log || true

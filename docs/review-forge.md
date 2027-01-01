@@ -53,7 +53,7 @@ an installed binary again before each use. Two OS users replace
 cargo build --release --locked --bin layer --example git-http
 nu scripts/review-forge.nu build
 nu scripts/forge-users.nu                 # sudo: users lmforge, lmsvc; group lmspool
-sudo -E -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" sh -c \
+sudo -u "$(id -un)" env "PATH=$PATH" "HOME=$HOME" MISE_EXEC_AUTO_INSTALL=false sh -c \
   'umask 007 && exec mise x nushell cargo:https://github.com/josh-project/josh.git -- nu scripts/audience-mirror-e2e.nu --only F'
 ```
 
@@ -315,8 +315,12 @@ Reviewer facts checked (fifth round, D23):
   harness and the service both write, gets `core.sharedRepository =
   group`.
 - C1, C2, F2: `sudo` resets `PATH`, and glibc drops `TMPDIR` before a
-  setuid program. Taken: the wrapper passes `PATH`, `HOME` (the caller's,
-  so FE1 keeps its hostile `HOME`) and `TMPDIR` through `env`.
+  setuid program. CI showed more: the runner's sudo (sudo-rs) ignores
+  `-E`, so the first run passed FE1 with no hostile env in the service.
+  Taken: the wrapper passes every string variable of the caller through
+  `env -i` (so FE1 keeps its hostile `HOME`, FI1 its probe variable).
+  The upstream post-receive goes through the same wrapper (the `fg-as`
+  subcommand of the e2e).
 - C1, C2, F2: `kill` of a process of another user fails. Taken: `fg-stop`
   kills a Forgejo that its `sudo` left through `sudo kill`.
 - C1: the work directories were 0770 under umask 007. Taken: `o+x` on

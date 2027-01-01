@@ -2148,12 +2148,13 @@ def fg-linux [] { $nu.os-info.name == linux }
 # lets this process write the forge repo. This process's safe.directory
 # entry (fg-safe) stays here.
 def --wrapped fg-as [user: string, ...cmd] {
+  let input = $in
   let mask = if $user == $FG_SVC { "027" } else { "007" }
   let n = $env.GIT_CONFIG_COUNT? | default "0" | into int
   let mine = $n > 0 and ($env | get -o $"GIT_CONFIG_KEY_($n - 1)") == "safe.directory"
   let e = $env | merge (if $mine { {GIT_CONFIG_COUNT: ($n - 1 | into string)} } else { {} })
   let vars = $e | transpose k v | where {|r| $r.k != PATH and ($r.v | describe) == string } | each {|r| $"($r.k)=($r.v)" }
-  ^sudo -n -u $user -- /usr/bin/env -i $"PATH=($env.PATH | str join (char esep))" ...$vars /bin/sh -c $"umask ($mask); exec \"$@\"" sh ...$cmd
+  $input | ^sudo -n -u $user -- /usr/bin/env -i $"PATH=($env.PATH | str join (char esep))" ...$vars /bin/sh -c $"umask ($mask); exec \"$@\"" sh ...$cmd
 }
 
 # The upstream post-receive (a shell hook) reaches lmsvc through this.
