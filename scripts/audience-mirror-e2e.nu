@@ -4,8 +4,8 @@
 # killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
 # (GC1), a public push that breaks only a hidden layer (N1), review
 # topics with approvals, merges, policy, topic CI and gc (RV1-RV18, RV9b,
-# docs/secret-layers.md §10), revocation (A1-A5) and a throughput run
-# (T1, `--bench`). Group F (opt-in, `--only F`): the forge mode with
+# docs/secret-layers.md §10), revocation (A1-A5), the operator's `health`
+# (H1-H7, last) and a throughput run (T1, `--bench`). Group F (opt-in, `--only F`): the forge mode with
 # Forgejo (FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1,
 # docs/review-forge.md). Tools:
 # `mise install` (josh-filter), `cargo build --release` (layer, example
@@ -104,7 +104,7 @@ def main [
   --port: int = 8901 # git-http port for the mirrors
   --bin: path # Directory with layer and examples/git-http. Default: target/release
   --loop: int = 30 # Pushes in the loop case
-  --only: string # Case groups to run, comma separated: G,L,C,K,B,GC,N,R,A,F (default: all but F)
+  --only: string # Case groups to run, comma separated: G,L,C,K,B,GC,N,R,A,H,F (default: all but F)
   --forgejo: path # Forgejo binary for group F. Default: .work.noindex/forge/bin/forgejo
   --forge-port: int = 3939 # Forgejo HTTP port for group F (127.0.0.1)
   --bench: int = 0 # T1: pushes to two branches in parallel (0: skip)
@@ -167,7 +167,7 @@ def main [
   let base = $"127.0.0.1:($port)"
   let res = try {
     wait-for $"http://bob:x@($base)/vault.git"
-    let groups = if $only == null { [G L C K B GC N R A] } else { $only | split row "," | str trim }
+    let groups = if $only == null { [G L C K B GC N R A H] } else { $only | split row "," | str trim }
     let res = cases $work $base $mono $state $pub $vlt $loop $groups $bench
     let fj = $forgejo | default ($root | path join .work.noindex forge bin forgejo) | path expand
     if F in $groups { $res | append (forge-cases $work $root $fj $forge_port) } else { $res }
@@ -214,6 +214,7 @@ def cases [work: path, base: string, mono: path, state: path, pub: path, vlt: pa
   if N in $groups { $results = $results | append (notify-case $mono $state $pub $vlt $cc $rd) }
   if R in $groups { $results = $results | append (review-cases $work $base $mono $state $pub $vlt $clone $cc $rd) }
   if A in $groups { $results = $results | append (final-cases $work $base $mono $state $pub $vlt $clone $cc $rd ("R" in $groups)) }
+  if H in $groups { $results = $results | append (health-cases $work $base $mono $state $pub $vlt $clone) }
   $results
 }
 
@@ -1478,6 +1479,188 @@ def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
   }
   let ok = $k4 | all { $in }
   $results = $results | append {id: "K4 live holder timeout", result: (verdict $ok)}
+  $results
+}
+
+# Run `health` twice (table, then --nuon) with `args`. Returns the exit
+# codes, the output and the NUON record.
+def --wrapped health [script: path, state: path, ...args] {
+  let r = ^nu $script health --state $state ...$args | complete
+  let n = ^nu $script health --state $state --nuon ...$args | complete
+  print-lines "  " ($r.stdout | str trim)
+  if ($r.stderr | str trim | is-not-empty) { print-lines "  stderr: " ($r.stderr | str trim) }
+  let rec = try { $n.stdout | from nuon } catch { {exit: -1, items: [], mirrors: []} }
+  {code: $r.exit_code, summary: ($r.stdout | lines | last), text: ($r.stdout + $n.stdout + $r.stderr), rec: $rec, same: ($rec.exit == $r.exit_code and $n.exit_code == $r.exit_code)}
+}
+
+# Items of a health record with this severity and check whose subject
+# matches `subject` (a regex).
+def items-of [h: record, severity: string, check: string, subject: string] {
+  $h.rec.items | where {|i| $i.severity == $severity and $i.check == $check and $i.subject =~ $subject }
+}
+
+# Files (name, type, size, mtime) of the state and the refs of `repos`:
+# equal before and after a read-only command.
+def snapshot [state: path, repos: list] {
+  {
+    files: (ls -a ($"($state)/**/*" | into glob) | select name type size modified | sort-by name)
+    refs: ($repos | each {|r| ^git -C $r for-each-ref '--format=%(refname) %(objectname)' | lines } | flatten)
+  }
+}
+
+# Does `text` hold a 12-digit prefix of one of `ids`?
+def leaks [text: string, ids: list] { $ids | any {|i| $text | str contains ($i | str substring 0..11) } }
+
+# H1-H7: the operator's `health` (docs/secret-layers.md §8.2 Operations):
+# read only, exit 0/1/2, one item per finding. Each case makes its own
+# leftovers and removes them. Runs last: H1 checks the state that the
+# other groups leave.
+def health-cases [work: path, base: string, mono: path, state: path, pub: path, vlt: path, clone: path] {
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let repos = [$mono ($state | path join builder.git) $pub $vlt]
+  let now = date now | format date "%s" | into int
+  let host = sys host | get hostname
+  let t4 = "refs/review/layer/platform/main/h4"
+  let t5 = "refs/review/layer/platform/main/h5"
+  mut results = []
+
+  title "H1 health after the other cases: exit 0, no action, read only, no upstream commit ID"
+  # Upstream commits and the candidates of trusted CI (never upstream if refused).
+  let ids = ^git -C $mono rev-list --all | lines | append (ci-lines $state | where {|c| ($c | get -o 6 | default merge) == merge } | each { get 4 })
+  let before = snapshot $state $repos
+  let h = health $script $state
+  let same = (snapshot $state $repos) == $before
+  let leak = leaks $h.text $ids
+  let rows_ok = ($h.rec.mirrors | is-not-empty) and ($h.rec.mirrors | all {|m| $m.status == ok and $m.behind == null })
+  print $"  exit ($h.code), nuon exit the same: ($h.same); mirror rows ok: ($rows_ok); state unchanged: ($same); upstream commit ID in the output: ($leak)"
+  let ok = $h.code == 0 and $h.same and ($h.summary =~ '^health: ok: 0 action\(s\), [0-9]+ notice\(s\), 0 error\(s\)$') and $rows_ok and $same and not $leak
+  $results = $results | append {id: "H1 healthy", result: (verdict $ok)}
+
+  title "H2 leftovers: a dead holder, a lock over the timeout, an old inflight marker, old waiters, a test hook file"
+  let dead = ^nu -c 'print $nu.pid' | str trim | into int
+  let mine = $"($nu.pid)"
+  ^ln -s $"pid=($dead);host=($host);since=($now)" (lock-path $state branch.h2)
+  ^ln -s $"pid=($mine);host=($host);since=($now - 10)" (lock-path $state mirror.h2)
+  let mark = $state | path join inflight h2
+  mkdir ($state | path join inflight)
+  {mirror: $pub, ref: refs/heads/layer/h2/main, branch: main, since: ($now - 3600)} | to nuon | save --force $mark
+  let req = $state | path join refresh-req branch.h2
+  mkdir $req
+  touch ($req | path join $"($dead)-1") ($req | path join $"($mine)-2")
+  ^touch -t 202001010000 ($req | path join $"($dead)-1") ($req | path join $"($mine)-2")
+  touch ($state | path join test-no-recheck)
+  let before = snapshot $state $repos
+  let h = with-env {AUDIENCE_MIRROR_LOCK_TIMEOUT: "5"} { health $script $state }
+  let same = (snapshot $state $repos) == $before
+  let found = {
+    dead_lock: (items-of $h notice lock '^branch\.h2$' | any {|i| $i.detail =~ $"pid ($dead) does not run" })
+    old_lock: (items-of $h action lock '^mirror\.h2$' | is-not-empty)
+    inflight: (items-of $h notice inflight 'h2/main' | is-not-empty)
+    dead_waiter: (items-of $h notice request '^branch\.h2$' | any {|i| $i.detail =~ $"pid ($dead)" })
+    live_waiter: (items-of $h action request '^branch\.h2$' | any {|i| $i.detail =~ $"pid ($mine)" })
+    test_file: (items-of $h action test '^test-no-recheck$' | is-not-empty)
+  }
+  print $"  exit ($h.code); found: ($found | to nuon); state unchanged \(old marker kept\): ($same and ($mark | path exists))"
+  rm -f (lock-path $state branch.h2) (lock-path $state mirror.h2) $mark ($state | path join test-no-recheck) ($req | path join $"($dead)-1") ($req | path join $"($mine)-2")
+  rm -r $req
+  let ok = $h.code == 1 and $h.same and ($h.summary =~ '^health: action: 3 action\(s\)') and ($found | values | all { $in }) and $same and ($mark | path exists | not $in)
+  $results = $results | append {id: "H2 stale state", result: (verdict $ok)}
+
+  title "H3 the upstream moves without its hook: the mirrors lag until a refresh"
+  let old = git-out -C $mono rev-parse main
+  let new = git-out -C $mono commit-tree 'main^{tree}' -p main -m "h3: lag"
+  ^git -C $mono update-ref refs/heads/main $new $old
+  let h0 = health $script $state --max-lag 0
+  let lagging = ["public" "vault"] | all {|a| items-of $h0 action refresh $"^($a) main$" | any {|i| $i.detail =~ 'behind 1 commit' } }
+  let rows = $h0.rec.mirrors | where branch == main
+  let hd = health $script $state
+  let r = ^nu $script refresh --state $state | complete
+  let h1 = health $script $state
+  let caught_up = $h1.rec.mirrors | where branch == main | all {|m| $m.status == ok }
+  print $"  --max-lag 0: exit ($h0.code), both mirrors 1 commit behind: ($lagging and ($rows | all {|m| $m.behind == 1 }))); default max lag: exit ($hd.code); refresh: exit ($r.exit_code); then exit ($h1.code), caught up: ($caught_up)"
+  let ok = $h0.code == 1 and $h0.same and $lagging and ($rows | all {|m| $m.behind == 1 and $m.status == behind }) and $hd.code == 0 and (items-of $hd notice refresh 'main$' | is-not-empty) and $r.exit_code == 0 and $h1.code == 0 and $caught_up
+  $results = $results | append {id: "H3 lag", result: (verdict $ok)}
+
+  title "H4 an approval at an older commit (a post-receive that did not finish): a notice"
+  cd $clone
+  ^git switch -q layer/platform/main
+  ^git fetch -q origin
+  ^git reset -q --hard origin/layer/platform/main
+  write platform/h4.txt 'h4'
+  let p = push $t4 "platform: h4"
+  let lt = git-out -C $pub rev-parse layer/platform/main
+  ^git -C $pub update-ref (approval-ref $t4 dave) $lt
+  let h = health $script $state
+  let stale = items-of $h notice review $"public ($t4)$" | any {|i| $i.detail =~ 'older commit: dave' }
+  print $"  topic push: exit ($p.exit_code); health exit ($h.code); stale approval shown: ($stale)"
+  let ok = $p.exit_code == 0 and $h.code == 0 and $stale
+  $results = $results | append {id: "H4 stale approval", result: (verdict $ok)}
+
+  title "H5 a topic whose audience CI fails: a notice, no upstream commit ID"
+  ^git reset -q --hard origin/layer/platform/main
+  write core/LICENSE 'license by alice h5'
+  let p = push --no-verify $t5 "platform: h5 edit sealed"
+  let c = topic-ci $state $t5 (git-out rev-parse HEAD)
+  ^git reset -q --hard origin/layer/platform/main
+  let ids = ^git -C $mono rev-list --all | lines | append (ci-lines $state | where {|c| ($c | get -o 6 | default merge) == merge } | each { get 4 })
+  let h = health $script $state
+  let shown = items-of $h notice ci $"public ($t5)$" | any {|i| $i.detail =~ '^topic CI fail' }
+  let leak = leaks $h.text $ids
+  print $"  topic push: exit ($p.exit_code); CI: ($c.result); health exit ($h.code); failure shown: ($shown); upstream commit ID in the output: ($leak)"
+  let ok = $p.exit_code == 0 and ($c.result starts-with fail) and $h.code == 0 and $shown and not $leak
+  $results = $results | append {id: "H5 CI failure", result: (verdict $ok)}
+
+  title "H6 review refs of a gone layer ref and topics that review gc should have deleted: actions until gc and review gc run"
+  ^git -C $pub update-ref refs/review/layer/h6/main/gone $lt
+  age-topic $state $t4
+  age-topic $state $t5
+  let h = health $script $state --gc-days 7
+  let gone = items-of $h action review 'refs/review/layer/h6/main/gone$' | is-not-empty
+  let due = items-of $h action review-gc '^public$' | any {|i| $i.detail =~ 'would delete 3 topic' }
+  let g = ^nu $script gc --state $state | complete
+  let hg = health $script $state --gc-days 7
+  let after_gc = (items-of $hg action review 'h6' | is-empty) and (items-of $hg action review-gc '^public$' | is-not-empty)
+  let rg = ^nu $script review gc --state $state --older-than 7 --audience public | complete
+  let hr = health $script $state --gc-days 7
+  print $"  exit ($h.code); gone layer ref shown: ($gone); review gc due: ($due); after gc: exit ($hg.code), only review gc due: ($after_gc); after review gc: exit ($hr.code)"
+  let ok = $h.code == 1 and $gone and $due and $g.exit_code == 0 and $hg.code == 1 and $after_gc and $rg.exit_code == 0 and $hr.code == 0 and (review-refs $pub | is-empty)
+  $results = $results | append {id: "H6 revoked review ref, gc due", result: (verdict $ok)}
+
+  title "H7 forge spool: no heartbeat, a dead serve, an old request, a symlink and a FIFO; a refused merge"
+  let sp = $work | path join h7-spool
+  for d in [req work res] { mkdir ($sp | path join $d) }
+  touch ($sp | path join heartbeat)
+  ^touch -t 202001010000 ($sp | path join heartbeat)
+  ^ln -s $"pid=($dead);host=($host);since=($now)" ($sp | path join serve.lock)
+  touch ($sp | path join req a.nuon)
+  ^touch -t 202001010000 ($sp | path join req a.nuon)
+  ^ln -s ($state | path join config.nuon) ($sp | path join req b.nuon)
+  ^mkfifo ($sp | path join work c.nuon)
+  let log = $state | path join review forge.tsv
+  let kept = if ($log | path exists) { open --raw $log } else { null }
+  mkdir ($log | path dirname)
+  $"(date now | date to-timezone UTC | format date '%Y-%m-%dT%H:%M:%SZ')\tpublic\t7\talice\talice\t\t($lt)\trefused\n" | save --append $log
+  let spool_before = ls -a ($"($sp)/**/*" | into glob) | select name type size modified | sort-by name
+  let t0 = date now
+  let h = health $script $state --spool $sp
+  let secs = ((date now) - $t0) / 1sec
+  let spool_same = (ls -a ($"($sp)/**/*" | into glob) | select name type size modified | sort-by name) == $spool_before
+  let found = {
+    heartbeat: (items-of $h action forge '^heartbeat$' | is-not-empty)
+    serve: (items-of $h action forge '^serve\.lock$' | is-not-empty)
+    old_req: (items-of $h action forge '^req/a\.nuon$' | is-not-empty)
+    symlink: (items-of $h action forge '^req/b\.nuon$' | any {|i| $i.detail =~ symlink })
+    fifo: (items-of $h action forge '^work/c\.nuon$' | any {|i| $i.detail =~ pipe })
+    refused: (items-of $h notice forge '^public pull 7$' | is-not-empty)
+  }
+  touch ($sp | path join heartbeat)
+  rm -f ($sp | path join serve.lock) ($sp | path join req a.nuon) ($sp | path join req b.nuon) ($sp | path join work c.nuon)
+  let hf = health $script $state --spool $sp
+  if $kept == null { rm -f $log } else { $kept | save --force $log }
+  rm -r $sp
+  print $"  exit ($h.code) in ($secs | math round --precision 1) s; found: ($found | to nuon); spool unchanged: ($spool_same); repaired: exit ($hf.code)"
+  let ok = $h.code == 1 and $h.same and ($found | values | all { $in }) and $spool_same and $secs < 60 and $hf.code == 0
+  $results = $results | append {id: "H7 forge spool", result: (verdict $ok)}
   $results
 }
 

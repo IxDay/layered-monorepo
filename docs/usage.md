@@ -575,6 +575,50 @@ nu scripts/audience-mirror.nu refresh --state state   # after each upstream push
 nu scripts/audience-mirror.nu gc --state state
 ```
 
+Check the mirrors (on the mirror host, as the mirror service user). The
+command changes nothing. It shows per audience and branch the last
+refresh and the lag behind the upstream, stale locks, inflight markers
+and refresh requests, review state (approvals at an older commit, review
+refs of a gone layer, CI failures, topics that `review gc` would
+delete), and in forge mode the spool and refused merges. The last line
+is a summary with counts only. Exit 0: ok; 1: an item needs action; 2:
+a check could not run. The output names audiences, branches, topics and
+the layers of each mirror: it is for the operator only. Rules and
+thresholds: `docs/secret-layers.md` §8.2, Operations.
+
+```sh
+nu scripts/audience-mirror.nu health --state state
+nu scripts/audience-mirror.nu health --state state --spool spool --max-lag 120 --nuon
+```
+
+A state from before `health` has no refresh records: run `refresh` once.
+Sample cron line (not installed): every 5 minutes, log the summary and
+alert on a non-zero exit (a crash also exits non-zero):
+
+```sh
+*/5 * * * * cd /srv/mirror && out=$(nu scripts/audience-mirror.nu health --state state --quiet); rc=$?; logger -t mirror-health "$out"; [ "$rc" = 0 ] || your-alert-command "$out"
+```
+
+The same as a systemd timer (not installed). The unit fails on exit 1
+or 2, so an `OnFailure=` unit or the monitoring of failed units alerts:
+
+```ini
+# /etc/systemd/system/mirror-health.service
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/mirror
+TimeoutStartSec=120
+ExecStart=/usr/local/bin/nu scripts/audience-mirror.nu health --state state
+
+# /etc/systemd/system/mirror-health.timer
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
 Review before a push-back (`docs/secret-layers.md` §10.7). A mirror
 user pushes a topic instead of the layer ref. For each layer that the
 topic changes (and the topic layer), an owner who is not the author

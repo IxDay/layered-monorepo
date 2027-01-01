@@ -751,6 +751,82 @@ push-backs left). Before the mirror gc it deletes the review refs and
 creator records of gone layer refs that a killed review push left
 (§10.7). A host runs it from a timer.
 
+**Operations (health).** `audience-mirror.nu health --state <dir>`
+reports what the operator must know to run the mirrors safely. It
+changes nothing: it takes no lock, writes no file, runs no fetch and
+calls no forge. Each finding is an item with a severity. `action` means
+that a person must act; `notice` means that the state heals itself or
+that a user must act. The last line is the summary, with counts only:
+`health: <ok|action|error>: <n> action(s), <n> notice(s), <n> error(s)`.
+Exit 0: no action (notices are allowed). Exit 1: at least one action.
+Exit 2: a check could not run. A crash of nushell itself exits 1 with no
+summary line, so a monitor must also alert when the summary is missing.
+
+To know what each mirror reflects, each refresh round now writes
+`<state>/refreshed/<branch>.nuon`: per audience, the upstream commit of
+the round and the time (`refreshed-save`). The round writes the entry
+after its push to that mirror, atomically, and only when the push set
+every planned ref (no ref skipped for an inflight marker, no lost
+lease). All entry points (`build`, `refresh`, the upstream and mirror
+post-receive, the forge handler) reach this write through
+`refresh-branch`, under `refresh.<branch>`. A deleted branch loses the
+file with its builder ref. A state from before this change has no
+records: run `refresh` once after the upgrade.
+
+| Check | Action | Notice |
+|---|---|---|
+| Refresh (per audience and branch) | Behind the upstream tip for `--max-lag` s or more (default 300); no record; the branch was deleted upstream but is still mirrored (the last two not while a round may run) | Behind for less than `--max-lag` |
+| Drift (mirrors, not a forge) | A layer ref differs from its filtered ref in the builder, and no round, push-back or inflight marker covers it | The same while a round may run |
+| Locks | Held for longer than the lock timeout (a waiter takes it over while the holder may still run) | Holder PID dead (the next waiter takes it over); held for more than 60 s; a `.takeover` guard older than 30 s |
+| Inflight markers | | Older than the inflight timeout (a push-back died) |
+| Refresh requests | Older than `--max-wait` min (default 5) and the waiting PID runs (a round does not finish) | Older, and the waiter is dead |
+| Test hook files | Any `test-*` file that changes the service (`test-no-recheck` turns off a revocation check) | |
+| Review (mirrors, not a forge) | A review ref whose layer ref is gone (it keeps revoked objects; run `gc`); `review gc --older-than <--gc-days>` would delete a topic older than twice that age (the timer does not run) | Approvals at an older commit; the last topic or merge CI run of a topic failed within `--since` hours (default 24); `review gc` would delete something |
+| Forge (with `--spool`) | No heartbeat for 60 s; the holder of `serve.lock` is dead; a request not taken for 30 s; a spool entry that is not a regular file | A request in `work/` for longer than the lock timeout; a refused merge in `forge.tsv` within `--since` hours; a forge audience and no `--spool` |
+| Hooks (mirrors, not a forge) | A mirror hook is missing or names another state; `objects/info/alternates` exists | |
+
+Lag. `behind` counts the upstream commits that the mirror lacks (at most
+10000). `lag_s` is the time since the upstream ref changed: the mtime of
+its loose ref file, which Git writes at each push (server time, not the
+committer date, which the pusher sets). This is a lower bound of the
+time the mirror has been behind. A stuck round still shows: as an old
+lock, as an old request of a live waiter, or as drift. A reftable
+upstream has no loose ref file; health then uses the time of the last
+round, and gives no action while a round may run.
+
+Secrecy. Health runs on the mirror host as the mirror service user (Git
+refuses repos of another owner). The output is for the operator only.
+It names audiences, branches, users, topics and the layer IDs in the refs
+of each mirror, and it counts upstream commits, which can be in hidden
+layers. It prints no upstream commit ID, no `merge` head of `ci.tsv` and
+no builder `refs/filtered` name. It never reads `ci-notify.tsv`,
+`filtered/` or `forge/*.token`. It opens no spool file (forge data): it
+reads only names, types and mtimes, so a symlink or a FIFO in the spool
+cannot make it read a state file or hang. Control characters in printed
+text become `?`. A failed check prints a fixed text in its item; the
+error goes to stderr. `--quiet` prints only the summary line and no
+error text, for a journal that other people read.
+
+Known gap: a round of a branch other than `main` also depends on the
+layers on `main`. If the rounds that follow a change of those layers
+fail, a release branch can keep a layer that `main` closed, and the
+record does not show it (its upstream tip did not move). The failed
+round shows as an old request or in the refresh log.
+
+Design review (2027-01-01): four reviewers, two with the repo (C1, C2)
+and two with a brief only (F1, F2). Taken from them: the record plus a
+drift check (C1, C2, F1; F2 deferred the drift check); no record after
+a partial push (C1, C2); the push time from the loose ref, not the
+committer date, which can be in the future (all four); exit 0/1/2 with a
+`try` per check (all four); no upstream commit ID at all (all four);
+`test-*` files as actions (C1, C2); `serve.lock` judged by its PID only,
+because `forge serve` never renews its `since` (C1); a spool read with no
+open (F2); `--quiet` (F2). Split decisions, by majority: a dead holder
+and a dead waiter are notices (C2, F1; F2 wanted actions): the next
+waiter or round repairs them, and the lag and drift checks show any
+damage. An old inflight marker is a notice (C1, C2, F1). No disk check
+(C1, C2 against F1, F2): host monitoring covers disks.
+
 **Identity.** The push-back runs on the server, after the mirror's auth.
 It sets the hook environment itself. No identity travels through a proxy.
 
