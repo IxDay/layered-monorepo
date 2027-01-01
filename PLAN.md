@@ -479,6 +479,16 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     and tree of all history. At about 1M files and a short history
     this is fine (`docs/scale.md`, "Tree clone": 30 MB of trees); tree
     data grows with history (spec §7.5).
+    Measured 2027-01-01 (`docs/scale.md`, "Tree clone and history
+    depth"): at 1M files, a tree clone grows by 3.08 KB per commit
+    (`.git` = 33.8 MB + 3.08 KB × N; 343 MB at 100k commits). Enter,
+    status, `git log` and the fetch and merge of one commit stay flat up
+    to 100k commits; only the first clone grows (26 s at 100k). By the
+    formula: 3.1 GB at 1M commits, 31 GB at 10M. The server-side store
+    becomes necessary when the clone passes 5 GB (about 7 minutes at
+    100 Mbit/s): at about 1.6M commits on the measured history, about
+    0.5M with 3× the directories per commit. Below about 0.5M commits,
+    the tree clone is enough.
     Status 2026-12-30: a tree clone has no on-disk skeleton. A layer
     that is not entered has no directory, so Git keeps its sparse index
     (spec §7.3; repro in `docs/scale.md`, "Git 2.56: a directory inside

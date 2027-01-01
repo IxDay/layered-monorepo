@@ -723,3 +723,204 @@ crossed a sleep. Full tables, setup and limits: `docs/josh.md` §10.
   and they give the same filtered commit IDs, so clones, fetches,
   pushes and the new mapping move the same objects and differ only by
   noise.
+
+## Tree clone and history depth, 2027-01-01
+
+Question: how does a tree clone (`git clone --filter=blob:none`) grow
+with the number of commits? The sections above measure 1M files in one
+commit. A blob:none clone also downloads every commit and every tree of
+all history (spec §7.5).
+
+`mise run tree-history` (`scripts/tree-history.nu`) generates the tree
+of `mise run tree-scale` (5,001 layers, 1,000,003 files). Then it adds N
+synthetic commits on one linear branch. For each N, it measures a
+`layer clone` over file://.
+
+### Method
+
+The design came from 4 reviewers (2 with the repo, 2 with a brief
+only). This run uses the recommendations that they agreed on:
+
+- History shape. 98% of the commits change min(U, U) files (U uniform
+  in 1..10, mean 3.85) in one layer. 2% are wide changes: 50-500 files,
+  each in its own layer draw. For 80% of the draws, the layer is Zipf
+  (s = 1) over a fixed permutation of the layers; for 20%, uniform.
+  Each file change is 75% modify, 15% add and 10% delete. 1 commit in
+  1,000 adds a new layer. Each random number comes from a SHA-256 of
+  the seed, the commit number and a counter. The same seed gives the
+  same commit IDs (N = 0: `22bfcc4`, N = 100k: `e4b8264`).
+- Not in the model: merges, renames, many branches, tags, large files.
+  Blob size does not matter here: the clone has no blobs.
+- Upstream. The history grows step by step in one bare repo. After each
+  step: `git repack -adfb --depth=50 --window=250` and `git
+  commit-graph write --reachable`, as a server with bitmaps does. A
+  smaller N uses the same history: a separate bare repo gets only the
+  objects of that prefix (`git push`), then the same repack. (The
+  script default is now `--window=10` with `pack.threads=2`, to keep
+  the load of a shared machine low; pass `--window 250` to repeat this
+  run.)
+- Bytes are the main result. They do not change between runs, so the
+  script measures them once per N, on the clone as `layer clone` leaves
+  it.
+- Times: median of 5 runs (3 for N >= 30k), with min and max. Before
+  each timed step, the script checks the 1-minute load (over 12: wait)
+  and the free disk (under 55 GB: stop). The script discards a run when
+  the machine slept during it (`kern.waketime` changes). No run in the
+  tables was discarded; an earlier run that crossed a sleep was thrown
+  away completely. `git fetch` and `git merge` run with
+  `maintenance.auto=false` and `gc.auto=0`.
+- Fit: the cost per commit comes from the differences between two N,
+  not from the N = 0 intercept. Time has its own fit.
+- jj steps only at the smallest and the largest N: their cost is a
+  working-copy cost, not a history cost.
+- The threshold for a server-side store was set before the run: a clone
+  of more than 5 GB (about 7 minutes at 100 Mbit/s), or a fetch and
+  merge of one commit of more than 30 s.
+
+Runs: 2027-01-01 21:01-21:29 CET, mains power, 1-minute load 8.1-11.9,
+Git 2.56.1, the release `layer` of `main` (`e9c137f`).
+
+### Size
+
+`.git` of the clone as cloned: one pack, its `.idx` and `.rev`, the
+index and `.git/layer-index`. Commit and tree bytes: the sum of
+`%(objectsize:disk)` by type (after deltas).
+
+| N commits | `.git` | commits | trees | tree bytes | `.idx` + `.rev` | upstream |
+|---|---|---|---|---|---|---|
+| 0 | 33.8 MB | 114 B | 91,002 | 30.6 MB | 2.9 MB | 108 MB |
+| 1,000 | 36.4 MB | 0.24 MB | 109,373 | 32.3 MB | 3.5 MB | 112 MB |
+| 3,000 | 43.6 MB | 0.71 MB | 162,265 | 37.2 MB | 5.3 MB | 121 MB |
+| 10,000 | 66.2 MB | 2.34 MB | 322,266 | 52.9 MB | 10.6 MB | 150 MB |
+| 30,000 | 127.9 MB | 7.04 MB | 772,962 | 94.8 MB | 25.7 MB | 231 MB |
+| 100,000 | 343.2 MB | 23.4 MB | 2,396,715 | 239.5 MB | 79.9 MB | 509 MB |
+
+Cost per commit, from the differences:
+
+| N range | new trees | tree bytes | root | `org` | layer trees | lower trees | commit | `.git` |
+|---|---|---|---|---|---|---|---|---|
+| 0-1k | 18.4 | 1,724 B | 39 B | 151 B | 151 B | 1,383 B | 239 B | 2,584 B |
+| 1k-3k | 26.4 | 2,477 B | 39 B | 278 B | 236 B | 1,923 B | 237 B | 3,592 B |
+| 3k-10k | 22.9 | 2,231 B | 39 B | 249 B | 201 B | 1,742 B | 233 B | 3,227 B |
+| 10k-30k | 22.5 | 2,099 B | 39 B | 236 B | 195 B | 1,628 B | 235 B | 3,087 B |
+| 30k-100k | 23.2 | 2,066 B | 39 B | 230 B | 203 B | 1,595 B | 234 B | 3,075 B |
+
+- From 10k on, the cost per commit is constant: 3.08 KB of `.git`.
+  Of this, 2.07 KB are trees (23.2 new tree objects), 234 B the commit
+  and 0.77 KB the `.idx` and `.rev` entries (32 B per object).
+- The wide `org` tree (3,000 entries, 70 KB) costs only 230 B per
+  commit. Its delta holds the changed entry. A full copy comes back
+  only at the end of a delta chain (depth 50).
+- Most bytes are in the small trees below a layer (`src` and
+  `src/d<k>`, 16 and about 12 entries): 1.6 KB per commit. Pack deltas
+  do not help much on a tree of a few hundred bytes. So the cost grows
+  with the number of directories that a commit touches, not with the
+  width of the trees.
+- `git repack -ad` of the clone saves less than 0.3%.
+- Sensitivity: at 10k, a clone of the upstream before its repack (7,000
+  of the commits in fast-import packs) has 67.0 MB of trees, not
+  52.9 MB. A server that does not repack sends about 2 KB more per
+  commit.
+
+### Time
+
+Median (min-max), seconds.
+
+| Step | 0 | 1k | 3k | 10k | 30k | 100k |
+|---|---|---|---|---|---|---|
+| `layer clone` | 1.13 (1.01-1.24) | 1.20 (1.14-1.33) | 1.85 (1.76-1.95) | 2.89 (2.82-2.99) | 6.76 (6.40-6.99) | 25.57 (24.84-27.24) |
+| enter a leaf repo (`org/r1`) | 0.44 (0.33-0.49) | 0.30 (0.25-0.35) | 0.30 (0.26-0.41) | 0.27 (0.26-0.28) | 0.25 (0.24-0.36) | 0.38 (0.38-0.74) |
+| enter a middle repo (`org/r3`) | 0.29 (0.26-0.45) | 0.26 (0.25-0.27) | 0.31 (0.24-0.43) | 0.23 (0.23-0.25) | 0.23 (0.23-0.24) | 0.31 (0.27-0.38) |
+| `git status`, first after the enter | 0.02 | 0.02 | 0.03 | 0.02 | 0.02 | 0.02 |
+| `git status` (warm) | 0.04 | 0.03 | 0.03 | 0.03 | 0.03 | 0.03 |
+| `git log -1` | 0.01 | 0.01 | 0.01 | 0.01 | 0.01 | 0.02 |
+| `git log -3 -- org` | 0.01 | 0.01 | 0.02 | 0.01 | 0.01 | 0.02 |
+| `git fetch`, 1 upstream commit (3 files) | 0.09 | 0.08 | 0.07 | 0.07 | 0.08 | 0.15 (0.12-0.21) |
+| `git merge --ff-only` of it (post-merge hook) | 0.09 | 0.08 | 0.08 | 0.08 | 0.08 | 0.09 |
+
+- Only the clone grows with history. Enter, status, `git log` and the
+  fetch and merge of one commit stay at 0.01-0.4 s up to 100k commits.
+  They read the HEAD tree and the diff of two trees, not old commits.
+- The clone has a fixed part (1.1 s at N = 0). The rest grows with an
+  exponent of 0.7 (3k-10k), 1.05 (10k-30k) and 1.2 (30k-100k): 24.5 s
+  at 100k. `git clone` counts, sends and indexes 2.4M objects there.
+- A fetch of one commit writes 74 KB to disk. This is the size of the
+  `org` tree (70 KB): `index-pack --fix-thin` stores the base of the
+  thin delta in the new pack.
+
+jj (`jj layer-add` and enter in a jj layer workspace,
+`scripts/jj-tree.nu`, one run each):
+
+| Step | N = 0 | N = 100k |
+|---|---|---|
+| partial fetch (Git, no blobs) | 0.76 s | 21.23 s |
+| `jj git init --colocate` | 0.26 s | 1.31 s |
+| `jj layer-add org/r1` + first check-out | 0.37 + 0.12 s | 0.30 + 0.12 s |
+| `jj layer-enter org/r3` | 0.34 s | 0.29 s |
+| `jj layer-ls` at the top (median of 5) | 0.04 s | 0.03 s |
+| `jj layer-leave org/r3` | 0.15 s | 0.13 s |
+
+jj has the same shape. The fetch grows with history, `jj git init`
+imports the commits (1.3 s at 100k), and the layer steps stay flat.
+
+### Growth formula and extrapolation
+
+For this tree (1M files, 5,001 layers, depth 5) and this history:
+
+    .git(N)  = 33.8 MB + 3.08 KB × N            (within 2.5% at each measured N)
+    trees(N) = 91,000 + 23.2 × N
+    clone(N) = 1.1 s + 24.5 s × (N / 100k)^p    (file://, this laptop; p = 1.0-1.2)
+
+| N commits | `.git` | tree objects | `layer clone`, file:// | transfer at 100 Mbit/s |
+|---|---|---|---|---|
+| 100k (measured) | 343 MB | 2.4 M | 26 s | 27 s |
+| 1M | 3.1 GB | 23 M | 4-7 min | 4 min |
+| 10M | 31 GB | 232 M | 41 min-1.7 h | 41 min |
+
+This is an order-of-magnitude estimate: 10M is 100× the largest N. It
+does not cover wider or deeper trees (a Google tree has 10-15 levels,
+not 5), more files or directories per commit, merges, renames, many
+refs, or the CPU of a shared server. Each of these adds bytes per
+commit. A new tree object costs about 90 B here. A history that touches
+3× the directories per commit costs about 9 KB per commit.
+
+tree:0 is not measured at this scale. During the run, the free disk
+fell under 55 GB (other work on the machine), and the script stopped
+before the `--filter=tree:0` steps. A functional run on a small tree
+(30 repos, 10,000 files, 300 commits) shows the two arms that the
+script measures:
+
+- Plain Git (`git fetch`, then `git merge`): the fetch gets the commit
+  only. The merge needs the new HEAD tree. Git's lazy fetch asks for it
+  with `--filter=blob:none` and no haves, so the server sends all trees
+  of HEAD again (336 KB on the small tree, 1 request).
+- `git fetch --filter=blob:none` in the tree:0 clone: the server sends
+  only the changed trees against the commits that the clone has (4 KB),
+  and the merge fetches nothing.
+- `git log -3 -- org` in the tree:0 clone: 2 lazy fetches of all HEAD
+  trees (674 KB).
+
+Derived from the sizes above (not measured): a tree:0 clone of this
+repo holds about 266 B per commit (commit and index entry; 0.27 GB at
+1M commits) and one set of HEAD trees (30.6 MB). Each plain update
+costs one more set of 30.6 MB, for any N. A tree:0 clone does not grow
+with the trees of history, but each read of an old tree is one request
+to the server. A server-side store removes this trade-off.
+
+### Decision
+
+The measured part is clear: the fetch and merge of one commit stay
+under 0.2 s up to 100k commits, so only the clone size can cross the
+threshold. On this history shape, the clone passes 5 GB at about 1.6M
+commits. With 3× the directories per commit, it passes 5 GB at about
+0.5M commits. Recommendation (the reviewers agreed):
+
+- Up to about 0.5M commits at 1M files: the tree clone is fine. The
+  clone is 1.6 GB or less, and the daily commands do not depend on
+  history.
+- From about 0.5-1.5M commits: prepare the server-side store (jj-server,
+  PLAN.md §5 question 14), or a first clone that is not a full blob:none
+  clone (a bundle to seed it, or tree:0 with blob:none fetches).
+- Google size (tens of millions of commits, billions of files): the
+  tree clone does not fit (31 GB of trees and commits at 10M commits on
+  a 1M-file tree, more on a wider tree). jj-server is necessary.
