@@ -201,12 +201,13 @@ fn layer_toml_any_bytes(content: Vec<u8>) -> Result<(), TestCaseError> {
     let mut f = Files::new(&[("LAYER.toml", &content), ("x/LAYER.toml", &content)]);
     let repo = f.repo();
     let _ = repo.check();
-    // Bytes that are not UTF-8 are replaced, as before this test: an E8
-    // would give a secret layer the default (public) config.
-    let lossy = LayerToml::parse(String::from_utf8_lossy(&content).as_bytes());
-    prop_assert_eq!(parsed.is_ok(), lossy.is_ok());
-    // A parse error is an E8 with its text, and the layer gets the
-    // default config; else the layer has the parsed config.
+    // A byte that is not UTF-8 is an E8 anywhere in the file (spec §2 rule 9).
+    if std::str::from_utf8(&content).is_err() {
+        prop_assert!(parsed.is_err());
+    }
+    // A parse error is an E8 with its text: the layer gets the default
+    // config, and nobody reads it or a layer below it (spec §2 rule 9).
+    // Else the layer has the parsed config.
     let cfg = &repo.layers["x"].cfg;
     match parsed {
         Err(msg) => {
@@ -216,8 +217,14 @@ fn layer_toml_any_bytes(content: Vec<u8>) -> Result<(), TestCaseError> {
                 .any(|d| d.code == "E8" && d.path == "x/LAYER.toml" && d.msg == msg);
             prop_assert!(e8, "{:?}", repo.diags);
             prop_assert_eq!(layer_fields(cfg), layer_fields(&LayerToml::default()));
+            prop_assert!(repo.layers["x"].bad && repo.layers["."].bad);
+            prop_assert!(!repo.can_read("x", &BTreeSet::new()));
+            prop_assert!(repo.readable_layers(&name_set("a,@b")).is_empty());
         }
-        Ok(p) => prop_assert_eq!(layer_fields(cfg), layer_fields(&p)),
+        Ok(p) => {
+            prop_assert_eq!(layer_fields(cfg), layer_fields(&p));
+            prop_assert!(!repo.layers["x"].bad);
+        }
     }
     Ok(())
 }
@@ -1080,9 +1087,13 @@ proptest! {
         let mut files = Files::new(&[("LAYER.toml", b""), ("x/LAYER.toml", &content)]);
         let repo = files.repo();
         prop_assert!(e8_at(&repo, "x/LAYER.toml"), "{:?}", repo.diags);
-        // A bad config is the default config: no include, no readers.
+        // A bad config is the default config (no include), and nobody
+        // reads the layer (spec §2 rule 9).
         prop_assert!(repo.layers["x"].cfg.include.is_empty());
-        prop_assert!(repo.layers["x"].cfg.readers.is_empty());
+        prop_assert!(repo.layers["x"].bad);
+        let all: BTreeSet<String> = values.iter().flatten().flatten().cloned().collect();
+        prop_assert!(!repo.can_read("x", &all));
+        prop_assert!(repo.is_secret("x"));
     }
 
     #[test]

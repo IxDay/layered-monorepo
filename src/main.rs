@@ -1094,6 +1094,8 @@ struct State {
     /// Paths whose change can change the errors. Every `.layer/tree/` file
     /// gives a contribution or a diagnostic with its target as path.
     targets: BTreeSet<String>,
+    /// The layers whose `LAYER.toml` does not parse.
+    bad: BTreeSet<String>,
 }
 
 impl State {
@@ -1109,7 +1111,24 @@ impl State {
             .filter(|d| d.is_error())
             .map(|d| ((d.code.to_string(), d.layer.clone(), d.path.clone()), d))
             .collect();
-        Ok(Self { errors, targets })
+        let bad = repo
+            .layers
+            .values()
+            .filter(|l| l.bad)
+            .map(|l| l.id.clone())
+            .collect();
+        Ok(Self {
+            errors,
+            targets,
+            bad,
+        })
+    }
+
+    /// `d` is the E8 of a `LAYER.toml` that does not parse.
+    fn bad_config(&self, d: &Diag) -> bool {
+        d.code == "E8"
+            && self.bad.contains(&d.layer)
+            && d.path == format!("{}{LAYER_FILE}", prefix(&d.layer))
     }
 
     /// `path` can change the result of `layer check`.
@@ -1160,6 +1179,17 @@ impl<'a> States<'a> {
 struct Finding {
     diag: Diag,
     commit: Option<String>,
+    /// The E8 of a `LAYER.toml` that does not parse: rule 10 never
+    /// accepts it, also in a hidden layer (spec §2 rule 9).
+    bad_config: bool,
+}
+
+impl Finding {
+    /// Rule 10: an error that a commit adds in a layer that `hidden`
+    /// hides does not refuse the push, unless it is a bad config.
+    fn accepted(&self, hidden: &Hidden) -> bool {
+        self.commit.is_some() && !self.bad_config && hidden.hides(&self.diag.layer)
+    }
 }
 
 /// One change to check with the server rules: a ref update or a PR.
@@ -1174,13 +1204,19 @@ struct Change<'a> {
     commits: Vec<String>,
 }
 
-/// The repos of a change: at `base` (if any), then at `new`.
+/// The repos of a change: at `base` (if any), then at `new`. A layer that
+/// `new` breaks keeps its readers and owners of `base`
+/// (`Repo::keep_base_readers`).
 fn change_repos(meta: &mut Meta, base: Option<&str>, new: &str) -> Result<Vec<Repo>> {
     let mut repos = Vec::new();
     if let Some(b) = base {
         repos.push(meta.layers(b)?);
     }
-    repos.push(meta.layers(new)?);
+    let mut tip = meta.layers(new)?;
+    if let Some(b) = repos.first() {
+        tip.keep_base_readers(b);
+    }
+    repos.push(tip);
     Ok(repos)
 }
 
@@ -1199,7 +1235,11 @@ fn server_check(
     if !change.paths.is_empty() {
         let (new, base) = change.repos.split_last().expect("the new tip");
         let diags = protected(&change.paths, base.first(), new, owners, who);
-        out.extend(diags.into_iter().map(|diag| Finding { diag, commit: None }));
+        out.extend(diags.into_iter().map(|diag| Finding {
+            diag,
+            commit: None,
+            bad_config: false,
+        }));
     }
     for c in &change.commits {
         if states.map.contains_key(c) {
@@ -1222,10 +1262,19 @@ fn server_check(
             states.get(c)?
         };
         for (key, d) in &after.errors {
-            if !before.iter().any(|b| b.errors.contains_key(key)) {
+            // A config that stops parsing is new, also where the parent
+            // has another E8 on that file.
+            let bad_config = after.bad_config(d);
+            let old = if bad_config {
+                before.iter().any(|b| b.bad.contains(&d.layer))
+            } else {
+                before.iter().any(|b| b.errors.contains_key(key))
+            };
+            if !old {
                 out.push(Finding {
                     diag: d.clone(),
                     commit: Some(c.clone()),
+                    bad_config,
                 });
             }
         }
@@ -1309,7 +1358,7 @@ fn pre_receive(git: &Git) -> Result<ExitCode> {
             let c = f.commit.as_deref().unwrap_or_default();
             // Rule 10: an error in a layer that the pusher may not read
             // does not refuse the push. The pusher sees nothing of it.
-            if hidden.hides(&f.diag.layer) {
+            if f.accepted(&hidden) {
                 found.push(notify_record(name, c, &f.diag, tip));
                 continue;
             }
@@ -1702,7 +1751,7 @@ fn ci(git: &Git, args: CiArgs) -> Result<ExitCode> {
         let commit = f.commit.as_deref().unwrap_or("");
         // Rule 10: an error that a commit adds in a hidden layer does not
         // fail the check, and the output shows nothing of it.
-        if f.commit.is_some() && hidden.hides(&d.layer) {
+        if f.accepted(&hidden) {
             found.push(notify_record(&args.head, commit, d, tip));
             continue;
         }

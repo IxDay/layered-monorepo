@@ -5069,3 +5069,268 @@ fn refused_cap_per_layer_and_settings() {
     let err = fs::read_to_string(mono.join("layer-notify.err")).unwrap();
     assert!(err.contains("layer.notifyCapSecs=-5"), "{err}");
 }
+
+// ------------------------------------------ bad LAYER.toml (spec §2 rule 9)
+
+/// `vault/LAYER.toml` of `dir` broken three ways: invalid TOML, a byte
+/// that is not UTF-8 (in a comment), a field of the wrong type.
+fn bad_vault_configs(dir: &Path) -> [(&'static str, Vec<u8>); 3] {
+    let ok = fs::read(dir.join("vault/LAYER.toml")).unwrap();
+    let mut toml = ok.clone();
+    toml.extend(b"\nsealed = [\"vault/keys.txt\"\n");
+    let mut byte = b"# vault \xff\n".to_vec();
+    byte.extend(&ok);
+    let mut typed = ok.clone();
+    typed.extend(b"\nsealed = \"vault/keys.txt\"\n");
+    [
+        ("invalid TOML", toml),
+        ("non-UTF-8 byte", byte),
+        ("wrong type", typed),
+    ]
+}
+
+/// An operator puts the commit `HEAD` of `work` on `main` of `mono`
+/// without the hooks (imported history, a server without the hook).
+fn operator_sets_main(mono: &Path, work: &Path) {
+    let out = git(
+        mono,
+        &[
+            "fetch",
+            "-q",
+            work.to_str().unwrap(),
+            "+HEAD:refs/heads/main",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// The layer IDs of `layer acl <names> --ids`.
+fn acl_ids(repo: &Path, names: &str) -> Vec<String> {
+    let out = layer(repo, &["acl", names, "--ids"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    stdout(&out)
+        .lines()
+        .map(|l| l.split('\t').next().unwrap().to_string())
+        .collect()
+}
+
+const ALL_NAMES: &str = "@vault-team @core-team @platform-team @web-team @product-team";
+
+/// A secret layer whose `LAYER.toml` is already bad on the upstream: no
+/// principal may read it. `layer acl` (the mirror build) leaves it out,
+/// `notify list` and `health` show its records to nobody, the hooks
+/// redact it and refuse each change in it (E12), and a push or a pull
+/// request elsewhere passes and names nothing of it.
+#[test]
+fn bad_secret_config_is_read_by_nobody() {
+    let (_tmp, repo) = fixture();
+    for (how, bad) in bad_vault_configs(&repo) {
+        let (_tmp, mono, work) = server();
+        // Two records for vault (rule 10), then the operator breaks its
+        // config.
+        vault_overrides_extra(&work);
+        break_vault(&work, "drop extra");
+        assert!(push_reader(&work, "HEAD:main", "", None).status.success());
+        assert_eq!(vault_records(&mono, false).len(), 2, "{how}");
+        let good = fs::read(work.join("vault/LAYER.toml")).unwrap();
+        fs::write(work.join("vault/LAYER.toml"), &bad).unwrap();
+        assert!(git(&work, &["commit", "-qam", "break"]).status.success());
+        operator_sets_main(&mono, &work);
+
+        let check = stdout(&layer(&mono, &["check"]));
+        assert!(
+            check.contains("E8\tvault\tvault/LAYER.toml\t"),
+            "{how}: {check}"
+        );
+        // The mirror build: no audience gets vault.
+        let public = ["core", "platform", "platform/web", "product"];
+        for names in ["", "@vault-team", ALL_NAMES] {
+            assert_eq!(acl_ids(&mono, names), public, "{how} {names:?}");
+        }
+        // Notify: the records of vault show to nobody, and an ack of
+        // them does nothing.
+        for r in [None, Some(""), Some("@vault-team"), Some(ALL_NAMES)] {
+            for args in [&["list", "--all"][..], &["ack"]] {
+                let out = notify(&mono, args, r);
+                assert!(out.status.success(), "{how} {args:?}: {}", stderr(&out));
+                assert_eq!(stdout(&out), "", "{how} {r:?} {args:?}");
+            }
+        }
+        fs::write(mono.join("layer-notify.err"), "2027-01-01T00:00:00Z\tx\n").unwrap();
+        let out = notify(&mono, &["health", "--since", "0"], Some(ALL_NAMES));
+        assert_eq!(stdout(&out), "", "{how}");
+        fs::remove_file(mono.join("layer-notify.err")).unwrap();
+
+        // A push elsewhere keeps the old E8: accepted, and it names
+        // nothing of vault.
+        fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+        assert!(git(&work, &["commit", "-qam", "platform"]).status.success());
+        for readers in [None, Some("@vault-team")] {
+            let out = push_reader(&work, "HEAD:main", "@platform-team", readers);
+            assert!(out.status.success(), "{how}: {}", stderr(&out));
+            assert!(!stderr(&out).contains("vault"), "{how}: {}", stderr(&out));
+        }
+        // A change in vault, also its fix by its old readers and owners:
+        // nobody may read vault, so E12. An operator fixes it.
+        fs::write(work.join("vault/LAYER.toml"), &good).unwrap();
+        assert!(git(&work, &["commit", "-qam", "fix"]).status.success());
+        for readers in [None, Some("@vault-team"), Some(ALL_NAMES)] {
+            assert_redacted(&push_reader(&work, "HEAD:main", ALL_NAMES, readers));
+        }
+        // A pull request elsewhere passes and names nothing of vault.
+        assert!(
+            git(&work, &["checkout", "-qb", "pr", "HEAD~1"])
+                .status
+                .success()
+        );
+        fs::write(work.join("platform/server.txt"), "v3\n").unwrap();
+        commit_all(&work, "platform v3");
+        for readers in ["", "@vault-team"] {
+            let out = layer(
+                &work,
+                &[
+                    "hook",
+                    "ci",
+                    "--base",
+                    "origin/main",
+                    "--head",
+                    "HEAD",
+                    "--author-readers",
+                    readers,
+                ],
+            );
+            let text = format!("{}{}", stdout(&out), stderr(&out));
+            assert!(out.status.success(), "{how}: {text}");
+            assert!(!text.contains("vault"), "{how}: {text}");
+        }
+
+        // The operator fix: vault and its records are back.
+        assert!(git(&work, &["checkout", "-q", "main"]).status.success());
+        operator_sets_main(&mono, &work);
+        assert_eq!(acl_ids(&mono, "@vault-team").len(), 5, "{how}");
+        assert_eq!(acl_ids(&mono, ""), public, "{how}");
+        // The two records, and the refusals of the three fix pushes.
+        let records = vault_records(&mono, false);
+        let (refused, broken): (Vec<_>, Vec<_>) =
+            records.iter().partition(|l| l.ends_with("\trefused"));
+        assert_eq!(broken.len(), 2, "{how}: {records:?}");
+        assert!(!refused.is_empty(), "{how}: {records:?}");
+    }
+}
+
+/// Spec §2 rule 9 and §8: a push that breaks a `LAYER.toml` is refused.
+/// The readers of the layer at the base see the E8; others see only
+/// that a hidden layer has an error.
+#[test]
+fn pre_receive_refuses_a_push_that_breaks_a_layer_file() {
+    let (_tmp, repo) = fixture();
+    for (how, bad) in bad_vault_configs(&repo) {
+        let (_tmp, mono, work) = server();
+        let before = rev(&mono, "main");
+        fs::write(work.join("vault/LAYER.toml"), &bad).unwrap();
+        assert!(git(&work, &["commit", "-qam", "break"]).status.success());
+        let out = push_reader(&work, "HEAD:main", "@vault-team", Some("@vault-team"));
+        assert!(!out.status.success(), "{how}");
+        assert!(
+            stderr(&out).contains("E8\tvault\tvault/LAYER.toml\t"),
+            "{how}: {}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains("E12"), "{how}: {}", stderr(&out));
+        for readers in [None, Some(""), Some("@platform-team")] {
+            let out = push_reader(&work, "HEAD:main", "@vault-team", readers);
+            assert_redacted(&out);
+            assert!(
+                stderr(&out).contains("E8\t\t\terror in a hidden layer"),
+                "{how}: {}",
+                stderr(&out)
+            );
+        }
+        assert_eq!(rev(&mono, "main"), before, "{how}");
+        // No record of the bad config is pending.
+        let pending = fs::read_to_string(mono.join("layer-notify.pending")).unwrap_or_default();
+        assert_eq!(pending, "", "{how}");
+    }
+}
+
+/// The pull request check has no S3, so rule 10 alone must not accept
+/// a bad config in a hidden layer: it fails, redacted for a non-reader.
+#[test]
+fn ci_refuses_a_commit_that_breaks_a_layer_file() {
+    let (_tmp, repo) = fixture();
+    for (how, bad) in bad_vault_configs(&repo) {
+        let (_tmp, repo) = pr_fixture();
+        fs::write(repo.join("vault/LAYER.toml"), &bad).unwrap();
+        let c = commit_all(&repo, "break");
+        let notes = repo.join(".git/notes.log");
+        let notes_arg = format!("--notify-out={}", notes.display());
+        let base = ["--author-owners", "@vault-team"];
+        let out = ci(
+            &repo,
+            &[&base[..], &["--author-readers", "@vault-team"]].concat(),
+        );
+        assert_eq!(out.status.code(), Some(1), "{how}: {}", stderr(&out));
+        // The default config has no include, so the contributions of
+        // vault also give errors.
+        assert!(
+            stdout(&out)
+                .lines()
+                .any(|l| l.starts_with(&format!("E8\tvault\tvault/LAYER.toml\t{c}\t"))),
+            "{how}: {}",
+            stdout(&out)
+        );
+        let others: [&[&str]; 2] = [&[], &["--author-readers", "@platform-team"]];
+        for readers in others {
+            let out = ci(&repo, &[&base[..], readers, &[notes_arg.as_str()]].concat());
+            assert_eq!(out.status.code(), Some(1), "{how}: {}", stderr(&out));
+            assert_eq!(
+                stdout(&out),
+                format!("E8\t\t\t{c}\terror in a hidden layer\n"),
+                "{how}"
+            );
+        }
+        // The notify file has the refusal of the bad config for the
+        // readers, never an accepted error record of it. The other errors
+        // of vault are accepted (rule 10).
+        let text = fs::read_to_string(&notes).unwrap();
+        let of_config = |l: &&str| l.contains("\tvault/LAYER.toml\t");
+        assert!(text.lines().any(|l| of_config(&l)), "{how}: {text}");
+        assert!(
+            text.lines()
+                .filter(of_config)
+                .all(|l| l.starts_with("refused\t")),
+            "{how}: {text}"
+        );
+    }
+}
+
+/// A tree clone of an upstream whose vault config is bad: `enter` of
+/// vault is refused (E8) and checks out nothing of it. Other layers
+/// still enter.
+#[test]
+fn tree_clone_refuses_to_enter_a_bad_config() {
+    let (_tmp, repo) = fixture();
+    for (how, bad) in bad_vault_configs(&repo) {
+        let (tmp, src) = fixture();
+        fs::write(src.join("vault/LAYER.toml"), &bad).unwrap();
+        assert!(git(&src, &["commit", "-qam", "break"]).status.success());
+        git(&src, &["config", "uploadpack.allowFilter", "true"]);
+        let clone = tmp.path().join("clone");
+        let url = format!("file://{}", src.display());
+        let out = layer(
+            tmp.path(),
+            &["clone", "--no-fsmonitor", &url, clone.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{how}: {}", stderr(&out));
+        let out = layer(&clone, &["enter", clone.join("vault").to_str().unwrap()]);
+        assert!(!out.status.success(), "{how}");
+        assert!(
+            stderr(&out).contains("E8 vault: "),
+            "{how}: {}",
+            stderr(&out)
+        );
+        assert_out(&clone.join("vault"));
+        enter(&clone, "platform");
+        assert_out(&clone.join("vault"));
+    }
+}
