@@ -46,6 +46,9 @@
 #                 audience (`build --forge-token`)
 #   filtered/     one record per mirrored branch of its last filter runs
 #                 (`filter-rows`)
+#   refreshed/    one record per mirrored branch: per audience, the
+#                 upstream commit of the last full push to its mirror and
+#                 its time (`refreshed-save`, read by `health`)
 #   locks/        symlink locks; a target records the holder (`with-lock`):
 #                 `branch.<branch>` (push-backs to that upstream branch),
 #                 `refresh.<branch>` (the refresh of that branch),
@@ -680,6 +683,21 @@ def filter-rows [state: path, branch: string, rows: list] {
   {runs: ($run | length), procs: $procs}
 }
 
+def refreshed-file [state: path, branch: string] { $state | path join refreshed $"(enc $branch).nuon" }
+
+# Record that the mirror of `audience` reflects upstream commit `upstream`
+# of `branch` now (`health`). `refreshed/<branch>.nuon` maps each audience
+# to {upstream, at}. Only the round of the branch writes it (lock
+# `refresh.<branch>`), after the push to that mirror; the write is atomic.
+def refreshed-save [state: path, branch: string, audience: string, upstream: string] {
+  let f = refreshed-file $state $branch
+  mkdir ($f | path dirname)
+  let old = try { open $f } catch { {} }
+  let tmp = $"($f).($nu.pid).tmp"
+  $old | upsert $audience {upstream: $upstream, at: (now-s)} | to nuon | save --force $tmp
+  mv --force $tmp $f
+}
+
 # The layer refs of the mirror of audience `a` as {ref, oid}. A forge
 # mirror is read through the forge (`ls-remote`); its answer is forge
 # data, so a malformed name or ID fails the call.
@@ -731,6 +749,7 @@ def refresh-branch [state: path, branch: string] {
   let known = known-branches $state $cfg | append $branch | uniq
   let main_ref = if $branch == main { "refs/heads/main" } else { $"refs/refresh/(enc $branch)/main" }
   let up = fetch-branch $state $cfg $branch $main_ref
+  let reflects = if $up.exists { git-out -C $b rev-parse $"refs/heads/($branch)" } else { null }
   let t1 = date now
   let rows = if $up.exists { plan $state $cfg $branch $main_ref $up.main $known } else { [] }
   let t2 = date now
@@ -749,13 +768,15 @@ def refresh-branch [state: path, branch: string] {
       let before = $old | each { get ref } | where {|r| (ref-branch $r $known) == main } | each {|r| ref-id $r main } | sort
       $acl_changed = $acl_changed or ($before != ($mine | each { get id } | sort))
     }
-    $left += with-lock (mirror-lock $state $a.name) { push-mirror $state $a $branch $known $old $mine $busy $up.exists }
+    let r = with-lock (mirror-lock $state $a.name) { push-mirror $state $a $branch $known $old $mine $busy $up.exists }
+    $left += $r.left
+    if $up.exists and not $r.partial { refreshed-save $state $branch $a.name $reflects }
   }
   if not $up.exists and $left == 0 {
     for r in ([$"refs/heads/($branch)" $main_ref] | uniq) {
       if (^git -C $b rev-parse -q --verify $r | complete).exit_code == 0 { ^git -C $b update-ref -d $r }
     }
-    rm -f (filtered-file $state $branch)
+    rm -f (filtered-file $state $branch) (refreshed-file $state $branch)
   }
   if ($env.AUDIENCE_MIRROR_TIMING? | is-not-empty) {
     let ms = {|a, b| ($b - $a) / 1ms | math round }
@@ -768,17 +789,21 @@ def refresh-branch [state: path, branch: string] {
 # Push the planned rows `mine` of one branch to the mirror of audience `a`,
 # and delete its refs of that branch that are no longer planned. Each ref
 # has a lease on its value in `old`; refs in `busy` (inflight) are
-# skipped. Call it with the lock of the mirror held. Returns the number of
-# deletes skipped.
+# skipped. Call it with the lock of the mirror held. Returns {left: the
+# number of deletes skipped, partial: whether a ref was skipped or lost
+# its lease (the mirror may lack a planned ref)}.
 def push-mirror [state: path, a: record, branch: string, known: list, old: list, mine: list, busy: list, exists: bool] {
   let lease = {|dst| $"--force-with-lease=($dst):($old | where ref == $dst | get 0?.oid | default '')" }
   let dsts = $mine | each { get dst }
   let gone = mirror-refs $state $a | each { get ref } | where {|r| $r not-in $dsts and (ref-branch $r $known) == $branch }
-  let push = $mine | each {|r| {src: $r.src, dst: $r.dst} } | append ($gone | each {|g| {src: "", dst: $g} }) | where {|r| $"($a.mirror)\t($r.dst)" not-in $busy }
+  let planned = $mine | each {|r| {src: $r.src, dst: $r.dst} } | append ($gone | each {|g| {src: "", dst: $g} })
+  let push = $planned | where {|r| $"($a.mirror)\t($r.dst)" not-in $busy }
   let p = if ($push | is-empty) { {exit_code: 0, stdout: "", stderr: ""} } else {
     let args = ($push | each {|r| do $lease $r.dst }) ++ ($push | each {|r| $"($r.src):($r.dst)" })
     mirror-push $state $a $args
   }
+  let left = $gone | where {|g| $"($a.mirror)\t($g)" in $busy } | length
+  let partial = ($push | length) < ($planned | length) or $p.exit_code != 0
   if $p.exit_code != 0 {
     # A rejected ref that a push changed since the read is a race that
     # this refresh loses on purpose; any other rejection is an error.
@@ -798,7 +823,7 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
     if $deleted and not ($p.stderr | str contains "forge: gc: done") {
       error make {msg: $"forge ($a.name): no gc after a delete \(is the forge hook installed?\): ($p.stderr | str trim)"}
     }
-    return ($gone | where {|g| $"($a.mirror)\t($g)" in $busy } | length)
+    return {left: $left, partial: $partial}
   }
   # Review refs of a layer ref that the mirror no longer has go before the
   # gc, else they keep its objects (§10.5 rule 2). All branches: a review
@@ -814,7 +839,7 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
     git-mirror $a.mirror reflog expire --expire=now --all
     git-mirror $a.mirror gc -q --prune=now
   }
-  $gone | where {|g| $"($a.mirror)\t($g)" in $busy } | length
+  {left: $left, partial: $partial}
 }
 
 # One refresh round of a branch (`request-refresh`). If the layers on
@@ -1782,6 +1807,15 @@ def "main review gc" [
 }
 
 def review-gc-mirror [state: path, a: record, cutoff: datetime] {
+  let plan = review-gc-plan $state $a $cutoff
+  review-drop $state $a.name $a.mirror $plan.drop
+  for r in $plan.lone { rm -f $r.name }
+  ($plan.drop | each {|r| {audience: $a.name, deleted: $r.ref} }) ++ ($plan.lone | each {|r| {audience: $a.name, deleted: $"record ($r.name | path basename)"} })
+}
+
+# What `review gc` deletes in the mirror of audience `a`, read only:
+# {drop: review refs as {ref, oid}, lone: creator records of no topic}.
+def review-gc-plan [state: path, a: record, cutoff: datetime] {
   let recs = creator-records $state $a.name
   let topics = ^git -C $a.mirror for-each-ref '--format=%(refname) %(objectname)' $REVIEW | lines | parse "{ref} {oid}"
   let old = $topics | where {|t|
@@ -1791,11 +1825,8 @@ def review-gc-mirror [state: path, a: record, cutoff: datetime] {
   let names = $topics | get ref
   let orphans = review-refs $a.mirror | where {|r| ($r.ref | str starts-with $APPROVALS) and ((parse-approval $r.ref | get -o topic_ref) not-in $names) }
   let drop = ($old | each {|t| approvals $a.mirror $t.ref | select ref oid | append {ref: $t.ref, oid: $t.oid} } | flatten) ++ ($orphans | select ref oid)
-  review-drop $state $a.name $a.mirror $drop
   let paths = $topics | each {|t| creator-file $state $a.name $t.ref }
-  let lone = $recs | where {|r| $r.name not-in $paths and $r.modified < $cutoff }
-  for r in $lone { rm -f $r.name }
-  ($drop | each {|r| {audience: $a.name, deleted: $r.ref} }) ++ ($lone | each {|r| {audience: $a.name, deleted: $"record ($r.name | path basename)"} })
+  {drop: $drop, lone: ($recs | where {|r| $r.name not-in $paths and $r.modified < $cutoff })}
 }
 
 # Show or set the review policy of one mirror (`review-policy`), stored in
@@ -2306,6 +2337,334 @@ def "main forge handle" [
   if not (receive-end $state $a.mirror ($cmds | get ref) $rs) { exit 1 }
 }
 
+# Health (`health`, docs/secret-layers.md §8.2 Operations). Read only: no
+# lock, no mkdir, no write, no fetch, no call to a forge. It does not use
+# `inflight` (deletes old markers) or `mirror-refs` of a forge (`clean-env`
+# writes). It prints no upstream commit ID and never reads ci-notify.tsv,
+# filtered/ or forge/*.token.
+
+# Test hook files that change the behavior of the service.
+const TEST_FILES = [test-no-recheck test-pause test-delay test-refresh-hold test-trace test-mark-ref]
+
+# Printable text: a control character of user or forge data becomes "?".
+def printable [s: any] { $s | into string | str replace --all --regex '[\x00-\x1f\x7f]' '?' }
+
+def health-item [severity: string, check: string, subject: any, detail: any] {
+  {severity: $severity, check: $check, subject: (printable $subject), detail: (printable $detail)}
+}
+
+def age-s [t: datetime] { ((date now) - $t) / 1sec | math floor }
+
+# Entries of a directory, symlinks not followed, as {name, type,
+# modified}; [] if it is not a directory (or vanishes meanwhile).
+def entries [dir: path] {
+  if ($dir | path type) != dir { return [] }
+  try { ls -a $dir | select name type modified } catch { [] }
+}
+
+# Locks with a live holder, as their file names (`refresh.main`).
+def live-locks [state: path] {
+  entries (locks $state) | where type == symlink | each {|e|
+    let h = read-lock $e.name
+    if $h != null and ($e.name !~ '\.takeover$') and (stale-reason $h) == null { $e.name | path basename }
+  } | compact
+}
+
+# Pending refresh scopes (`all`, `branch.<enc branch>`).
+def pending-scopes [state: path] {
+  entries ($state | path join refresh-req) | where type == dir | where {|d| entries $d.name | is-not-empty } | get name | each { path basename }
+}
+
+# Per audience and mirrored branch: the upstream commit that the last
+# successful round pushed to the mirror (`refreshed-save`) against the
+# upstream tip. `behind`: commits of the tip that the mirror lacks (at most
+# 10000). `lag_s`: seconds since the upstream ref changed (mtime of its
+# loose ref file: the last push, server time; else the round's time).
+# Returns {rows, items}.
+def health-mirrors [state: path, cfg: record, max_lag: int, busy: record] {
+  let up = $cfg.upstream
+  let pats = branch-patterns $cfg | each {|p| pattern-regex $p }
+  let heads = ^git -C $up for-each-ref '--format=%(refname:lstrip=2) %(objectname)' refs/heads | lines | parse "{branch} {oid}" | where {|h| $pats | any {|x| $h.branch =~ $x } }
+  let bs = $heads.branch | append (branches $state) | uniq
+  mut rows = []
+  mut items = []
+  for br in $bs {
+    let f = refreshed-file $state $br
+    let rec = if ($f | path exists) { try { open $f } catch { null } } else { {} }
+    if $rec == null {
+      $items = $items | append (health-item action refresh $br $"($f | path basename) in refreshed/ cannot be read; run refresh")
+      continue
+    }
+    let tip = $heads | where branch == $br | get -o 0.oid
+    let active = ("refresh" in $busy.locks) or ($"refresh.(enc $br)" in $busy.locks) or ("all" in $busy.scopes) or ($"branch.(enc $br)" in $busy.scopes)
+    for a in $cfg.audiences {
+      let e = $rec | get -o $a.name
+      let at = if $e == null { null } else { $e.at * 1_000_000_000 | into datetime }
+      let row = {audience: $a.name, branch: $br, refreshed: $at, behind: null, lag_s: null, status: ok}
+      if $tip == null {
+        let sev = if $active { "notice" } else { "action" }
+        $items = $items | append (health-item $sev refresh $"($a.name) ($br)" "the upstream deleted the branch; the mirror still has it (run refresh)")
+        $rows = $rows | append ($row | update status deleted)
+        continue
+      }
+      if $e == null {
+        let sev = if $active { "notice" } else { "action" }
+        $items = $items | append (health-item $sev refresh $"($a.name) ($br)" "no successful refresh recorded (new audience, branch or state: run refresh)")
+        $rows = $rows | append ($row | update status "no record")
+        continue
+      }
+      if $e.upstream == $tip { $rows = $rows | append $row; continue }
+      let known = (^git -C $up cat-file -e $"($e.upstream)^{commit}" | complete).exit_code == 0
+      let ff = $known and (^git -C $up merge-base --is-ancestor $e.upstream $tip | complete).exit_code == 0
+      let behind = if $known { ^git -C $up rev-list --count --max-count=10000 $"($e.upstream)..($tip)" | str trim | into int } else { null }
+      # A moved ref of the files backend is a loose file; else (reftable)
+      # the round's time, an upper bound: no action while a round may run.
+      let ref_file = $up | path join refs heads $br
+      let loose = ($ref_file | path type) == file
+      let since = if $loose { ls $ref_file | get 0.modified } else { $at }
+      let lag = [0 (age-s $since)] | math max
+      let what = if not $known { "reflects a commit that the upstream no longer has" } else if not $ff { $"behind ($behind) commit\(s\); the upstream branch was rewritten" } else { $"behind ($behind) commit\(s\)" }
+      let sev = if $lag >= $max_lag and ($loose or not $active) { "action" } else { "notice" }
+      $items = $items | append (health-item $sev refresh $"($a.name) ($br)" $"($what) for ($lag) s \(max ($max_lag) s\); last refresh ($at | format date '%Y-%m-%dT%H:%M:%S%z')")
+      $rows = $rows | append ($row | merge {behind: $behind, lag_s: $lag, status: behind})
+    }
+  }
+  {rows: $rows, items: $items}
+}
+
+# Each layer ref of a mirror (not a forge) against its filtered ref in the
+# builder. A difference while a round, a push-back or a push to the mirror
+# may run is a notice; else the round that should repair it did not run.
+# Prints only the mirror ref.
+def health-drift [state: path, cfg: record, busy: record, marks: list] {
+  let b = builder $state
+  let want = ^git -C $b for-each-ref '--format=%(refname) %(objectname)' refs/filtered | lines | parse "{ref} {oid}"
+  let known = branches $state
+  $cfg.audiences | where {|a| not (is-forge $a) } | each {|a|
+    git-mirror $a.mirror for-each-ref '--format=%(refname) %(objectname)' refs/heads/layer | lines | parse "{ref} {oid}" | each {|r|
+      let br = ref-branch $r.ref $known
+      let src = if $br == null { null } else { $"refs/filtered/(ref-id $r.ref $br)/heads/($br)" }
+      let oid = $want | where ref == $src | get -o 0.oid
+      if $oid == $r.oid { null } else {
+        let active = $br != null and (($"refresh.(enc $br)" in $busy.locks) or ($"branch.(enc $br)" in $busy.locks) or ("refresh" in $busy.locks) or ($"mirror.(enc $a.name)" in $busy.locks) or ($"branch.(enc $br)" in $busy.scopes) or ("all" in $busy.scopes) or ($marks | any {|m| $m.mirror == $a.mirror and $m.ref == $r.ref }))
+        let why = if $br == null { "belongs to no mirrored branch" } else if $oid == null { "has no filtered history in the builder" } else { "differs from the filtered history of the builder" }
+        health-item (if $active { "notice" } else { "action" }) drift $"($a.name) ($r.ref | str replace 'refs/heads/' '')" $"the mirror ref ($why); run refresh"
+      }
+    } | compact
+  } | flatten
+}
+
+# Locks, inflight markers, refresh requests and test hook files.
+def health-state [state: path, max_wait: int] {
+  let now = date now
+  let locks = entries (locks $state) | each {|e|
+    let name = $e.name | path basename
+    let h = read-lock $e.name
+    if $h == null { return (health-item action lock $name "not a symlink lock") }
+    if ($name | str ends-with ".takeover") {
+      let age = (now-s) - (parse-holder $h | get -o since | default "0" | into int)
+      return (if $age > 30 { health-item notice lock $name $"takeover guard left for ($age) s" } else { null })
+    }
+    # Older than the timeout: a waiter takes it over although the holder
+    # may still run (two holders). A dead holder: the next waiter takes
+    # it over, so it heals itself.
+    let why = stale-reason $h
+    let hold = parse-holder $h
+    let age = (now-s) - ($hold.since? | default "0" | into int)
+    if $age > (lock-timeout) {
+      health-item action lock $name $"held for ($age) s, over the timeout of (lock-timeout) s: the holder hangs or the timeout is too short"
+    } else if $why != null {
+      health-item notice lock $name $"stale: ($why); the next waiter takes it over \(a killed holder: check its log\)"
+    } else if $age > 60 {
+      health-item notice lock $name $"held by pid ($hold.pid? | default '?') for ($age) s \(timeout (lock-timeout) s\)"
+    }
+  } | compact
+  let timeout = $env.AUDIENCE_MIRROR_INFLIGHT_TIMEOUT? | default $INFLIGHT_TIMEOUT | into int
+  let marks = entries ($state | path join inflight) | each {|e|
+    let m = try { open --raw $e.name | from nuon } catch { null }
+    if $m == null { {mirror: "", ref: "", age: (age-s $e.modified), bad: true} } else { {mirror: $m.mirror, ref: $m.ref, age: ((now-s) - $m.since), bad: false} }
+  }
+  let inflight = $marks | where {|m| $m.bad or $m.age > $timeout } | each {|m|
+    let subject = if $m.bad { "unreadable marker" } else { $"($m.mirror | path basename) ($m.ref | str replace 'refs/heads/' '')" }
+    health-item notice inflight $subject $"left for ($m.age) s by a push-back that died; the next refresh ignores it"
+  }
+  let reqs = entries ($state | path join refresh-req) | where type == dir | each {|d|
+    entries $d.name | each {|f|
+      let age = age-s $f.modified
+      if $age <= $max_wait * 60 { return null }
+      let pid = $f.name | path basename | split row "-" | first | into int
+      let scope = $d.name | path basename
+      if (proc-alive $pid) {
+        health-item action request $scope $"pid ($pid) waits for a refresh for ($age) s; a round does not finish \(see the locks and the refresh log\)"
+      } else {
+        health-item notice request $scope $"left for ($age) s by pid ($pid), which does not run; the next round removes it"
+      }
+    } | compact
+  } | flatten
+  let tests = entries $state | where {|e| let n = $e.name | path basename; $n in $TEST_FILES or ($n starts-with "test-wait.") } | each {|e|
+    health-item action test ($e.name | path basename) "a test hook file changes the service; remove it"
+  }
+  {items: ($locks ++ $inflight ++ $reqs ++ $tests), marks: ($marks | where {|m| not $m.bad and $m.age <= $timeout })}
+}
+
+# Review state of each mirror that is not a forge.
+def health-review [state: path, cfg: record, busy: record, since: datetime, gc_days: int] {
+  let ci = ci-rows $state
+  $cfg.audiences | where {|a| not (is-forge $a) } | each {|a|
+    let have = git-mirror $a.mirror for-each-ref '--format=%(refname)' refs/heads/layer | lines
+    let refs = review-refs $a.mirror
+    let topics = $refs | where ($it.ref | str starts-with $REVIEW)
+    let locked = $"mirror.(enc $a.name)" in $busy.locks
+    let gone = $refs | where {|r| $r.lref != "" and $r.lref not-in $have } | each {|r|
+      health-item (if $locked { "notice" } else { "action" }) review $"($a.name) ($r.ref)" "its layer ref is gone: the ref keeps revoked objects; run gc"
+    }
+    let stale = $topics | each {|t|
+      let old = approvals $a.mirror $t.ref | where oid != $t.oid | get user
+      if ($old | is-empty) { null } else {
+        health-item notice review $"($a.name) ($t.ref)" $"approval\(s\) at an older commit: ($old | str join ', ') \(a push whose post-receive did not finish\)"
+      }
+    } | compact
+    let fails = $ci | where audience == $a.name | group-by --to-table {|r| $"($r.topic) ($r.kind)" } | each {|g| $g.items | last } | where {|r| ($r.result starts-with fail) and ((try { $r.time | into datetime } catch { $since }) >= $since) } | each {|r|
+      health-item notice ci $"($a.name) ($r.topic)" $"($r.kind) CI ($r.result) at ($r.time), author ($r.author)"
+    }
+    let plan = review-gc-plan $state $a ((date now) - ($gc_days * 1day))
+    let recs = creator-records $state $a.name
+    let old_topics = $plan.drop | where ($it.ref | str starts-with $REVIEW)
+    let very_old = $old_topics | any {|t| $recs | where name == (creator-file $state $a.name $t.ref) | any {|r| $r.modified < ((date now) - (2 * $gc_days * 1day)) } }
+    let gc = if ($plan.drop | is-empty) and ($plan.lone | is-empty) { [] } else {
+      let sev = if $very_old { "action" } else { "notice" }
+      let why = if $very_old { $"; some are older than ($gc_days * 2) days: does the review gc timer run?" } else { "" }
+      [(health-item $sev review-gc $a.name $"review gc --older-than ($gc_days) would delete ($old_topics | length) topic\(s\), ($plan.drop | length) ref\(s\) in all and ($plan.lone | length) record\(s\)($why)")]
+    }
+    $gone ++ $stale ++ $fails ++ $gc
+  } | flatten
+}
+
+# Forge mode: the spool (forge data: only names, types and mtimes, no file
+# is opened) and the refused merges of forge.tsv.
+def health-forge [state: path, cfg: record, spool: any, since: datetime] {
+  let forges = $cfg.audiences | where {|a| is-forge $a }
+  let log = $state | path join review forge.tsv
+  let refused = if ($log | path exists) {
+    open --raw $log | lines | where ($it | is-not-empty) | each {|l| $l | split row "\t" } | where {|c| ($c | length) >= 8 and $c.7 == refused and ((try { $c.0 | into datetime } catch { $since }) >= $since) } | each {|c|
+      health-item notice forge $"($c.1) pull ($c.2)" $"merge refused at ($c.0): author ($c.3), merger ($c.4)"
+    }
+  } else { [] }
+  if ($forges | is-empty) and $spool == null { return $refused }
+  if $spool == null {
+    return ($refused | append (health-item notice forge ($forges | get name | str join ", ") "forge audience: pass --spool to check the mirror service"))
+  }
+  let sp = $spool | path expand
+  mut items = $refused
+  for d in [req work res] {
+    let p = $sp | path join $d
+    if ($p | path type) != dir { $items = $items | append (health-item action forge $"spool ($d)" "not a directory") }
+  }
+  let hb = entries $sp | where ($it.name | path basename) == heartbeat
+  let hb_max = ($FORGE_HEARTBEAT_MAX / 1sec) * 4
+  if ($hb | is-empty) {
+    $items = $items | append (health-item action forge "heartbeat" "no heartbeat: forge serve does not run; the forge refuses pushes")
+  } else if (age-s $hb.0.modified) > $hb_max {
+    $items = $items | append (health-item action forge "heartbeat" $"no heartbeat for (age-s $hb.0.modified) s: forge serve does not run; the forge refuses pushes")
+  }
+  let lock = entries $sp | where ($it.name | path basename) == serve.lock
+  if ($lock | is-not-empty) {
+    let h = read-lock $lock.0.name
+    let pid = if $h == null { 0 } else { parse-holder $h | get -o pid | default "0" | into int }
+    let here = $h != null and (parse-holder $h | get -o host) == (hostname)
+    if $here and not (proc-alive $pid) { $items = $items | append (health-item action forge "serve.lock" $"holder pid ($pid) does not run") }
+  }
+  let take = $FORGE_TAKE_TIMEOUT / 1sec
+  for d in [req work] {
+    for e in (entries ($sp | path join $d)) {
+      let n = $e.name | path basename
+      if $e.type != file {
+        $items = $items | append (health-item action forge $"($d)/($n)" $"a ($e.type) in the spool: only regular files are valid")
+        continue
+      }
+      if not ($n ends-with ".nuon") { continue }
+      let age = age-s $e.modified
+      if $d == req and $age > $take {
+        $items = $items | append (health-item action forge $"req/($n)" $"not taken for ($age) s: forge serve does not take requests")
+      } else if $d == work and $age > (lock-timeout) {
+        $items = $items | append (health-item notice forge $"work/($n)" $"in progress for ($age) s")
+      }
+    }
+  }
+  $items
+}
+
+# Hooks and alternates of each mirror (not a forge): without its hooks a
+# push to the mirror does not reach the upstream (no M1).
+def health-hooks [state: path, cfg: record] {
+  $cfg.audiences | where {|a| not (is-forge $a) } | each {|a|
+    let hooks = [pre-receive post-receive] | where {|h|
+      let f = $a.mirror | path join hooks $h
+      not (($f | path type) == file and (open --raw $f | str contains $"'($state)'"))
+    } | each {|h| health-item action hooks $"($a.name) ($h)" "missing, or for another state: run build again" }
+    let alt = if ($a.mirror | path join objects info alternates | path exists) { [(health-item action hooks $a.name "the mirror has objects/info/alternates; the service refuses it")] } else { [] }
+    $hooks ++ $alt
+  } | flatten
+}
+
+# What an operator must know to run the mirrors of one state, read only
+# (docs/secret-layers.md §8.2 Operations). Run it on the mirror host as
+# the operator: the output names audiences, branches, users, topics and
+# the layers of each mirror's refs, and counts upstream commits that may
+# be in hidden layers. It prints no upstream commit ID. The last line is
+# the summary, with counts only. Exit 0: ok (notices allowed); 1: an
+# item needs action; 2: a check could not run.
+def "main health" [
+  --state: path # State directory
+  --spool: path # Forge mode: the spool of `forge serve`
+  --max-lag: int = 300 # Seconds a mirror may lag behind the upstream before it needs action
+  --max-wait: int = 5 # Minutes a refresh request may wait before it needs action
+  --since: int = 24 # Hours of CI and forge merge failures to show
+  --gc-days: int = 30 # Days of `review gc --older-than` (the timer's value)
+  --nuon # Print one NUON record {summary, exit, mirrors, items}
+  --quiet # Print only the summary line (also no error text on stderr)
+] {
+  if $state == null { error make {msg: "health needs --state"} }
+  let state = $state | path expand
+  let cfg = try {
+    if not ($state | path join $MARK | path exists) { error make {msg: "not a mirror state directory"} }
+    config $state
+  } catch {|e|
+    print $"health: error: 0 action\(s\), 0 notice\(s\), 1 error\(s\)"
+    if not $quiet { print -e $"health: ($state): ($e.msg)" }
+    exit 2
+  }
+  let since_t = (date now) - ($since * 1hr)
+  # A failed check is an `error` item with a fixed text: the error of a
+  # git call on the builder could name a hidden layer. The text goes to
+  # stderr (not with --quiet).
+  let fail = {|check, e|
+    if not $quiet { print -e $"health: ($check): ($e.msg)" }
+    [(health-item error $check "" "the check failed (see stderr)")]
+  }
+  let run = {|check, body| try { do $body } catch {|e| do $fail $check $e } }
+  let st = try { health-state $state $max_wait } catch {|e| {items: (do $fail state $e), marks: []} }
+  let busy = {locks: (live-locks $state), scopes: (pending-scopes $state)}
+  let m = try { health-mirrors $state $cfg $max_lag $busy } catch {|e| {rows: [], items: (do $fail refresh $e)} }
+  let items = $m.items ++ (do $run drift { health-drift $state $cfg $busy $st.marks }) ++ $st.items ++ (do $run review { health-review $state $cfg $busy $since_t $gc_days }) ++ (do $run forge { health-forge $state $cfg $spool $since_t }) ++ (do $run hooks { health-hooks $state $cfg })
+  let n = {|s| $items | where severity == $s | length }
+  let errors = do $n error
+  let actions = do $n action
+  let code = if $errors > 0 { 2 } else if $actions > 0 { 1 } else { 0 }
+  let word = [ok action error] | get $code
+  let summary = $"health: ($word): ($actions) action\(s\), (do $n notice) notice\(s\), ($errors) error\(s\)"
+  if $nuon {
+    print ({summary: $summary, exit: $code, mirrors: $m.rows, items: $items} | to nuon)
+  } else {
+    if not $quiet {
+      if ($m.rows | is-not-empty) { print ($m.rows | table --width 160) }
+      if ($items | is-not-empty) { print ($items | sort-by {|i| [error action notice] | enumerate | where item == $i.severity | get 0.index } | table --width 160) }
+    }
+    print $summary
+  }
+  exit $code
+}
+
 def main [] {
-  print "usage: nu scripts/audience-mirror.nu build|refresh|gc|review list|review config|review gc|forge hook|forge install|forge serve|forge handle --help"
+  print "usage: nu scripts/audience-mirror.nu build|refresh|gc|health|review list|review config|review gc|forge hook|forge install|forge serve|forge handle --help"
 }
