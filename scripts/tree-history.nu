@@ -3,7 +3,8 @@
 # scripts/tree-scale.nu, then N synthetic commits on top, and for each N
 # the size of a `layer clone` (commits, trees, blobs, pack files) and the
 # times of clone, enter, `git status`, `git log`, fetch and merge. With
-# --tree0, the same with `--filter=tree:0` (plain Git) at the largest N.
+# --tree0, paired runs of `layer clone` with `--filter=tree:0` and with
+# blob:none at each N, with the lazy fetches of each step (trace2).
 # With --jj, the jj steps (scripts/jj-tree.nu) at the smallest and the
 # largest N. Results: docs/scale.md, "Tree clone and history depth".
 #
@@ -24,8 +25,9 @@
 # own upstream with only that prefix. At 10k, one clone before the
 # repack shows the effect of the fast-import packs.
 #
-# Before each timed step: load over 12, wait; free disk under 55 GB,
-# stop. A run during which the machine slept is discarded.
+# Before each timed step: load 10 or more, wait; free disk under 55 GB,
+# stop. A run during which the machine slept is discarded; with --tree0
+# also a run with a load over 14 after one of its steps.
 #
 # The script makes its work folder (with a marker file), deletes each
 # clone after its run, and the work folder at the end (unless --keep).
@@ -39,6 +41,10 @@ const MARKER = ".tree-history-work"
 const GB = 1_000_000_000
 const U32 = 4294967296
 const NO_MAINT = ["-c" "maintenance.auto=false" "-c" "gc.auto=0"]
+# Start a timed step only under this 1-minute load; discard a run when
+# the load after one of its steps is over LOAD_DISCARD.
+const LOAD_START = 10.0
+const LOAD_DISCARD = 14.0
 
 def --wrapped git-in [dir: path, ...args: string] {
   ^git -C $dir ...$args
@@ -143,24 +149,31 @@ def grow [mono: path, seed: int, layers: list, from: int, to: int] {
 }
 
 # `refs/bench/next`: one commit on `main` that changes 3 files of org/r7,
-# outside refs/heads so that a clone does not fetch it.
+# outside refs/heads so that a clone does not fetch it. `refs/bench/next2`:
+# one more commit on top of it that changes 3 files of org/r9.
 def make-next [mono: path] {
-  let ops = 0..<3 | each {|f| inline $"org/r7/src/d($f)/f($f).rs" $"next ($f)\n" } | str join
-  $"commit refs/bench/next\ncommitter Dev <t@example.invalid> 1900000000 +0000\ndata 5\nnext\nfrom refs/heads/main^0\n($ops)\n" | git-in $mono fast-import --quiet --force
+  let ops = {|l| 0..<3 | each {|f| inline $"org/($l)/src/d($f)/f($f).rs" $"next ($f)\n" } | str join }
+  let c1 = $"commit refs/bench/next\nmark :1\ncommitter Dev <t@example.invalid> 1900000000 +0000\ndata 5\nnext\nfrom refs/heads/main^0\n(do $ops r7)\n"
+  let c2 = $"commit refs/bench/next2\ncommitter Dev <t@example.invalid> 1900000030 +0000\ndata 6\nnext2\nfrom :1\n(do $ops r9)\n"
+  $c1 + $c2 | git-in $mono fast-import --quiet --force
 }
 
 def avail-bytes [] {
   (^df -k /System/Volumes/Data | lines | last | split row -r '\s+' | get 3 | into int) * 1024
 }
 
-# Stop when the disk is short; wait while the load is high.
+def load1 [] {
+  ^uptime | parse -r 'load averages?: (?<a>[\d.]+)' | get a.0 | into float
+}
+
+# Stop when the disk is short; wait while the load is 10 or more.
 def preflight [] {
   if (avail-bytes) < 55 * $GB {
     error make {msg: $"disk: ((avail-bytes) / $GB | math round --precision 1) GB free, under 55 GB: stop"}
   }
   loop {
-    let load = ^uptime | parse -r 'load averages?: (?<a>[\d.]+)' | get a.0 | into float
-    if $load <= 12.0 { return $load }
+    let load = load1
+    if $load < $LOAD_START { return $load }
     print $"load ($load), wait 60 s"
     sleep 60sec
   }
@@ -180,7 +193,7 @@ def timed [cwd: path, what: string, run: closure] {
   if $r.exit_code != 0 {
     error make {msg: $"($what) failed:\n($r.stderr)"}
   }
-  {secs: $secs, out: $r.stdout}
+  {secs: $secs, out: $r.stdout, load: (load1)}
 }
 
 # Bytes of the files under `dir`.
@@ -191,7 +204,6 @@ def bytes [dir: path] {
 def pack-dir [clone: path] { $clone | path join .git objects pack }
 # Bytes of the object store: packs and loose objects.
 def pack-bytes [clone: path] { bytes ($clone | path join .git objects) }
-def pack-count [clone: path] { ls (pack-dir $clone) | where name =~ '\.pack$' | length }
 
 # Objects of a repo by type: count and bytes on disk.
 def objects [repo: path] {
@@ -237,8 +249,8 @@ def remove-dir [dir: path] {
 }
 
 # Point `main` of the upstream at `next`, run `fetch`, point it back.
-def with-next [mono: path, tip: string, fetch: closure] {
-  git-in $mono update-ref refs/heads/main refs/bench/next
+def with-next [mono: path, tip: string, fetch: closure, --ref: string = "refs/bench/next"] {
+  git-in $mono update-ref refs/heads/main $ref
   let r = try { do $fetch } catch {|e| git-in $mono update-ref refs/heads/main $tip; error make {msg: $e.msg} }
   git-in $mono update-ref refs/heads/main $tip
   $r
@@ -310,41 +322,129 @@ def measure [bin: path, mono: path, work: path, n: int, runs: int] {
   {n: $n, tip: $tip, runs: $done, times: (summary $done), cloned: $cloned, repacked: $repacked, levels: $levels}
 }
 
-# One run of the tree:0 steps with plain Git. Arm `lazy`: fetch with the
-# clone's filter (tree:0), then the merge fetches the trees it needs.
-# Arm `blobless`: fetch with `--filter=blob:none`, so the server sends
-# the new trees against the commits the clone has.
-def tree0-once [mono: path, clone: path, tip: string, arm: string] {
-  let load = preflight
+# Fetches of missing objects in the trace2 events of one step: `fetches`
+# (by Git or by layer), `lazy` (the ones Git started itself), and `git`,
+# the number of top-level Git commands.
+def trace-counts [file: path] {
+  if not ($file | path exists) { return {fetches: 0, lazy: 0, git: 0} }
+  let ev = open --raw $file | lines | each {|l| $l | from json }
+  rm $file
+  let fetch = $ev | where {|e| $e.argv? | default [] | any {|a| $a == "fetch.negotiationAlgorithm=noop" } }
+  {
+    fetches: ($fetch | where event == "start" | length)
+    lazy: ($fetch | where event == "child_start" | length)
+    git: ($ev | where event == "start" | where {|e| not ($e.sid | str contains "/") } | length)
+  }
+}
+
+# A timed step with its trace2 counts and the bytes it adds to the
+# object store of `clone`.
+def step [cwd: path, clone: path, what: string, run: closure] {
+  let tf = $clone | path dirname | path join "trace2.json"
+  let before = if ($clone | path join .git objects | path exists) { pack-bytes $clone } else { 0 }
+  let t = with-env {GIT_TRACE2_EVENT: $tf} { timed $cwd $what $run }
+  {secs: $t.secs, load: $t.load, bytes: ((pack-bytes $clone) - $before)} | merge (trace-counts $tf)
+}
+
+# A `git` for `layer clone` that swaps `--filter=blob:none` of `git clone`
+# for `--filter=$BENCH_FILTER`. Both filters go through it, so both pay
+# its start time.
+def write-shim [dir: path] {
+  let real = which -a git | where type == external | get path.0
+  mkdir $dir
+  let body = [
+    $"#!($nu.current-exe)"
+    "def --wrapped main [...args] {"
+    "  let f = $env.BENCH_FILTER"
+    "  let a = if (\"clone\" in $args) { $args | each {|x| if $x == \"--filter=blob:none\" { $\"--filter=\($f\)\" } else { $x } } } else { $args }"
+    $"  exec ($real) ...$a"
+    "}"
+  ] | str join "\n"
+  $body + "\n" | save -f ($dir | path join git)
+  chmod +x ($dir | path join git)
+}
+
+# One run of `layer clone` with `filter` (blob:none or tree:0) through
+# the shim, then the daily steps. `fetch`: a fetch of one upstream commit
+# with the clone's filter, then its merge. `fetch_bl`: the same with
+# `--filter=blob:none`. `log_walk` walks `walk` commits that do not
+# change `layer`; `log_full` (blob:none only) finds its last change.
+# Returns null when the run crossed a sleep or a load over LOAD_DISCARD.
+def compare-once [bin: path, mono: path, clone: path, tip: string, filter: string, shim: path, walk: int, layer: string] {
   let start = date now
   let wake = waketime
   let work = $clone | path dirname
-  let at = {|| {bytes: (pack-bytes $clone), packs: (pack-count $clone), trees: (objects $clone | where type == tree | get count.0? | default 0)} }
   mut rows = {}
-  let r = timed $work "clone" { ^git clone -q --filter=tree:0 --no-checkout $"file://($mono)" $clone }
-  touch ($clone | path join .git $MARKER)
-  $rows = ($rows | insert clone $r.secs | insert after_clone (do $at))
-  let r = timed $clone "init" {
-    ^git sparse-checkout init --cone --sparse-index
-    ^git read-tree -mu HEAD
+  let r = with-env {PATH: ($env.PATH | prepend $shim), BENCH_FILTER: $filter} {
+    step $work $clone "clone" { ^$bin clone --no-fsmonitor $"file://($mono)" $clone }
   }
-  $rows = ($rows | insert init $r.secs | insert after_init (do $at))
-  let r = timed $clone "set org/r1" { ^git sparse-checkout set org/r1 }
-  $rows = ($rows | insert enter_leaf $r.secs | insert after_enter (do $at))
+  touch ($clone | path join .git $MARKER)
+  let got = git-in $clone config remote.origin.partialclonefilter | str trim
+  if $got != $filter { error make {msg: $"the clone has filter ($got), want ($filter)"} }
+  $rows = ($rows | insert clone $r | insert git_bytes (bytes ($clone | path join .git)))
+  $rows = ($rows | insert enter_leaf (step $clone $clone "enter org/r1" { ^$bin --repo $clone enter ($clone | path join org r1) }))
+  $rows = ($rows | insert status_first (step $clone $clone "status" { ^git status --porcelain }))
+  $rows = ($rows | insert enter_middle (step $clone $clone "enter org/r3" { ^$bin --repo $clone enter ($clone | path join org r3) }))
   timed $clone "status" { ^git status --porcelain } | ignore
-  $rows = ($rows | insert status_warm (timed $clone "status" { ^git status --porcelain }).secs)
-  $rows = ($rows | insert log1 (timed $clone "log -1" { ^git log -1 --format=%H }).secs)
-  let flt = if $arm == "blobless" { ["--filter=blob:none"] } else { [] }
-  let f = with-next $mono $tip { timed $clone "fetch" { ^git ...$NO_MAINT fetch -q ...$flt origin } }
-  $rows = ($rows | insert fetch $f.secs | insert after_fetch (do $at))
-  let r = timed $clone "merge" { ^git ...$NO_MAINT merge -q --ff-only origin/main }
-  $rows = ($rows | insert merge $r.secs | insert after_merge (do $at))
-  let r = timed $clone "log -3 -- org" { ^git log -3 --format=%H -- org }
-  $rows = ($rows | insert log_path $r.secs | insert after_log_path (do $at))
-  let objs = objects $clone
+  let st = timed $clone "status" { ^git status --porcelain }
+  if ($st.out | str trim) != "" { error make {msg: $"git status is not clean:\n($st.out)"} }
+  $rows = ($rows | insert status_warm (step $clone $clone "status" { ^git status --porcelain }))
+  $rows = ($rows | insert fetch (with-next $mono $tip { step $clone $clone "fetch" { ^git ...$NO_MAINT fetch -q origin } }))
+  $rows = ($rows | insert merge (step $clone $clone "merge" { ^git ...$NO_MAINT merge -q --ff-only origin/main }))
+  $rows = ($rows | insert fetch_bl (with-next --ref refs/bench/next2 $mono $tip { step $clone $clone "fetch --filter=blob:none" { ^git ...$NO_MAINT fetch -q --filter=blob:none origin } }))
+  $rows = ($rows | insert merge_bl (step $clone $clone "merge" { ^git ...$NO_MAINT merge -q --ff-only origin/main }))
+  let head = git-in $clone rev-parse HEAD | str trim
+  let want = git-in $mono rev-parse refs/bench/next2 | str trim
+  if $head != $want { error make {msg: $"HEAD is ($head), want next2 ($want)"} }
+  $rows = ($rows | insert log_head (step $clone $clone "log -1 -- org/r9" { ^git log -1 --format=%H -- org/r9 }))
+  $rows = ($rows | insert log_walk (step $clone $clone $"log -1 HEAD~($walk)..HEAD -- ($layer)" { ^git log -1 --format=%H $"HEAD~($walk)..HEAD" -- $layer }))
+  if $filter == "blob:none" {
+    $rows = ($rows | insert log_full (step $clone $clone $"log -1 -- ($layer)" { ^git log -1 --format=%H -- $layer }))
+  }
+  let end = date now
   remove-dir $clone
-  if (waketime) != $wake { print "tree:0 run crossed a sleep, discarded"; return null }
-  $rows | insert arm $arm | insert load $load | insert start ($start | format date "%H:%M:%S") | insert objects $objs
+  let r = $rows
+  let max_load = $r | columns | where {|c| ($r | get $c | describe) starts-with "record" } | each {|c| $r | get $c | get load } | math max
+  let times = $"($start | format date '%H:%M:%S')-($end | format date '%H:%M:%S')"
+  if (waketime) != $wake { print $"($filter) run ($times) crossed a sleep, discarded"; return null }
+  if $max_load > $LOAD_DISCARD { print $"($filter) run ($times): load ($max_load), discarded"; return null }
+  $r | insert filter $filter | insert start ($start | format date "%Y-%m-%d %H:%M:%S") | insert end ($end | format date "%H:%M:%S") | insert max_load $max_load
+}
+
+const STEPS = [clone enter_leaf status_first enter_middle status_warm fetch merge fetch_bl merge_bl log_head log_walk log_full]
+
+def compare-summary [runs: list] {
+  $runs | group-by filter | items {|f, rs|
+    $STEPS | where {|s| $s in ($rs.0 | columns) } | each {|s|
+      let xs = $rs | get $s
+      {filter: $f, step: $s, median: ($xs.secs | math median), min: ($xs.secs | math min), max: ($xs.secs | math max), fetches: ($xs.fetches | math median), lazy: ($xs.lazy | math median), git: ($xs.git | math median), bytes: ($xs.bytes | math median)}
+    }
+  } | flatten
+}
+
+# Paired runs of both filters at the current upstream, interleaved.
+def compare [bin: path, mono: path, work: path, n: int, runs: int, shim: path, walk: int] {
+  # HEAD~walk must exist: HEAD is next2, two commits above the tip.
+  let walk = [$walk ($n + 2)] | math min
+  let tip = git-in $mono rev-parse refs/heads/main | str trim
+  make-next $mono
+  let layer = "org/r1"
+  let last = git-in $mono log -1 --format=%H refs/heads/main -- $layer | str trim
+  let depth = git-in $mono rev-list --count $"($last)..refs/bench/next2" | into int
+  let clone = $work | path join clone
+  mut done = []
+  while ($done | length) < 2 * $runs {
+    for f in ["blob:none" "tree:0"] {
+      if ($done | where filter == $f | length) < $runs {
+        let r = compare-once $bin $mono $clone $tip $f $shim $walk $layer
+        if $r != null {
+          print $"N=($n) ($f) ($r.start)-($r.end) load <= ($r.max_load)"
+          $done = ($done | append $r)
+        }
+      }
+    }
+  }
+  {n: $n, tip: $tip, layer: $layer, depth: $depth, walk: $walk, runs: $done, summary: (compare-summary $done)}
 }
 
 # Repack an upstream as a server does: one pack with bitmaps, and a
@@ -387,7 +487,8 @@ def main [
   --seed: int = 1
   --out: path            # Write the results (nuon) here after each step
   --jj: path             # Also run the jj steps at the smallest and the largest N
-  --tree0                # Also run the tree:0 steps at the largest N
+  --tree0                # Compare `layer clone` with --filter=tree:0 and blob:none at each N, instead of the blob:none measures
+  --walk: int = 10       # With --tree0: commits that the bounded `git log -- <layer>` walks
   --window: int = 10     # Delta window of the upstream repack (the recorded run used 250)
   --resume               # Keep the upstream of an earlier run of this script and grow it from its size
   --keep                 # Keep the work folder
@@ -412,6 +513,7 @@ def main [
   # upload-pack packs for each clone and fetch: 2 threads, not all cores.
   git-in $mono config pack.threads "2"
   let layers = layers $repos $files
+  if $tree0 { write-shim ($work | path join shim) }
   # Commits on top of the generated commit (one linear branch).
   mut have = (git-in $mono rev-list --count refs/heads/main | into int) - 1
   if $resumed { print $"resume: the upstream has ($have) commits of history" }
@@ -439,7 +541,7 @@ def main [
       let t = date now
       grow $mono $seed $layers $have $n
       $grow_s = ((date now) - $t) / 1sec | math round
-      if $n == 10000 and $have < $n {
+      if $n == 10000 and $have < $n and not $tree0 {
         let c = $work | path join raw
         ^git clone -q --filter=blob:none --no-checkout $"file://($mono)" $c
         touch ($c | path join .git $MARKER)
@@ -457,27 +559,26 @@ def main [
     if $n > 0 and $src == $mono { $per_commit = ([3000 ($up // $n)] | math max) }
     print $"N=($n): grow ($grow_s) s, upstream ($up | into filesize)"
     let runs = if $n >= 30000 { 3 } else { 5 }
-    let m = measure $bin $src $work $n $runs | insert grow_s $grow_s | insert upstream $up
-    print $"N=($n) tip ($m.tip)"
-    print ($m.times | table --index false)
-    print ($m.cloned.objects | table --index false)
-    print ($m.levels | table --index false)
-    $results = ($results | append $m)
+    if $tree0 {
+      let c = compare $bin $src $work $n $runs ($work | path join shim) $walk | insert grow_s $grow_s | insert upstream $up
+      print $"N=($n) tip ($c.tip), ($c.layer) last changed ($c.depth) commits before HEAD"
+      print ($c.summary | table --index false)
+      print ($c.runs | select filter git_bytes | table --index false)
+      $results = ($results | append $c)
+    } else {
+      let m = measure $bin $src $work $n $runs | insert grow_s $grow_s | insert upstream $up
+      print $"N=($n) tip ($m.tip)"
+      print ($m.times | table --index false)
+      print ($m.cloned.objects | table --index false)
+      print ($m.levels | table --index false)
+      $results = ($results | append $m)
+    }
     do $save $results
     if $jj != null and ($n == ($steps | math min) or $n == $largest) {
       let r = jj-steps ($jj | path expand) $src $work
       print ($r.rows | table --index false)
       $results = ($results | append {n: $n, jj: $r.rows})
       do $save $results
-    }
-    if $tree0 and $n == $largest {
-      let tip = git-in $src rev-parse refs/heads/main | str trim
-      for arm in [lazy blobless] {
-        let runs = repeat 3 { tree0-once $src ($work | path join t0) $tip $arm }
-        print ($runs | reject objects | table --index false)
-        $results = ($results | append {n: $n, tree0: $runs})
-        do $save $results
-      }
     }
     if $src != $mono { remove-dir $src }
   }
