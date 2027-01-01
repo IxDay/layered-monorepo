@@ -16,6 +16,11 @@ Follow-up (2027-01-01): revocation deletes the pull request refs of the
 revoked layer, also those of an AGit push that runs during the
 revocation. Decisions D20-D21.
 
+Follow-up (2027-01-01): a running `forge serve` keeps `serve.lock` for
+as long as it runs; before, a second `serve` took it over after the
+600 s lock timeout. Every lock holder now refreshes its lock. Decision
+D22.
+
 ## 1. How to run
 
 ```sh
@@ -85,8 +90,10 @@ nu scripts/audience-mirror.nu forge serve --state state --spool spool &
   (`{code, stderr}`), `heartbeat` (touched on each poll). A request that
   `serve` does not take in 30 s is withdrawn. A taken request is always
   waited for, because the service may push to the upstream. `serve` runs
-  once per spool (`serve.lock`). After a restart it answers the requests
-  left in `work/` with a refusal and never runs them again.
+  once per spool (`serve.lock`). A thread of `serve` refreshes the lock
+  for as long as the process lives (D22), and the loop stops if the lock
+  is no longer its own. After a restart it answers the requests left in
+  `work/` with a refusal and never runs them again.
 - **Objects.** The forge hook packs the pushed commits (`git
   pack-objects --revs`, minus the layer tips of the forge repo) from the
   push quarantine. The service indexes the pack into the builder with
@@ -212,7 +219,7 @@ script and the e2e group), six questions.
 | D14 | Full split | The service pushes the refresh to the forge over HTTP as a bot user; it reads the forge refs with `ls-remote`; it never opens the forge repo | all four | (b) "Forgejo pulls" needs a forge-side sync process (a Forgejo pull mirror is read-only: no pull requests) and moves the compare-and-swap out of the state, where the inflight markers are. (c) "git on a copy with the config off" cannot work: receive-pack into the real repo still reads its `config`. (a) keeps the lease, the inflight marker (FR1) and the lock order; Forgejo also keeps its branch table (FG10). |
 | D15 | Branch protection on `layer/**` | Off | all four | Forgejo refuses a delete of a protected branch absolutely, and a non-fast-forward unless allowlisted (`routers/private/hook_pre_receive.go`). The bot must delete the ref of a revoked layer. The forge hook already refuses git deletes and non-fast-forwards of users. The API delete runs `git branch -D` with no hook (`services/repository/branch.go`): it removes a ref that the audience may read anyway, and the next refresh restores it (FG9). |
 | D16 | Objects of a revoked layer in the forge repo | The forge hook's post-receive of a bot push with a delete runs the gc in the forge's own repo; the refresh checks its `forge: gc: done` line | all four | Runs before the bot push returns, like the old service gc. Forgejo's cron gc has no fixed time; a forge daemon adds a process. |
-| D17 | Stale locks without `/bin/ps` | Holder `pid=..;host=..;since=..`; dead only when `kill -0` says "No such process" (C locale); otherwise the timeout | all four (F2 also: a `ps` start-time check on the stale path) | A reused PID only delays a take-over until the timeout; it never makes a second holder. The nushell `ps` costs about 200 ms per call. Nushell has no flock. |
+| D17 | Stale locks without `/bin/ps` | Holder `pid=..;host=..;since=..`; dead only when `kill -0` says "No such process" (C locale); otherwise the timeout | all four (F2 also: a `ps` start-time check on the stale path) | A reused PID only delays a take-over until the timeout; it never makes a second holder. The nushell `ps` costs about 200 ms per call. Nushell has no flock. D22 counts the timeout from the holder's last refresh. |
 | D18 | Service sandbox | Writes only to the state, the upstream, the spool and the service's own mirrors (and `/dev`); reads denied for the forge's repos, database, `app.ini`, hook token and the test secrets; `TMPDIR` in the state. The e2e wraps `forge serve`, every service command and the upstream post-receive; the post-receive shim exits first for a push-back (a nested `sandbox-exec` fails) | C1, C2, F1 (F2: route the upstream refresh through `serve` instead) | The post-receive of a push-back does nothing and already runs in the service sandbox. Routing every refresh through `serve` is a larger change; production on Linux uses the OS users of §6 item 1, where `sandbox-exec` does not exist. |
 | D19 | Hardening from the review | The bot check in both hooks before any spool I/O; `forge.nuon` must name the bot; the `LAYER_MIRROR_REFRESH` skip of the forge hook is gone; every git call to the forge in a clean env with the token in an env header, no redirects, no credential helper; the `ls-remote` answer is validated; spool files must be regular files (request at most 1 MB) | all four (each item from one or more) | Without the bot check in the post-receive, the refresh would wait for itself until the lock timeout (C1, C2, F1, F2). The refresh inherits the env of its caller (C2: `url.insteadOf`, `http.proxy`), so FE1b tests that. The spool is forge data (F2: a symlink or a FIFO). |
 
@@ -264,6 +271,52 @@ Reviewer facts checked (third round):
 - F1, F2: tags of a gone layer also keep objects. Not changed: a user tag
   needs the API (FG9 writes one without the hook); §6 item 5 keeps it.
 
+Fourth round (2027-01-01, owner instruction: a running `forge serve`
+keeps its lock; a dead one loses it; a hung one is reported, not
+replaced; fix other long-held locks the same way). Found by the health
+work: `forge serve` took `serve.lock` once and never renewed `since`, so
+after 600 s a second `serve` took over the lock of a live one. Same four
+reviewers (bundle: a brief with the options and the lock code).
+
+| # | Choice | Taken | Votes | Reason |
+|---|---|---|---|---|
+| D22 | Lock of a long holder | The age of a lock is the mtime of its symlink. A thread of the holder (`lock-keep`, a nushell job) touches the symlink every quarter of the timeout (at least each second) while the process lives, and stops when the lock is no longer its own. For every lock: `with-lock`, `request-refresh`, `forge serve`. A waiter judges a lock again under the `.takeover` guard. `serve` stops when its lock is no longer its own. Health: a live holder over the timeout is an action ("keeps the lock: hangs or runs long"); an old heartbeat with a live, refreshed `serve.lock` is an action ("holds serve.lock but hangs: restart it") | serve: C1, F1 (C2: the loop touches the lock; F2: the loop rewrites `since`). Other locks: C1, C2, F1 (F2: leave them) | D17 holds for long holds too: a live holder is never replaced, and a dead or reused PID only delays. A lock refreshed by the loop (C2, F2) replaces a hung `serve` after 600 s, and the owner wants a hung `serve` reported, not replaced. Dead-only for `serve.lock` (option B) blocks for ever on a reused PID after a reboot, or on another host (C1, F1, F2). The same gap existed for gc or a full refresh longer than the timeout (§3 second round). |
+
+Reviewer facts checked (fourth round):
+
+- C2 (experiments, nushell 0.117 on macOS): a job keeps running while the
+  main thread runs an external, `complete` or `sleep`; all jobs end with
+  the process (normal end, `exit`, an uncaught error); `touch
+  --no-deref` sets the symlink's own mtime and creates nothing on a
+  missing path (it raises, so the thread stops); `ls -a <symlink>` gives
+  the symlink's own mtime. Checked again here (manual `serve` run: the
+  lock 7 s old by `since`, mtime 1 s old).
+- C2: `try`/`catch` does not end a job, and `job kill` can raise for a
+  job that ends meanwhile. Taken: `lock-release` kills the thread in a
+  `try` before the `rm`, on the normal and on the error path.
+- C2, F1: `take-over` compared only the target, so it could remove a
+  lock that its holder refreshed after the first look (a frozen holder
+  that woke up). Taken: the waiter judges the lock again under the guard.
+- F1, F2: a `serve` whose lock went to another process must stop.
+  Taken: the loop checks the lock each second (K5).
+- Not taken (F1): a boot ID in the holder record and a waiter that
+  watches a lock for a full timeout before it takes it over (against a
+  frozen holder or clock skew). A frozen holder can still lose its lock
+  (SIGSTOP, a host that sleeps for longer than the timeout); §8.2 of
+  `docs/secret-layers.md` says so. The guard breaker race of the second
+  round stays out of scope.
+- Not taken (F2): leave the other locks. A gc or a full refresh over the
+  timeout had the same double-holder bug.
+- Cost: an upgrade from a version that judges by `since` can take over a
+  lock of a new holder; stop all hooks, timers and `serve` first.
+
+Runs (D22, two runs each, the second after a rebase with a fresh
+`layer` build): all non-forge groups, 61 of 61 PASS (the 58 earlier
+cases and K5, K6, H8); group F, 26 PASS and the FG9 tag INFO, FL1 rounds
+in 9.2-11.2 s with no take-over. Main's script with the new e2e (groups K
+and H): K5, K6 and H8 fail, as do K3 and K4 (they now expect the new
+text "not refreshed for").
+
 ## 4. How the five conditions are met
 
 | # | Condition | Built | Test |
@@ -299,6 +352,9 @@ Reviewer facts checked (third round):
 | FB1 | A bot push moves the forge ref with 0 spool requests; a wrong bot ID: the refresh is refused ("unknown forge user") in 2.1 s; fixed: the next refresh lands | PASS |
 | FG11 | Renames | PASS |
 | FL1 | 3 rounds of a forge merge + 2 refreshes + gc at once (2 s hold in each branch refresh): all done in 9.8-11.6 s (two runs), merges land, no take-over, no lock file left | PASS |
+| K5 (D22, group K, no Forgejo) | Lock timeout 4 s. `serve` A holds `serve.lock` for more than 5 s by `since`, its mtime at most 2 s old; `serve` B is refused ("another forge serve holds") and the lock target stays A's. After SIGKILL of A, `serve` C takes over at once ("holder pid <A> does not run"). A foreign lock put in C's place: C stops ("another process took over") and leaves it. Main's script fails this case: B takes over A's lock | PASS |
+| K6 (D22, group K) | Lock timeout 4 s, 7 s hold in each branch refresh: a second `refresh` waits 15.7 s for the first and takes nothing over; both exit 0, no lock file left. Main's script fails: the second takes over | PASS |
+| H8 (D22, group H) | Spool with a `serve.lock` of a live PID, 3600 s old by `since`, fresh mtime, and an old heartbeat: action "forge serve pid <pid> holds serve.lock but hangs: restart it", no `serve.lock` item. The same lock not refreshed (mtime 2020): action "stale: not refreshed for ..." and "forge serve does not run". Main's script fails: it says "does not run" for the live holder | PASS |
 | FV1 | Revocation: product leaves the public allowlist; the bot deletes its ref; `forge-gc` deletes the ref of the open pull request p1; the AGit pushes of p2 and p3 wait in their post-receive and `forge-gc` leaves them (test file), then p2's check deletes p2 (exit 0, message); p3 with its check off (control) keeps its ref and product objects; after the control's ref goes, 47 objects only product reached, 0 left in the forge; 0 unreachable objects | PASS |
 
 A merge that lands takes 5.0-7.3 s (FG6 and FG7, three runs) on the

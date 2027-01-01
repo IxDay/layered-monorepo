@@ -1,11 +1,11 @@
 #!/usr/bin/env nu
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
 # loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
-# killed push-back and stale locks (K1-K4), release branches (B1-B4), gc
+# killed push-back and stale locks (K1-K6), release branches (B1-B4), gc
 # (GC1), a public push that breaks only a hidden layer (N1), review
 # topics with approvals, merges, policy, topic CI and gc (RV1-RV18, RV9b,
 # docs/secret-layers.md §10), revocation (A1-A5), the operator's `health`
-# (H1-H7, last) and a throughput run (T1, `--bench`). Group F (opt-in, `--only F`): the forge mode with
+# (H1-H8, last) and a throughput run (T1, `--bench`). Group F (opt-in, `--only F`): the forge mode with
 # Forgejo (FG0-FG11, FG7b, FR1, FE1, FI1-FI2, FH1, FS1, FB1, FL1, FV1,
 # docs/review-forge.md). Tools:
 # `mise install` (josh-filter), `cargo build --release` (layer, example
@@ -1448,27 +1448,32 @@ def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
   let lock = lock-path $state refresh
   mut results = []
 
-  title "K3 locks from another host, older than the timeout: the refresh lock, then the lock of main"
+  # The age of a lock is the mtime of the symlink, which its holder
+  # refreshes: `touch -h` makes these locks one that nobody refreshed.
+  title "K3 locks from another host, not refreshed for longer than the timeout: the refresh lock, then the lock of main"
   let old = (date now | format date "%s" | into int) - 3600
   ^ln -s $"pid=1;start=x;host=elsewhere.invalid;since=($old)" $lock
+  ^touch -h -t 202001010000 $lock
   let r = ^nu $script refresh --state $state | complete
   print-lines "  refresh: " ($r.stderr | str trim)
-  let refresh_ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(held for") and not (lock-left $state)
+  let refresh_ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(not refreshed for") and not (lock-left $state)
   ^ln -s $"pid=1;start=x;host=elsewhere.invalid;since=($old)" (lock-path $state "branch.main")
+  ^touch -h -t 202001010000 (lock-path $state "branch.main")
   cd $clone
   ^git pull -q --ff-only
   write platform/server.txt 'k3'
   ^git commit -qam "platform: k3"
   let r = ^git push origin HEAD:layer/platform/main | complete
   print-lines "  push: " ($r.stderr | lines | where ($it =~ 'mirror:|->') | str join "\n")
-  let push_ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(held for") and (count-subject $mono main "platform: k3") == 1 and (tips-ok $state [$pub $vlt]) and not (lock-left $state)
+  let push_ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(not refreshed for") and (count-subject $mono main "platform: k3") == 1 and (tips-ok $state [$pub $vlt]) and not (lock-left $state)
   print $"  refresh took over: ($refresh_ok); push took over and landed: ($push_ok)"
   $results = $results | append {id: "K3 old foreign locks", result: (verdict ($refresh_ok and $push_ok))}
 
   # A live holder (this process), then pid 1 (`kill -0` gives "Operation
-  # not permitted": alive, not "No such process"). Each waits for the
-  # timeout; neither is taken over as dead.
-  title "K4 a live holder on this host (and pid 1, another user's process), past a 2 s timeout"
+  # not permitted": alive, not "No such process"). Neither refreshes the
+  # lock (a reused pid), so each waits for the timeout; neither is taken
+  # over as dead.
+  title "K4 a live holder on this host (and pid 1, another user's process) that does not refresh, past a 2 s timeout"
   let k4 = [$nu.pid 1] | each {|pid|
     ^ln -s $"pid=($pid);host=(sys host | get hostname);since=(date now | format date '%s')" $lock
     let t0 = date now
@@ -1476,11 +1481,112 @@ def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
     let waited = ((date now) - $t0) / 1sec
     print-lines "  " ($r.stderr | str trim)
     print $"  holder pid ($pid): waited ($waited | math round --precision 1) s"
-    $r.exit_code == 0 and $waited >= 2 and ($r.stderr =~ "held for") and not ($r.stderr =~ "does not run") and not (lock-left $state)
+    $r.exit_code == 0 and $waited >= 2 and ($r.stderr =~ "not refreshed for") and not ($r.stderr =~ "does not run") and not (lock-left $state)
   }
   let ok = $k4 | all { $in }
   $results = $results | append {id: "K4 live holder timeout", result: (verdict $ok)}
+  $results = $results | append (serve-lock-case $work $state)
+  $results = $results | append (long-hold-case $work $state)
   $results
+}
+
+# Poll `cond` every 100 ms for up to `secs` seconds. Returns whether it
+# became true.
+def wait-until [cond: closure, secs: int] {
+  let t0 = date now
+  loop {
+    if (do $cond) { return true }
+    if ((date now) - $t0) > ($secs * 1sec) { return false }
+    sleep 100ms
+  }
+}
+
+# Target of a symlink, or "" if there is none.
+def link-of [p: path] { ^readlink $p | complete | get stdout | str trim }
+
+def holder-field [p: path, k: string] {
+  link-of $p | split row ";" | parse "{k}={v}" | where k == $k | get -o 0.v | default "0" | into int
+}
+
+# Seconds since the mtime of the symlink itself (its holder's refresh).
+def link-age [p: path] {
+  (date now | format date "%s" | into int) - (ls -a $p | get 0.modified | format date "%s" | into int)
+}
+
+# K5: a `forge serve` holds serve.lock for longer than the lock timeout
+# (4 s here) and refreshes it, so a second serve is refused; after a
+# SIGKILL a new serve takes it over at once; a serve whose lock is taken
+# from it stops. Each step waits for a condition with a deadline; a serve
+# left running by a failure is killed by its PID (from the lock).
+def serve-lock-case [work: path, state: path] {
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let sp = $work | path join k5-spool
+  let lk = $sp | path join serve.lock
+  let t = {AUDIENCE_MIRROR_LOCK_TIMEOUT: "4"}
+  title "K5 forge serve: a live serve past the 4 s timeout keeps serve.lock; a killed one loses it; one that lost it stops"
+  let serve = {|log|
+    job spawn { with-env $t { ^nu $script forge serve --state $state --spool $sp | complete } | to nuon | save --force $log } | ignore
+  }
+  let log_a = $work | path join k5-a.nuon
+  do $serve $log_a
+  let up = wait-until { ($lk | path type) == symlink and ($sp | path join heartbeat | path exists) } 60
+  let a = holder-field $lk pid
+  let a_link = link-of $lk
+  # Older than the timeout by `since`, and refreshed since then.
+  let kept = $up and (wait-until { ((date now | format date "%s" | into int) - (holder-field $lk since)) > 5 and (link-age $lk) <= 2 } 60)
+  let log_b = $work | path join k5-b.nuon
+  do $serve $log_b
+  let b_done = wait-until { $log_b | path exists } 30
+  let b = if $b_done { open $log_b } else { {exit_code: -1, stderr: "still running"} }
+  let refused = $b.exit_code != 0 and ($b.stderr =~ "another forge serve holds") and (link-of $lk) == $a_link
+  print $"  serve A pid ($a): kept the lock past the timeout: ($kept); serve B: exit ($b.exit_code), refused: ($refused)"
+  # A B that took the lock (the old code) runs on: stop it by its PID.
+  let bp = if $b_done { 0 } else { holder-field $lk pid }
+  if $bp > 0 and $bp != $a { try { kill --force $bp } }
+  try { kill --force $a }
+  let a_dead = wait-until { $log_a | path exists } 30
+  let log_c = $work | path join k5-c.nuon
+  do $serve $log_c
+  let taken = wait-until { let p = holder-field $lk pid; $p > 0 and $p not-in [$a $bp] } 30
+  let c = if $taken { holder-field $lk pid } else { 0 }
+  # Take the lock from C: it must stop and leave the new lock alone.
+  let foreign = $"pid=1;host=elsewhere.invalid;since=(date now | format date '%s')"
+  if $taken { rm -f $lk; ^ln -s $foreign $lk }
+  let c_done = wait-until { $log_c | path exists } 30
+  if not $c_done and $c > 0 { try { kill --force $c } }
+  let cr = if $c_done { open $log_c } else { {exit_code: -1, stderr: ""} }
+  let took = $cr.stderr | str contains $"taking over a stale lock \(holder pid ($a) does not run\)"
+  let stopped = $c_done and $cr.exit_code != 0 and ($cr.stderr =~ "another process took over") and (link-of $lk) == $foreign
+  print $"  after SIGKILL of A: serve C pid ($c) took over at once: ($taken and $took); lock taken from C: C stopped, foreign lock kept: ($stopped)"
+  rm -f $lk
+  rm -r $sp
+  [{id: "K5 forge serve lock", result: (verdict ($kept and $refused and $a_dead and $taken and $took and $stopped))}]
+}
+
+# K6: a refresh that holds its lock for longer than the timeout (7 s
+# hold, 4 s timeout) keeps it: a second refresh waits for it and takes
+# nothing over.
+def long-hold-case [work: path, state: path] {
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let lock = lock-path $state refresh
+  let t = {AUDIENCE_MIRROR_LOCK_TIMEOUT: "4"}
+  title "K6 a refresh that holds its lock past the 4 s timeout keeps it; a second refresh waits"
+  let hold = $state | path join test-refresh-hold
+  "7" | save --force $hold
+  let log = $work | path join k6-a.nuon
+  job spawn { with-env $t { ^nu $script refresh --state $state | complete } | to nuon | save --force $log } | ignore
+  let held = wait-until { ($lock | path type) == symlink } 60
+  let t0 = date now
+  let b = with-env $t { ^nu $script refresh --state $state | complete }
+  let waited = ((date now) - $t0) / 1sec
+  rm -f $hold
+  let a_done = wait-until { $log | path exists } 120
+  let a = if $a_done { open $log } else { {exit_code: -1, stderr: ""} }
+  let text = $a.stderr + $b.stderr
+  let took = $text =~ "taking over a stale lock|another process took over"
+  print-lines "  " ($text | lines | where ($it =~ 'lock') | str join "\n")
+  print $"  first refresh: exit ($a.exit_code); second: exit ($b.exit_code) after ($waited | math round --precision 1) s; takeovers: ($took); lock files left: (lock-left $state)"
+  [{id: "K6 long hold kept", result: (verdict ($held and $a_done and $a.exit_code == 0 and $b.exit_code == 0 and $waited > 4 and not $took and not (lock-left $state)))}]
 }
 
 # Run `health` twice (table, then --nuon) with `args`. Returns the exit
@@ -1662,6 +1768,30 @@ def health-cases [work: path, base: string, mono: path, state: path, pub: path, 
   print $"  exit ($h.code) in ($secs | math round --precision 1) s; found: ($found | to nuon); spool unchanged: ($spool_same); repaired: exit ($hf.code)"
   let ok = $h.code == 1 and $h.same and ($found | values | all { $in }) and $spool_same and $secs < 60 and $hf.code == 0
   $results = $results | append {id: "H7 forge spool", result: (verdict $ok)}
+
+  # A hung serve: its thread keeps serve.lock fresh (here: a live holder,
+  # this process, and a new symlink), its loop no longer touches the
+  # heartbeat. No serve takes its place, so health must say so. Then the
+  # same lock not refreshed for longer than the timeout: stale.
+  title "H8 forge spool: a live serve.lock older than the timeout and an old heartbeat (a hung serve); then a stale serve.lock"
+  let sp = $work | path join h8-spool
+  for d in [req work res] { mkdir ($sp | path join $d) }
+  touch ($sp | path join heartbeat)
+  ^touch -t 202001010000 ($sp | path join heartbeat)
+  let lk = $sp | path join serve.lock
+  ^ln -s $"pid=($mine);host=($host);since=($now - 3600)" $lk
+  let h = health $script $state --spool $sp
+  let hung = items-of $h action forge '^heartbeat$' | any {|i| $i.detail =~ $"pid ($mine) holds serve.lock but hangs" }
+  let no_lock_item = items-of $h action forge '^serve\.lock$' | is-empty
+  ^touch -h -t 202001010000 $lk
+  let hs = health $script $state --spool $sp
+  let stale = items-of $hs action forge '^serve\.lock$' | any {|i| $i.detail =~ 'not refreshed for' }
+  let not_run = items-of $hs action forge '^heartbeat$' | any {|i| $i.detail =~ 'does not run' }
+  rm -f $lk
+  rm -r $sp
+  print $"  hung serve: exit ($h.code), reported as hung: ($hung), no serve.lock item: ($no_lock_item); stale lock: exit ($hs.code), reported: ($stale), serve does not run: ($not_run)"
+  let ok = $h.code == 1 and $h.same and $hung and $no_lock_item and $hs.code == 1 and $stale and $not_run
+  $results = $results | append {id: "H8 hung forge serve", result: (verdict $ok)}
   $results
 }
 
