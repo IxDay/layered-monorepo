@@ -2203,7 +2203,7 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   [
     "APP_NAME = forge-e2e" "RUN_MODE = prod" $"WORK_PATH = ($fjw)"
     "[database]" "DB_TYPE = sqlite3" $"PATH = ($fjw)/forgejo.db"
-    "[repository]" $"ROOT = ($repos)" "DISABLED_REPO_UNITS = repo.wiki,repo.ext_wiki,repo.releases,repo.packages,repo.actions,repo.projects"
+    "[repository]" $"ROOT = ($repos)" "DISABLE_FORKS = true" "DISABLED_REPO_UNITS = repo.wiki,repo.ext_wiki,repo.releases,repo.packages,repo.actions,repo.projects"
     "[server]" "HTTP_ADDR = 127.0.0.1" $"HTTP_PORT = ($port)" $"ROOT_URL = ($url)" "DISABLE_SSH = true" "OFFLINE_MODE = true"
     "[security]" "INSTALL_LOCK = true" "ONLY_ALLOW_PUSH_IF_GITEA_ENVIRONMENT_SET = false"
     "[service]" "DISABLE_REGISTRATION = true" "REQUIRE_SIGNIN_VIEW = true"
@@ -2226,9 +2226,10 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   # --forge-token` copies it into the state.
   let bot_tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u mirror-bot -t mirror --scopes write:repository --raw | str trim
   $bot_tok | save --force ($svcsec | path join bot.token)
-  # The forge side: its own directory (forge.nuon, the read-only hook
-  # token) and the spool. It knows no state path.
-  let hook_tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u root -t hook --scopes read:repository --raw | str trim
+  # The forge side: its own directory (forge.nuon, its own token of the
+  # bot: API reads and the delete of stray tags, D25) and the spool. It
+  # knows no state path.
+  let hook_tok = ^$fj --config $ini --work-path $fjw admin user generate-access-token -u mirror-bot -t hook --scopes write:repository --raw | str trim
   $hook_tok | save --force ($fside | path join hook.token)
   ^chmod 600 ...(ls $secrets | get name) ($fside | path join hook.token) ($svcsec | path join bot.token)
   let conf = $fside | path join forge.nuon
@@ -2307,8 +2308,12 @@ def fg-run [x: record] {
   let refs = ^git -C $pub for-each-ref '--format=%(refname:lstrip=2)' refs/heads | lines
   let filled = tips-ok $state [$pub $vlt]
   let tok_in_state = open --raw ($state | path join forge public.token) | str trim
+  # The forge operator protects every tag; only the bot may write one
+  # (D23). No other tag rule: the first rule that allows a user wins.
+  let tp = fg-api $c post $"repos/($c.repo)/tag_protections" --body {name_pattern: "*", whitelist_usernames: [mirror-bot]}
+  print $"  tag protection \"*\" \(bot only\): HTTP ($tp.status)"
   print $"  settings: HTTP ($s.status); shims: ($shim | length) lines \(install exit ($ins.exit_code)\); build in the service sandbox: exit ($b.exit_code); forge refs: ($refs | str join ', '); all = filtered tips: ($filled)"
-  $results = $results | append {id: "FG0 create + shims + fill as bot", result: (verdict ($r.status == 201 and $s.status == 200 and $ins.exit_code == 0 and ($shim | length) == 2 and $b.exit_code == 0 and $filled and $tok_in_state == $x.bot_tok))}
+  $results = $results | append {id: "FG0 create + shims + fill as bot", result: (verdict ($r.status == 201 and $s.status == 200 and $ins.exit_code == 0 and ($shim | length) == 2 and $b.exit_code == 0 and $filled and $tok_in_state == $x.bot_tok and $tp.status == 201))}
 
   let ca = $fw | path join alice
   fg-git $c alice clone -q -b layer/platform/main $"($c.url)root/public.git" $ca
@@ -2423,7 +2428,7 @@ def fg-run [x: record] {
   print $"  forge repo store: ($s | select objects vault_objects mono_commits mono_roots | to nuon); refs that name vault: ($refs | length); upstream commit IDs in forgejo.db: ($db_ids | length)"
   $results = $results | append {id: "FG8 no hidden object", result: (verdict ($s.vault_objects == 0 and $s.mono_commits == 0 and $s.mono_roots == 0 and $s.objects > 0 and ($refs | is-empty) and ($db_ids | is-empty)))}
 
-  title "FG9 Forgejo features that write refs: web edit, new branch, git delete, API delete, tag"
+  title "FG9 Forgejo features that write refs: web edit, new branch, git delete, API delete, API rename, tags, forks"
   let content = "web edit" | encode base64
   let we = fg-api $c post $"repos/($c.repo)/contents/platform/web.txt" --as alice --body {content: $content, message: "platform: web edit", branch: "layer/platform/main"}
   let we_up = (^git -C $mono show main:platform/web.txt | complete | get stdout | str trim) == "web edit"
@@ -2443,14 +2448,35 @@ def fg-run [x: record] {
   let del_gone = (^git -C $pub rev-parse -q --verify $"refs/heads/($target)" | complete).exit_code != 0
   let rf = svc-run $x refresh --state $state
   let back = (^git -C $pub rev-parse -q --verify $"refs/heads/($target)" | complete).exit_code == 0 and (tips-ok $state [$pub $vlt]) and (git-out -C $mono rev-parse main) == $up
-  let tg = fg-api $c post $"repos/($c.repo)/tags" --as alice --body {tag_name: "t1", target: "layer/platform/main"}
-  let tg_ref = (^git -C $pub rev-parse -q --verify refs/tags/t1 | complete).exit_code == 0
+  # A rename runs `git branch -m` with no hook (RenameBranch): the ref
+  # `layer/<id>/zzz` belongs to no branch; the refresh deletes it and
+  # brings the old name back.
+  let zzz = $target | str replace --regex '/main$' '/zzz'
+  let rn = fg-api $c patch $"repos/($c.repo)/branches/($target)" --as alice --body {name: $zzz}
+  let rn_moved = (^git -C $pub rev-parse -q --verify $"refs/heads/($zzz)" | complete).exit_code == 0
+  let rf2 = svc-run $x refresh --state $state
+  let rn_back = (^git -C $pub rev-parse -q --verify $"refs/heads/($zzz)" | complete).exit_code != 0 and (tips-ok $state [$pub $vlt])
+  # Tags (D23): the rule "*" allows only the bot, admins included, also
+  # a name with "/"; a git tag push of a user or of the bot is refused.
+  let tag_ref = {|t| (^git -C $pub rev-parse -q --verify $"refs/tags/($t)" | complete).exit_code == 0 }
+  let tgs = [[who name]; [alice t1] [root t2] [alice a/b]] | each {|t| fg-api $c post $"repos/($c.repo)/tags" --as $t.who --body {tag_name: $t.name, target: "layer/platform/main"} | get status }
+  let tp = fg-git $c alice -C $ca push origin HEAD:refs/tags/t3 | complete
+  fg-keep $c $tp.stderr
+  let tb = ^git -c credential.helper= -c $"http.extraHeader=Authorization: token ($x.bot_tok)" -C $ca push $"($c.url)root/public.git" HEAD:refs/tags/t4 | complete
+  let no_tags = ([t1 t2 a/b t3 t4] | all {|t| not (do $tag_ref $t) }) and (^git -C $pub for-each-ref refs/tags | str trim | is-empty)
+  # Forks are off (DISABLE_FORKS): a fork would copy every object.
+  let fk = fg-api $c post $"repos/($c.repo)/forks" --as alice --body {name: "public-fork"}
+  let fk_none = (fg-api $c get "repos/alice/public-fork" --as alice | get status) == 404
   print $"  web edit: HTTP ($we.status), upstream has it: ($we_up); branch side: HTTP ($nb.status), exists: ($nb_ref); git delete: exit ($gd.exit_code), ref stays: ($gd_ref)"
-  print $"  API delete of ($target): HTTP ($del.status), ref gone: ($del_gone); refresh exit ($rf.exit_code), ref back at the filtered tip, upstream unchanged: ($back); tag: HTTP ($tg.status), exists: ($tg_ref)"
+  print $"  API delete of ($target): HTTP ($del.status), ref gone: ($del_gone); refresh exit ($rf.exit_code), ref back at the filtered tip, upstream unchanged: ($back)"
+  print $"  API rename to ($zzz): HTTP ($rn.status), moved: ($rn_moved); refresh exit ($rf2.exit_code), renamed ref gone and tips ok: ($rn_back)"
+  print $"  API tags alice/root/alice a/b: HTTP ($tgs | str join ' '); git tag push alice: exit ($tp.exit_code), bot: exit ($tb.exit_code); no tag in the repo: ($no_tags); fork: HTTP ($fk.status), none: ($fk_none)"
+  print-lines "    bot: " ($tb.stderr | lines | where ($it =~ 'forge:') | str join "\n")
   $results = $results | append {id: "FG9 web edit via push-back", result: (verdict ($we.status == 201 and $we_up))}
   $results = $results | append {id: "FG9 no stray branch, git delete refused", result: (verdict ((not $nb_ref) and $gd.exit_code != 0 and ($gd.stderr =~ "delete refused") and $gd_ref))}
   $results = $results | append {id: "FG9 API delete (no hook): a refresh restores it", result: (verdict ($del.status == 204 and $del_gone and $rf.exit_code == 0 and $back))}
-  $results = $results | append {id: "FG9 tag via API", result: (if $tg_ref { "INFO: written without the layer hook" } else { "INFO: no tag" })}
+  $results = $results | append {id: "FG9 API rename (no hook): a refresh deletes it", result: (verdict ($rn.status == 204 and $rn_moved and $rf2.exit_code == 0 and $rn_back))}
+  $results = $results | append {id: "FG9 tags refused (API, admin, git, bot); forks off", result: (verdict (($tgs | all {|s| $s == 422 }) and $tp.exit_code != 0 and $tb.exit_code != 0 and ($tb.stderr =~ "bot writes layer refs only") and $no_tags and $fk.status != 202 and $fk_none))}
 
   title "FG10 an upstream push moves layer/core/main; Forgejo's branch API and table follow (the bot pushes through Forgejo)"
   let rd = $fw | path join reader
@@ -2845,7 +2871,7 @@ def fg-locks [x: record, ca: path] {
 # after it. Then p2's check deletes p2; p3's check is off
 # (`test-skip-recheck`): the control, whose ref and objects stay.
 def fg-revoke [x: record, rd: path] {
-  title "FV1 revocation: product leaves the public allowlist; the bot deletes its ref; its pull requests and objects leave the forge"
+  title "FV1 revocation: product leaves the public allowlist; the bot deletes its ref; its pull requests, tags and objects leave the forge"
   let c = $x.c
   let others = ^git -C $x.pub for-each-ref '--format=%(refname)' | lines | where ($it !~ '^refs/heads/layer/product/') and ($it !~ '^refs/pull/')
   let reach_others = ^git -C $x.pub rev-list --objects ...$others | lines | each { split row " " | first }
@@ -2868,7 +2894,26 @@ def fg-revoke [x: record, rd: path] {
   }
   $"($ps.0.pr) ($ps.1.pr)" | save --force ($x.pub | path join test-skip-sweep)
   $"($ps.1.pr)" | save --force ($x.pub | path join test-skip-recheck)
+  # Tags from before the tag rule (D23): the rule goes for a moment. An
+  # annotated tag on the product tip and a tag on p1's head (API), a tag
+  # that Forgejo does not know (git, as a bypass writes it), and a tag on
+  # platform, which must stay. A ref of no branch (`layer/product/zzz`,
+  # as a rename leaves it) and a pull request from layer/product/main
+  # into layer/platform/main hold product too.
+  let rules = fg-api $c get $"repos/($c.repo)/tag_protections" | get body
+  for r in $rules { fg-api $c delete $"repos/($c.repo)/tag_protections/($r.id)" | ignore }
+  let tga = [
+    {tag_name: "fv1/a", target: "layer/product/main", message: "fv1 annotated"}
+    {tag_name: "fv1-p1", target: $p1.head.sha}
+    {tag_name: "fv1-keep", target: "layer/platform/main"}
+  ] | each {|b| fg-api $c post $"repos/($c.repo)/tags" --as alice --body $b | get status }
+  let tp = fg-api $c post $"repos/($c.repo)/tag_protections" --body {name_pattern: "*", whitelist_usernames: [mirror-bot]}
+  ^git -C $x.pub tag fv1-raw refs/heads/layer/product/main
+  ^git -C $x.pub update-ref refs/heads/layer/product/zzz refs/heads/layer/product/main
+  let cross = fg-api $c post $"repos/($c.repo)/pulls" --as alice --body {head: "layer/product/main", base: "layer/platform/main", title: "fv1 cross"}
   let pull = {|n| (^git -C $x.pub rev-parse -q --verify $"refs/pull/($n)/head" | complete | get exit_code) == 0 }
+  let cross_n = if $cross.status == 201 { $cross.body.number } else { null }
+  let cross_before = $cross_n != null and (do $pull $cross_n)
   let nums = [$p1.number $ps.0.pr $ps.1.pr]
   let before = $nums | each {|n| do $pull $n }
   ^git -C $rd pull -q --ff-only
@@ -2876,6 +2921,12 @@ def fg-revoke [x: record, rd: path] {
   ^git -C $rd commit -qam "product: close"
   let p = with-env {LAYER_READERS: "@product-team", LAYER_OWNERS: "@product-team"} { ^git -C $rd push origin HEAD:main | complete }
   let after_gc = $nums | each {|n| do $pull $n }
+  let tags_git = ^git -C $x.pub for-each-ref '--format=%(refname:lstrip=2)' refs/tags | lines
+  let tags_api = fg-api $c get $"repos/($c.repo)/tags?limit=50" | get body | each { get name }
+  let zzz_gone = (^git -C $x.pub rev-parse -q --verify refs/heads/layer/product/zzz | complete).exit_code != 0
+  let cross_gone = $cross_n == null or not (do $pull $cross_n)
+  let warned = $p.stderr =~ "tag protection is off or bypassed"
+  let strays_ok = $tga == [201 201 201] and $tp.status == 201 and $tags_git == [fv1-keep] and $tags_api == [fv1-keep] and $zzz_gone and $cross_gone and $warned
   rm -f ($x.pub | path join test-wait.agit-post-receive)
   touch ($x.pub | path join test-go.agit-post-receive)
   for q in $ps { wait-file $q.log }
@@ -2896,7 +2947,9 @@ def fg-revoke [x: record, rd: path] {
   let s = store $x.pub (hidden $x.mono)
   print $"  pull requests p1 #($p1.number), p2 #($ps.0.pr), p3 #($ps.1.pr) \(control\): refs before ($before | str join ' '), after forge-gc ($after_gc | str join ' '), after the AGit checks ($after_check | str join ' '); AGit pushes: exit ($pushes | get exit_code | str join ' '); p2 told: ($msg)"
   print $"  upstream push: exit ($p.exit_code); product refs left in the forge: ($refs | length); control kept product objects: ($control_kept); objects only product reached: ($only | length), still in the forge store after the control's ref went: ($kept | length); unreachable objects: ($s.unreachable)"
+  print $"  tags made with the rule off: HTTP ($tga | str join ' '), rule back: HTTP ($tp.status); after the revocation: git tags ($tags_git | str join ', '), API tags ($tags_api | str join ', '); layer/product/zzz gone: ($zzz_gone); pull request product -> platform: HTTP ($cross.status), ref before ($cross_before), gone ($cross_gone); tag warning shown: ($warned)"
+  print-lines "    push: " ($p.stderr | lines | where ($it =~ 'forge: (revoked|warning|gc)') | str join "\n")
   let prs_ok = $r1.exit_code == 0 and $before == [true true true] and $after_gc == [false true true] and $after_check == [false false true] and ($pushes | all {|q| $q.exit_code == 0 }) and $msg and $control_kept
-  [{id: "FV1 revocation: ref, pull requests and objects leave the forge", result: (verdict ($p.exit_code == 0 and $prs_ok and ($refs | is-empty) and ($only | is-not-empty) and ($kept | is-empty) and $s.unreachable == 0 and (tips-ok $x.state [$x.pub $x.vlt])))}]
+  [{id: "FV1 revocation: ref, pull requests, tags and objects leave the forge", result: (verdict ($p.exit_code == 0 and $prs_ok and $strays_ok and ($refs | is-empty) and ($only | is-not-empty) and ($kept | is-empty) and $s.unreachable == 0 and (tips-ok $x.state [$x.pub $x.vlt])))}]
 }
 

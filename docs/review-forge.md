@@ -21,6 +21,13 @@ as long as it runs; before, a second `serve` took it over after the
 600 s lock timeout. Every lock holder now refreshes its lock. Decision
 D22.
 
+Follow-up (2027-01-01): tags. No user can write a tag in a forge repo:
+one protected-tag rule `*` allows only the bot, and the hook refuses a
+bot push of a ref that is not a layer ref. Revocation deletes every tag
+and every other ref outside `layer/*` and `refs/pull/*` that holds
+objects of no kept ref, and every layer ref of no branch (a rename
+through the API). Forks are off. Decisions D23-D25.
+
 ## 1. How to run
 
 ```sh
@@ -53,11 +60,18 @@ nu scripts/audience-mirror.nu forge serve --state state --spool spool &
 ```
 
 `forge.nuon` (forge side): `{url, repo, token, spool, audience, bot}`.
-`token` is the file of a Forgejo token with scope `read:repository`;
-`bot` is the Forgejo user ID of the bot. The bot's token (scope
-`write:repository`) is the service's: `build --forge-token` copies it to
+`token` is the file of a forge-side token of the bot, scope
+`write:repository` (D25): the hook reads pull requests with it and
+deletes stray tags and branches at revocation. `bot` is the Forgejo user
+ID of the bot. The service has its own token of the bot (scope
+`write:repository`): `build --forge-token` copies it to
 `<state>/forge/<audience>.token`. `users.tsv` (state) gets the column
 `forge_id`: the Forgejo user ID of each user.
+
+Forge settings (the forge operator, D23): the repo has one protected-tag
+rule, `name_pattern` `*` with the allowlist = the bot (`POST
+/repos/{o}/{r}/tag_protections`), and no other tag rule; `app.ini` sets
+`[repository] DISABLE_FORKS = true`.
 
 ## 2. Design
 
@@ -143,6 +157,24 @@ nu scripts/audience-mirror.nu forge serve --state state --spool spool &
   refresh fails if that line is missing (D16, D20). Forgejo branch
   protection on `layer/**` is off: Forgejo refuses a delete of a
   protected branch even for the bot (D15).
+- **Tags and other refs without a hook (D23-D25).** Forgejo writes tags
+  (API, web, releases) and renames branches with no git hook. So the
+  repo has one protected-tag rule `*` that only the bot passes; Forgejo
+  checks it on every path, also for admins. The bot never writes a tag:
+  the hook refuses a bot push of a ref outside `refs/heads/layer/`.
+  Before its gc, `forge-gc` deletes every ref outside
+  `refs/heads/layer/` and `refs/pull/` whose target reaches an object
+  that no layer ref and no pull request ref reaches (`git rev-list
+  --objects <ref>^{} --not <keep refs>`; one batched call first). A tag
+  or a branch goes through the API as the bot, so Forgejo's rows go too;
+  a ref that Forgejo does not know (404) or a tag of a release (409) goes
+  with `git update-ref -d`; any other answer fails the gc line. A swept
+  tag prints a warning: the rule is off or bypassed. After the gc the
+  check runs again; a ref that a write without a hook made during the gc
+  fails the gc line. A layer ref of no branch (a rename to
+  `layer/<id>/<name>`) keeps a layer out of reach of the branch rounds,
+  so each refresh round deletes such refs of a forge. D20 also drops a
+  pull request whose head branch in this repo is a gone layer ref.
 - **AGit push during a revocation (D21).** Forgejo checks the base of a
   pull request and then writes `refs/pull/<n>/head`; the bot's delete and
   its gc can run in between. The post-receive of an AGit push takes the
@@ -269,8 +301,9 @@ Reviewer facts checked (third round):
 - C2 (from memory): Forgejo closes the pull requests of a deleted base
   branch (async) and keeps `refs/pull/<n>/head`. FV1 shows that the refs
   stay without D20 (the control p3).
-- F1, F2: tags of a gone layer also keep objects. Not changed: a user tag
-  needs the API (FG9 writes one without the hook); §6 item 5 keeps it.
+- F1, F2: tags of a gone layer also keep objects. Not changed then: a
+  user tag needs the API (FG9 wrote one without the hook). Done in the
+  fifth round (D23-D25).
 
 Fourth round (2027-01-01, owner instruction: a running `forge serve`
 keeps its lock; a dead one loses it; a hung one is reported, not
@@ -311,12 +344,63 @@ Reviewer facts checked (fourth round):
 - Cost: an upgrade from a version that judges by `since` can take over a
   lock of a new holder; stop all hooks, timers and `serve` first.
 
+Fifth round (2027-01-01, owner instruction: after a revocation no tag or
+other non-branch ref in the forge repo keeps the layer's objects, and
+tags cannot bring them in). Same four reviewers (C1, C2 with the repo and
+the Forgejo 17.0.5 source; F1, F2 with a brief only), five proposals.
+
+| # | Choice | Taken | Votes | Reason |
+|---|---|---|---|---|
+| D23 | Tag writes | One protected-tag rule `*` with the allowlist = the bot, no other tag rule; the hook refuses a bot push of a non-layer ref; forks off (`DISABLE_FORKS`); FG0 checks the rule | all four (C1: an empty allowlist, with a git-only delete; F1: refuse bot tag pushes; C2: any second rule turns it off) | `IsUserAllowedToControlTag` (`models/git/protected_tag.go`) has no admin exemption and runs for the API, the web, releases and Forgejo's pre-receive. The glob has no separator, so `*` matches `a/b` (FG9). The loop stops at the first rule that allows the user, so a second rule with a user in it opens its names. A fork is a full clone for a reader (`POST /forks`, `reqRepoReader`). The forge side cannot check the rule at run time: `tag_protections` is `reqAdmin`; a swept tag prints a warning instead (C2). |
+| D24 | Revocation sweep | In `forge-gc`, under its lock, after D20 and before the gc: every ref outside `refs/heads/layer/` and `refs/pull/` whose target reaches an object of no kept ref; a batched check first, revs on stdin, a git error fails; the check again after the gc. Each refresh round of a forge deletes layer refs of no branch. D20 also drops pull requests whose head branch (same repo) is a gone layer ref | all four (keep set too large: C1, C2, F1; recheck: F1, F2; exit code and stdin: C2, F1; batch: F2; head branch: C2) | A tag on any commit that the audience still reads stays. A rename (`PATCH /branches`, `RenameBranch`, `git branch -m`, no hook, any writer) to `layer/<id>/<other>` put a ref in the keep set that no branch round deleted; the rounds read `old` before `known`, as `refresh-all` does, so a ref of a new branch is never taken for one of no branch. A tag to a tree or blob can be swept when a kept ref holds it (C2, experiment): the safe side. A write without a hook during the gc is not stopped by the lock; the recheck makes it loud. |
+| D25 | Delete path and token | Tags and branches through the API as the bot (`DELETE /tags/*`, `DELETE /branches/*`, name percent-encoded); `git update-ref -d` on 404 or 409 only; any other answer fails. `forge.nuon` `token` is a forge-side token of the bot (`write:repository`), in place of the admin's read token | F1, C2 (F2: fail on other errors, keep a separate token; C1: git only, no write token) | The API also deletes Forgejo's `release` row (tag name, commit ID) and branch-table row; `git update-ref` leaves them. The forge OS user can already write the repo on disk, so a write token adds little on that host, and it replaces a site admin token. C1's point stays: the hook trusts a bot push, so a leaked `forge.nuon` token can push layer refs past the service. Use one bot per forge repo (F2: a bot shared by audiences widens a leak). |
+
+Reviewer facts checked (fifth round):
+
+- C2, F2: `glob.Compile(pattern)` with no separator (`models/git/protected_tag.go:46`), so `*` matches `/`. FG9 makes `a/b`: 422.
+- C1, C2: `RenameBranch` (`services/repository/branch.go:368`) runs
+  `git branch -m` with no hook; only the default branch and protected
+  branches need a repo admin. FG9 renames a layer ref through the API
+  (204); the refresh deletes the new name and restores the old one. D15
+  keeps branch protection off, so protection cannot stop it.
+- C1, C2, F1: `tag_protections` is behind `reqToken(), reqAdmin()`
+  (`routers/api/v1/api.go`): a bot token gets 403. Not taken: a check in
+  `forge-gc`.
+- C2: no deadlock: `DeleteReleaseByID` runs `git tag -d` and takes no
+  repo lock; receive-pack has written its refs before post-receive. FV1
+  deletes two tags through the API from the bot's post-receive.
+- C2: `refs/pull/<n>/merge` and notes: not written by 17.0.5. Pull
+  requests from a branch of the same repo get `refs/pull/<n>/head`
+  through `PushToBaseRepo` (no hook); D20 with the head branch covers a
+  pull request from a gone layer ref.
+- C1: `push-mirror` did not show the bot push's stderr on success, so a
+  forge warning was never seen. Taken: the service prints the `forge:
+  revoked:` and `forge: warning:` lines.
+- C1: `CreateNewTag` keeps no message in the `release` row.
+- Not changed (known gaps, the same class as a fork or a download: a
+  copy that a reader makes): a pull request on a kept base whose commits
+  hold files of the revoked layer; LFS files, repo archives and
+  attachments, which git gc does not see; tag-delete notifications and
+  webhooks, which show the tag name. A ref that a write without a hook
+  makes during the gc fails the refresh; an operator then deletes it
+  and runs the gc by hand (the bot's delete is done, so no later
+  refresh runs `forge-gc` for it).
+
 Runs (D22, two runs each, the second after a rebase with a fresh
 `layer` build): all non-forge groups, 61 of 61 PASS (the 58 earlier
 cases and K5, K6, H8); group F, 26 PASS and the FG9 tag INFO, FL1 rounds
 in 9.2-11.2 s with no take-over. Main's script with the new e2e (groups K
 and H): K5, K6 and H8 fail, as do K3 and K4 (they now expect the new
 text "not refreshed for").
+
+Runs (D23-D25, after a rebase with a fresh `layer` build): all
+non-forge groups, 63 of 63 PASS; group F, 28 of 28 PASS in two runs,
+one before and one after the rebase (FG9 is a PASS now, no INFO), FL1 rounds in 9.9-15.4 s with no
+take-over. Main's script with the new e2e: FG9 fails (the bot's git tag
+push lands) and FV1 fails (after the revocation the tags, the ref of no
+branch and the pull request between layers stay). FR1n failed once in
+an earlier run on a loaded host (the merge landed) and passed in the
+next three runs and on main's script; it needs no code of this change.
 
 ## 4. How the five conditions are met
 
@@ -332,7 +416,7 @@ text "not refreshed for").
 
 | Case | Check | Result |
 |---|---|---|
-| FG0 | Forgejo makes the repo (201), settings, `forge install` shims (in the forge sandbox); `build --forge` in the service sandbox fills it over HTTP as the bot; all refs = filtered tips; the token is in the state | PASS |
+| FG0 | Forgejo makes the repo (201), settings, `forge install` shims (in the forge sandbox); `build --forge` in the service sandbox fills it over HTTP as the bot; all refs = filtered tips; the token is in the state; the tag rule `*` (bot only) is set (201) | PASS |
 | FG1 | Direct pushes: alice's sealed edit refused by the upstream (E10); carol's lands; M1 | PASS |
 | FG2 | AGit pull request; diff = `git diff`; no branch; upstream unchanged | PASS |
 | FG3 | Merge with no approval: refused | PASS |
@@ -342,7 +426,7 @@ text "not refreshed for").
 | FG7 | Trusted CI with the author's identity: alice's sealed edit refused, carol's lands | PASS |
 | FG7b | A pull request that adds the hidden vault layer to `include`: trusted CI fails with a redacted E11 (no `vault` in the output); the full text goes to `review/ci-notify.tsv` as one `refused` record (spec §8 rule 12), as RV9b for `review=merge` | PASS |
 | FG8 | Forge repo: 99 objects, 0 hidden; 0 upstream commit IDs in `forgejo.db` | PASS |
-| FG9 | Web edit lands through the hook; new branch refused; git delete refused ("delete refused"); API delete (no hook, no protection) removes the ref and the next refresh restores it, upstream unchanged; tag written without the hook | PASS (tag: INFO) |
+| FG9 | Web edit lands through the hook; new branch refused; git delete refused ("delete refused"); API delete (no hook, no protection) removes the ref and the next refresh restores it, upstream unchanged; API rename of a layer ref to `layer/<id>/zzz` (204, no hook): the refresh deletes it and restores the old name; API tags of alice, of root (site admin) and a name with "/" refused (422), git tag pushes of alice and of the bot refused ("the mirror bot writes layer refs only"), no tag in the repo; fork refused (404, `DISABLE_FORKS`) | PASS |
 | FG10 | Branch API = Git and Forgejo's branch table = Git (0 of 4 stale): the bot pushes through Forgejo | PASS |
 | FR1, FR1n | Race and its negative control, the refresh over HTTP into the repo whose receive-pack waits in the hook | PASS |
 | FE1 | Hostile env | PASS |
@@ -356,7 +440,7 @@ text "not refreshed for").
 | K5 (D22, group K, no Forgejo) | Lock timeout 4 s. `serve` A holds `serve.lock` for more than 5 s by `since`, its mtime at most 2 s old; `serve` B is refused ("another forge serve holds") and the lock target stays A's. After SIGKILL of A, `serve` C takes over at once ("holder pid <A> does not run"). A foreign lock put in C's place: C stops ("another process took over") and leaves it. Main's script fails this case: B takes over A's lock | PASS |
 | K6 (D22, group K) | Lock timeout 4 s, 7 s hold in each branch refresh: a second `refresh` waits 15.7 s for the first and takes nothing over; both exit 0, no lock file left. Main's script fails: the second takes over | PASS |
 | H8 (D22, group H) | Spool with a `serve.lock` of a live PID, 3600 s old by `since`, fresh mtime, and an old heartbeat: action "forge serve pid <pid> holds serve.lock but hangs: restart it", no `serve.lock` item. The same lock not refreshed (mtime 2020): action "stale: not refreshed for ..." and "forge serve does not run". Main's script fails: it says "does not run" for the live holder | PASS |
-| FV1 | Revocation: product leaves the public allowlist; the bot deletes its ref; `forge-gc` deletes the ref of the open pull request p1; the AGit pushes of p2 and p3 wait in their post-receive and `forge-gc` leaves them (test file), then p2's check deletes p2 (exit 0, message); p3 with its check off (control) keeps its ref and product objects; after the control's ref goes, 47 objects only product reached, 0 left in the forge; 0 unreachable objects | PASS |
+| FV1 | Revocation: product leaves the public allowlist; the bot deletes its ref; `forge-gc` deletes the ref of the open pull request p1; the AGit pushes of p2 and p3 wait in their post-receive and `forge-gc` leaves them (test file), then p2's check deletes p2 (exit 0, message); p3 with its check off (control) keeps its ref and product objects; after the control's ref goes, 47 objects only product reached, 0 left in the forge; 0 unreachable objects. Tags (D24), made with the rule off: an annotated API tag `fv1/a` on the product tip, `fv1-p1` on p1's head and a git tag `fv1-raw` (no Forgejo row) go (API, API, git after 404), `fv1-keep` on platform stays (git and API); `layer/product/zzz` (a ref of no branch) goes in the same bot push; the pull request from `layer/product/main` into `layer/platform/main` loses its ref; the push shows the tag warning | PASS |
 
 A merge that lands takes 5.0-7.3 s (FG6 and FG7, three runs) on the
 loaded test host (load 9-12); the first build took 4.1-6.0 s. The
@@ -380,9 +464,12 @@ returns in 1.3-2.3 s (FR1n waits for its 5 s test delay).
    only (no admin), a token with scope `write:repository`, its user ID in
    `forge.nuon` (`bot`). The service keeps the token in
    `<state>/forge/<audience>.token` (mode 0600) and sends it only to the
-   forge URL (no redirects). No branch protection on `layer/**` (D15);
-   protect tags instead (item 5). The service runs no git in the forge
-   repo, so it needs no `safe.directory` entry.
+   forge URL (no redirects). No branch protection on `layer/**` (D15).
+   One protected-tag rule `*` with the bot as the only allowed user, and
+   no other tag rule (D23); `DISABLE_FORKS = true`. The forge side gets a
+   second token of the bot for `forge.nuon` (D25). One bot per forge
+   repo. The service runs no git in the forge repo, so it needs no
+   `safe.directory` entry.
 3. **Closed: the forge repo boundary** (risk (1) of the first build).
    The service no longer opens the forge repo (D14); FH1 shows that a
    hostile repo config runs nothing in the service. What stays: Forgejo
@@ -396,11 +483,12 @@ returns in 1.3-2.3 s (FR1n waits for its 5 s test delay).
    and any approval. The split protects the secrecy of the hidden layers
    and the service process, not the integrity of approvals.
 5. **Spike §7 items 3, 7, 8 stay open:** Forgejo settings as code
-   (protected tags, one organization per audience), CI status on the PR,
-   and Linux packaging (official binary or container by digest). Item 5
-   (the branch table sync) is done: the bot pushes through Forgejo
-   (FG10). Revocation deletes `refs/pull/*` of a gone layer before the
-   gc (D20, D21; FV1). It must also delete `refs/tags/*` of a gone layer:
-   not built (protect tags instead, item 2).
+   (the tag rule of item 2, one organization per audience), CI status on
+   the PR, and Linux packaging (official binary or container by digest).
+   Item 5 (the branch table sync) is done: the bot pushes through Forgejo
+   (FG10). Revocation deletes `refs/pull/*` of a gone layer (D20, D21),
+   and tags, other refs outside `layer/*` and layer refs of no branch
+   that hold its objects (D24), before the gc (FV1). LFS files, repo
+   archives and attachments stay out of scope (§3 fifth round).
 6. **Linux CI.** A GitHub job with two users and the forge group would
    prove the user split (runners have sudo). Not added.
