@@ -286,6 +286,43 @@ fn contrib_any(content: Vec<u8>) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Records on few paths and bases, so that equal records and duplicates
+/// are frequent.
+fn crowded_contrib() -> impl Strategy<Value = ContribToml> {
+    let rec = (
+        prop::sample::select(&["x", "y", "a/x"][..]),
+        prop::option::of(prop::sample::select(&[".", "a"][..])),
+        prop::sample::select(&["1", "2"][..]),
+    )
+        .prop_map(|(p, f, b)| Record {
+            path: p.to_string(),
+            from: f.map(str::to_string),
+            base: b.to_string(),
+        });
+    (
+        prop::collection::vec(rec.clone(), 0..4),
+        prop::collection::vec(rec, 0..4),
+    )
+        .prop_map(|(overrides, whiteouts)| ContribToml {
+            overrides,
+            whiteouts,
+        })
+}
+
+/// Load `content` as the `contrib.toml` of layer a, which includes the
+/// root layer with files x and y and an override file of a at x.
+fn contrib_repo(content: &str) -> Repo {
+    Files::new(&[
+        ("LAYER.toml", b""),
+        ("a/LAYER.toml", b"include = [\".\"]\n"),
+        ("x", b"1"),
+        ("y", b"1"),
+        ("a/.layer/tree/x", b"mine"),
+        ("a/.layer/contrib.toml", content.as_bytes()),
+    ])
+    .repo()
+}
+
 // ------------------------------------------------------------ notify log
 
 /// Layer names where one is the prefix of another: a cut name is then
@@ -1134,6 +1171,42 @@ proptest! {
         ]);
         let repo = f.repo();
         prop_assert!(e8_at(&repo, file), "{:?}", repo.diags);
+    }
+
+    /// Spec §4.1: a path with two or more different records is E8 at the
+    /// path; equal records count as one, so a file written twice gives
+    /// the same check and view as the file once.
+    #[test]
+    fn prop_contrib_duplicates(c in crowded_contrib()) {
+        let mut distinct: BTreeMap<&str, BTreeSet<(bool, &Record)>> = BTreeMap::new();
+        for r in &c.overrides {
+            distinct.entry(&r.path).or_default().insert((true, r));
+        }
+        for r in &c.whiteouts {
+            distinct.entry(&r.path).or_default().insert((false, r));
+        }
+        let want: BTreeSet<&str> =
+            distinct.iter().filter(|(_, s)| s.len() > 1).map(|(p, _)| *p).collect();
+        let text = toml::to_string(&c).unwrap();
+        let once = contrib_repo(&text);
+        let got: BTreeSet<&str> = once
+            .diags
+            .iter()
+            .filter(|d| d.code == "E8" && d.msg.contains("records for one path"))
+            .map(|d| d.path.as_str())
+            .collect();
+        prop_assert_eq!(&got, &want, "{}", text);
+        for p in &want {
+            for c in once.layers["a"].contribs.iter().filter(|c| c.target == *p) {
+                prop_assert!(c.record.is_none() && !c.stale, "{:?}", c);
+            }
+        }
+        let twice = contrib_repo(&format!("{text}{text}"));
+        prop_assert_eq!(twice.check(), once.check());
+        prop_assert_eq!(
+            twice.view("a", &mut Vec::new()),
+            once.view("a", &mut Vec::new())
+        );
     }
 
     #[test]
