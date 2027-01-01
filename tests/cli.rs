@@ -4064,6 +4064,28 @@ fn health(mono: &Path, readers: Option<&str>) -> Output {
 }
 
 #[test]
+fn notify_hook_processes_do_not_hold_the_push() {
+    let (_tmp, mono, work) = server();
+    vault_overrides_extra(&work);
+    // The hook leaves a process that runs on, with stdin, stdout and
+    // stderr closed: only an inherited descriptor could make Git wait.
+    let cmd = "sleep 30 </dev/null >/dev/null 2>&1 &";
+    assert!(
+        git(&mono, &["config", "layer.notifyHook", cmd])
+            .status
+            .success()
+    );
+    break_vault(&work, "drop extra");
+    let start = std::time::Instant::now();
+    let out = push_reader(&work, "HEAD:main", "", None);
+    let took = start.elapsed();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_quiet(&out);
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    assert_eq!(vault_records(&mono, false).len(), 2);
+}
+
+#[test]
 fn notify_health_shows_hook_failures_to_admins_only() {
     let (_tmp, mono, work) = server();
     vault_overrides_extra(&work);

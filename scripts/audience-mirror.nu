@@ -1698,12 +1698,13 @@ def review-ci [state: path, a: record, topic: string, author: string, up: string
 # Start audience CI on a topic tip (`review ci-run`) in the background, so
 # the push does not wait for it. `sh` detaches the run: its output goes to
 # `review/ci-run.log`, not to the hook pipes, which receive-pack reads
-# until they close.
+# until they close. It also closes descriptors 3-9: Git can give a hook
+# an extra copy of such a pipe without close-on-exec.
 def review-ci-start [state: path, audience: string, topic: string, head: string] {
   let dir = $state | path join review
   mkdir $dir
   let log = $dir | path join ci-run.log
-  ^sh -c 'log=$1; shift; nohup "$@" </dev/null >>"$log" 2>&1 &' sh $log $nu.current-exe $env.CURRENT_FILE review ci-run --state $state --audience $audience --topic $topic --head $head
+  ^sh -c 'log=$1; shift; exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-; nohup "$@" </dev/null >>"$log" 2>&1 &' sh $log $nu.current-exe $env.CURRENT_FILE review ci-run --state $state --audience $audience --topic $topic --head $head
 }
 
 # Audience CI on a topic tip (started by the mirror post-receive):
