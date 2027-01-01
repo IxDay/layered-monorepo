@@ -9,11 +9,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
+use crate::durable;
 use crate::model::layer_file_id;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,22 +64,13 @@ impl LayerIndex {
         for (p, value) in &self.files {
             text.push_str(&format!("{value} {p}\n"));
         }
-        write_atomic(path, text.as_bytes())
+        durable::replace(path, text.as_bytes())
     }
 
     /// The layer IDs.
     pub fn ids(&self) -> BTreeSet<String> {
         self.files.keys().filter_map(|p| layer_file_id(p)).collect()
     }
-}
-
-/// Replace a file in one step: write a temporary file, then rename it.
-pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut f = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))
 }
 
 #[cfg(test)]

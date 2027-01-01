@@ -55,6 +55,7 @@ use jj_lib::working_copy::{
     SnapshotStats, UntrackedReason, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
 };
 use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, WorkspaceLoaderFactory as _};
+use layer::durable;
 use layer::model::{
     Blobs, ContribToml, Diag, Kind, LAYER_FILE, LayerToml, ROOT, Repo, entered_id, entered_layers,
     entered_of, is_reserved, layer_candidates, layer_file_id, prefix, under, view_name,
@@ -206,10 +207,9 @@ impl LayerState {
         for (path, (key, code)) in &self.refused {
             text.push_str(&format!("refused {key} {code} {}\n", escape(path)));
         }
-        // Write a temp file, then rename: a crash leaves the old state.
-        let tmp = dir.join(format!("{}.tmp", Self::FILE));
-        fs::write(&tmp, text).map_err(|e| err("write layer_state", e))?;
-        fs::rename(&tmp, dir.join(Self::FILE)).map_err(|e| err("write layer_state", e))
+        // A crash leaves the old state or the new one, never a cut one.
+        durable::replace(&dir.join(Self::FILE), text.as_bytes())
+            .map_err(|e| err("write layer_state", e))
     }
 
     fn load(dir: &std::path::Path) -> Result<Self, WorkingCopyStateError> {
@@ -2439,9 +2439,10 @@ pub(crate) fn adopt_state(
     state_path: &std::path::Path,
 ) -> Result<(), WorkingCopyStateError> {
     view_store::copy(&src.state_path, state_path).map_err(|e| err("copy the view store", e))?;
-    let tmp = state_path.join("tree_state.tmp");
-    fs::copy(src.state_path.join("tree_state"), &tmp).map_err(|e| err("copy tree_state", e))?;
-    fs::rename(&tmp, state_path.join("tree_state")).map_err(|e| err("copy tree_state", e))?;
+    durable::replace_with(&state_path.join("tree_state"), |f| {
+        std::io::copy(&mut fs::File::open(src.state_path.join("tree_state"))?, f).map(drop)
+    })
+    .map_err(|e| err("copy tree_state", e))?;
     let mut state = LayerState::load(state_path)?;
     state.tree = src.state.tree.clone();
     state.view = src.state.view.clone();
