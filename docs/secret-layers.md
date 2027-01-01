@@ -690,18 +690,30 @@ in this order.
 `pid=<pid>;host=<host>;since=<epoch s>`. A waiter takes over a stale
 lock and logs it (`mirror: lock: taking over a stale lock (<why>):
 <holder>`). Stale means: on the same host, `kill -0 <pid>` says "No such
-process"; on any host, older than the timeout (600 s;
-`AUDIENCE_MIRROR_LOCK_TIMEOUT`). The check uses `kill -0`, not `ps`: a
-sandboxed service may not start the setuid `/bin/ps`. A PID of another
-user ("Operation not permitted") counts as alive. A reused PID also
-looks alive, so its lock waits for the timeout: a delay, not a second
-holder. The timeout takes over a holder that still runs (a gc or a full
-refresh longer than the timeout): keep the timeout above the longest
-run. A second symlink,
+process"; on any host, not refreshed for longer than the timeout (600 s;
+`AUDIENCE_MIRROR_LOCK_TIMEOUT`). The age is the mtime of the symlink
+itself, not `since`. While a process holds a lock, a thread of that
+process (`lock-keep`, a nushell job) sets the mtime with `touch
+--no-deref` every quarter of the timeout (at least each second). The
+thread stops when the lock is no longer its own or when the process
+ends. So a holder that runs longer than the timeout (a gc, a full
+refresh, `forge serve`) keeps its lock, also when it hangs; a dead
+holder stops the refresh, and its lock goes stale. The check uses
+`kill -0`, not `ps`: a sandboxed service may not start the setuid
+`/bin/ps`. A PID of another user ("Operation not permitted") counts as
+alive. A reused PID also looks alive, but nothing refreshes its lock, so
+the lock waits for the timeout: a delay, not a second holder. A holder
+that is frozen for longer than the timeout (SIGSTOP, a host that sleeps)
+can still lose its lock. `since` stays the time the holder took the lock;
+`health` uses it for the hold time. A second symlink,
 `<lock>.takeover`, makes sure that only one waiter removes the stale
-lock, and only the lock that it judged stale. The holder removes the lock
+lock, and only a lock that is still stale under that guard (the waiter
+judges it again there). The holder removes the lock
 only if the target is still its own. An old `<state>/lock` of an earlier
-version is not used: stop all hooks before an upgrade.
+version is not used: stop all hooks before an upgrade. A version before
+the lock refresh judges a lock by `since`, so it can take over a lock of
+a newer holder: stop all hooks, timers and `forge serve` before that
+upgrade too.
 
 **Refresh requests.** A push-back and the upstream post-receive ask for a
 refresh of one branch; `build` and `refresh` ask for all branches. Each
@@ -780,12 +792,12 @@ records: run `refresh` once after the upgrade.
 |---|---|---|
 | Refresh (per audience and branch) | Behind the upstream tip for `--max-lag` s or more (default 300); no record; the branch was deleted upstream but is still mirrored (the last two not while a round may run) | Behind for less than `--max-lag` |
 | Drift (mirrors, not a forge) | A layer ref differs from its filtered ref in the builder, and no round, push-back or inflight marker covers it | The same while a round may run |
-| Locks | Held for longer than the lock timeout (a waiter takes it over while the holder may still run) | Holder PID dead (the next waiter takes it over); held for more than 60 s; a `.takeover` guard older than 30 s |
+| Locks | Held for longer than the lock timeout (by `since`) by a holder that still refreshes it: it keeps the lock, so it hangs or runs long | Stale: holder PID dead, or not refreshed for the timeout (the next waiter takes it over); held for more than 60 s; a `.takeover` guard older than 30 s |
 | Inflight markers | | Older than the inflight timeout (a push-back died) |
 | Refresh requests | Older than `--max-wait` min (default 5) and the waiting PID runs (a round does not finish) | Older, and the waiter is dead |
 | Test hook files | Any `test-*` file that changes the service (`test-no-recheck` turns off a revocation check) | |
 | Review (mirrors, not a forge) | A review ref whose layer ref is gone (it keeps revoked objects; run `gc`); `review gc --older-than <--gc-days>` would delete a topic older than twice that age (the timer does not run) | Approvals at an older commit; the last topic or merge CI run of a topic failed within `--since` hours (default 24); `review gc` would delete something |
-| Forge (with `--spool`) | No heartbeat for 60 s; the holder of `serve.lock` is dead; a request not taken for 30 s; a spool entry that is not a regular file | A request in `work/` for longer than the lock timeout; a refused merge in `forge.tsv` within `--since` hours; a forge audience and no `--spool` |
+| Forge (with `--spool`) | No heartbeat for 60 s: "forge serve does not run", or, when a live holder still refreshes `serve.lock`, "holds serve.lock but hangs" (no other `serve` replaces it: restart it); `serve.lock` stale (holder dead, or not refreshed for the timeout); a request not taken for 30 s; a spool entry that is not a regular file | A request in `work/` for longer than the lock timeout; a refused merge in `forge.tsv` within `--since` hours; a forge audience and no `--spool` |
 | Hooks (mirrors, not a forge) | A mirror hook is missing or names another state; `objects/info/alternates` exists | |
 
 Lag. `behind` counts the upstream commits that the mirror lacks (at most
@@ -823,7 +835,9 @@ a partial push (C1, C2); the push time from the loose ref, not the
 committer date, which can be in the future (all four); exit 0/1/2 with a
 `try` per check (all four); no upstream commit ID at all (all four);
 `test-*` files as actions (C1, C2); `serve.lock` judged by its PID only,
-because `forge serve` never renews its `since` (C1); a spool read with no
+because `forge serve` never renewed its `since` (C1; since D22 in
+`docs/review-forge.md`, every holder refreshes its lock, and health judges
+`serve.lock` like the other locks); a spool read with no
 open (F2); `--quiet` (F2). Split decisions, by majority: a dead holder
 and a dead waiter are notices (C2, F1; F2 wanted actions): the next
 waiter or round repairs them, and the lag and drift checks show any
@@ -1238,12 +1252,11 @@ gc are in place (K1-K4, B1-B4, GC1).
    (§8.2, C5, A2; refresh of one push 1.8-2.2 s with 2 or 4 branches at
    1M against 2.4-5.6 s, wall time 1.0-1.4x, §8.4). A per-layer lock
    is not safe: the push-back moves a shared upstream branch. The
-   timeout must be longer than the longest critical section, or a live
-   holder loses the lock (it logs this when it ends). The longest
-   section measured is the first `build` at 1M files and 200 layers,
-   104 s (§8.7), below the 600 s default; a refresh server now holds the
-   lock for one round only. Across hosts, only the timeout detects a dead
-   holder, and it trusts the clocks.
+   holder refreshes its lock while it runs (§8.2), so a critical section
+   may be longer than the timeout. The longest section measured is the
+   first `build` at 1M files and 200 layers, 104 s (§8.7); a refresh
+   server holds the lock for one round only. Across hosts, only the
+   timeout detects a dead holder, and it trusts the clocks.
    Left:
    - Pushes to one branch still wait for each other, and every push
      waits for one refresh round of its branch. A push could return

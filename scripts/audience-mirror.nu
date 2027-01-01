@@ -76,8 +76,9 @@ const MARK = ".audience-mirror"
 const QUARANTINE = [GIT_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH]
 const ZERO = "0000000000000000000000000000000000000000"
 const BRANCHES = [main "release/*"]
-# A lock older than this (seconds) is stale, also when its holder lives.
-# Env AUDIENCE_MIRROR_LOCK_TIMEOUT overrides it.
+# A lock whose symlink mtime is older than this (seconds) is stale. Its
+# holder refreshes the mtime while it runs (`lock-keep`), so only a dead
+# or frozen holder goes stale. Env AUDIENCE_MIRROR_LOCK_TIMEOUT.
 const LOCK_TIMEOUT = 600
 # An inflight marker older than this (seconds) is ignored: its push died
 # between the hook and the ref update. Env AUDIENCE_MIRROR_INFLIGHT_TIMEOUT.
@@ -213,11 +214,18 @@ def try-lock [lock: path, holder: string] {
   (^ln -s $holder $lock | complete).exit_code == 0
 }
 
+# Seconds since the holder last refreshed `lock` (the mtime of the
+# symlink itself), or null if the lock is gone.
+def lock-age [lock: path] {
+  try { (now-s) - (ls -a $lock | get 0.modified | format date "%s" | into int) } catch { null }
+}
+
 # Why the holder of a lock is stale, or null if it may still run.
-def stale-reason [holder: string] {
+def stale-reason [lock: path, holder: string] {
   let h = parse-holder $holder
-  let age = (now-s) - ($h.since? | default "0" | into int)
-  if $age > (lock-timeout) { return $"held for ($age) s \(timeout (lock-timeout) s\)" }
+  let age = lock-age $lock
+  if $age == null { return null }
+  if $age > (lock-timeout) { return $"not refreshed for ($age) s \(timeout (lock-timeout) s\)" }
   if ($h.host? | default "") != (hostname) { return null }
   let pid = $h.pid? | default "0" | into int
   if not (proc-alive $pid) { return $"holder pid ($pid) does not run" }
@@ -235,7 +243,9 @@ def take-over [lock: path, holder: string, why: string] {
     }
     return
   }
-  if (read-lock $lock) == $holder {
+  # Judge it again under the guard: the holder may have refreshed it
+  # since the first look (a frozen holder that woke up).
+  if (read-lock $lock) == $holder and (stale-reason $lock $holder) != null {
     print -e $"mirror: lock: taking over a stale lock \(($why)\): ($holder)"
     rm -f $lock
   }
@@ -260,8 +270,8 @@ def mirror-lock [state: path, audience: string] { locks $state | path join $"mir
 def josh-lock [state: path] { locks $state | path join josh }
 
 # Holder record of this process without `since`: `pid=..;host=..`. A
-# reused pid looks alive, so its lock waits for the timeout: a delay,
-# never two holders.
+# reused pid looks alive, but the dead holder no longer refreshes its
+# lock, so the lock waits for the timeout: a delay, never two holders.
 def holder-prefix [] { $"pid=($nu.pid);host=(hostname)" }
 
 # One try to take `lock`. Every 10th try (`tries`) first takes over a stale
@@ -272,13 +282,32 @@ def lock-try [lock: path, prefix: string, tries: int] {
   if $tries mod 10 != 0 { return null }
   let h = read-lock $lock
   if $h == null { return null }
-  let why = stale-reason $h
+  let why = stale-reason $lock $h
   if $why == null { return null }
   take-over $lock $h $why
   if (try-lock $lock $me) { $me } else { null }
 }
 
-def lock-release [lock: path, me: string] {
+# Keep `lock` fresh while this process holds it: a thread touches the
+# symlink itself (never a file named by its target) every quarter of the
+# timeout, at least each second, so a holder that runs longer than the
+# timeout keeps its lock. It stops when the lock is no longer `me`, and
+# dies with the process. Returns its job ID for `lock-release`.
+def lock-keep [lock: path, me: string] {
+  let every = [1 ((lock-timeout) // 4)] | math max | into duration --unit sec
+  job spawn {
+    loop {
+      sleep $every
+      if (read-lock $lock) != $me { break }
+      try { touch --no-deref $lock } catch { break }
+    }
+  }
+}
+
+# Stop the thread of `lock-keep`, then remove the lock if it is ours.
+# `job kill` can fail for a job that ends meanwhile.
+def lock-release [lock: path, me: string, keeper: int] {
+  try { job kill $keeper }
   if (read-lock $lock) == $me {
     rm -f $lock
   } else {
@@ -287,10 +316,10 @@ def lock-release [lock: path, me: string] {
 }
 
 # Run `body` with `lock` held. The lock is a symlink whose target records
-# the holder: `pid=..;host=..;since=..`. A waiter takes over a
-# lock whose holder does not run on this host, or that is older than the
-# timeout. The body must be safe to run again after a kill at any point
-# (`refresh` and `push-back` are).
+# the holder: `pid=..;host=..;since=..`; `lock-keep` refreshes its mtime.
+# A waiter takes over a lock whose holder does not run on this host, or
+# that nobody refreshed for the timeout. The body must be safe to run
+# again after a kill at any point (`refresh` and `push-back` are).
 def with-lock [lock: path, body: closure, --poll: duration = 100ms] {
   mkdir ($lock | path dirname)
   let prefix = holder-prefix
@@ -302,12 +331,13 @@ def with-lock [lock: path, body: closure, --poll: duration = 100ms] {
     $me = lock-try $lock $prefix $tries
   }
   let me = $me
+  let k = lock-keep $lock $me
   let r = try { do $body } catch {|e|
-    lock-release $lock $me
+    lock-release $lock $me $k
     print -e $e.rendered
     error make {msg: $e.msg}
   }
-  lock-release $lock $me
+  lock-release $lock $me $k
   $r
 }
 
@@ -328,7 +358,7 @@ def --wrapped josh [state: path, ...args] {
 # share one round: each request is a file in `refresh-req/<scope>/`. The
 # process that gets the lock runs one round for all files that exist when
 # it starts, removes them and releases the lock (one round per hold, so a
-# busy server never outlives the lock timeout). A request that arrives
+# busy server lets others in). A request that arrives
 # during a round waits for the next one. A killed server leaves the lock,
 # which a waiter takes over.
 def request-refresh [state: path, branch?: string] {
@@ -348,6 +378,7 @@ def request-refresh [state: path, branch?: string] {
       sleep 50ms
       continue
     }
+    let k = lock-keep $lock $me
     try {
       let reqs = ls $dir | get name
       if ($reqs | is-not-empty) {
@@ -355,11 +386,11 @@ def request-refresh [state: path, branch?: string] {
         rm -f ...$reqs
       }
     } catch {|e|
-      lock-release $lock $me
+      lock-release $lock $me $k
       print -e $e.rendered
       error make {msg: $e.msg}
     }
-    lock-release $lock $me
+    lock-release $lock $me $k
   }
 }
 
@@ -2152,7 +2183,11 @@ def "main forge install" [
 # environment (`clean-env`: PATH of this process, HOME and git config of
 # the state, nothing else). One `serve` per spool (`serve.lock`). Requests
 # left in `work/` by a killed `serve` are answered with a refusal, never
-# run again. The file `stop` in the spool ends it.
+# run again. The file `stop` in the spool ends it. A thread keeps the lock
+# fresh (`lock-keep`) for as long as the process lives, so no second
+# `serve` replaces a live one, also a hung one: `health` reports that by
+# the age of `heartbeat`, which only the loop touches. The loop checks
+# each second that the lock is still its own, and stops if not.
 def "main forge serve" [
   --state: path # State directory
   --spool: path # Spool directory shared with the forge side
@@ -2164,6 +2199,7 @@ def "main forge serve" [
   let lock = $sp | path join serve.lock
   let me = lock-try $lock (holder-prefix) 0
   if $me == null { error make {msg: $"another forge serve holds ($lock)"} }
+  let k = lock-keep $lock $me
   for f in (glob ($sp | path join work "*.nuon")) {
     let id = $f | path basename | str replace ".nuon" ""
     forge-answer $sp $id {code: 1, stderr: "mirror: forge: the mirror service stopped during this request; check the upstream before you push again"}
@@ -2171,9 +2207,14 @@ def "main forge serve" [
   let script = $env.CURRENT_FILE
   let envs = clean-env $state {}
   mut swept = date now
+  mut checked = date now
   loop {
     touch ($sp | path join heartbeat)
     if ($sp | path join stop | path exists) { rm -f ($sp | path join stop); break }
+    if ((date now) - $checked) > 1sec {
+      if (read-lock $lock) != $me { error make {msg: $"forge serve: another process took over ($lock); stopped"} }
+      $checked = date now
+    }
     for f in (glob ($sp | path join req "*.nuon")) {
       let id = $f | path basename | str replace ".nuon" ""
       let w = $sp | path join work $"($id).nuon"
@@ -2200,7 +2241,7 @@ def "main forge serve" [
     }
     sleep $poll
   }
-  lock-release $lock $me
+  lock-release $lock $me $k
 }
 
 def forge-answer [sp: path, id: string, r: record] {
@@ -2367,7 +2408,7 @@ def entries [dir: path] {
 def live-locks [state: path] {
   entries (locks $state) | where type == symlink | each {|e|
     let h = read-lock $e.name
-    if $h != null and ($e.name !~ '\.takeover$') and (stale-reason $h) == null { $e.name | path basename }
+    if $h != null and ($e.name !~ '\.takeover$') and (stale-reason $e.name $h) == null { $e.name | path basename }
   } | compact
 }
 
@@ -2466,16 +2507,17 @@ def health-state [state: path, max_wait: int] {
       let age = (now-s) - (parse-holder $h | get -o since | default "0" | into int)
       return (if $age > 30 { health-item notice lock $name $"takeover guard left for ($age) s" } else { null })
     }
-    # Older than the timeout: a waiter takes it over although the holder
-    # may still run (two holders). A dead holder: the next waiter takes
-    # it over, so it heals itself.
-    let why = stale-reason $h
+    # Stale (dead, or not refreshed for the timeout): the next waiter
+    # takes it over, so it heals itself. Held for longer than the timeout
+    # and still refreshed: a live holder keeps it, and nobody takes it
+    # over, also when it hangs.
+    let why = stale-reason $e.name $h
     let hold = parse-holder $h
     let age = (now-s) - ($hold.since? | default "0" | into int)
-    if $age > (lock-timeout) {
-      health-item action lock $name $"held for ($age) s, over the timeout of (lock-timeout) s: the holder hangs or the timeout is too short"
-    } else if $why != null {
+    if $why != null {
       health-item notice lock $name $"stale: ($why); the next waiter takes it over \(a killed holder: check its log\)"
+    } else if $age > (lock-timeout) {
+      health-item action lock $name $"held by pid ($hold.pid? | default '?') for ($age) s, over the timeout of (lock-timeout) s; it keeps the lock: the holder hangs or runs long"
     } else if $age > 60 {
       health-item notice lock $name $"held by pid ($hold.pid? | default '?') for ($age) s \(timeout (lock-timeout) s\)"
     }
@@ -2561,19 +2603,20 @@ def health-forge [state: path, cfg: record, spool: any, since: datetime] {
     let p = $sp | path join $d
     if ($p | path type) != dir { $items = $items | append (health-item action forge $"spool ($d)" "not a directory") }
   }
+  # serve.lock: a live holder refreshes it (`lock-keep`) and keeps it,
+  # also when its loop hangs; only the loop touches the heartbeat.
+  let lock = entries $sp | where ($it.name | path basename) == serve.lock
+  let h = if ($lock | is-empty) { null } else { read-lock $lock.0.name }
+  let pid = if $h == null { 0 } else { parse-holder $h | get -o pid | default "0" | into int }
+  let why = if $h == null { null } else { stale-reason $lock.0.name $h }
+  if $why != null { $items = $items | append (health-item action forge "serve.lock" $"stale: ($why); the next forge serve takes it over") }
   let hb = entries $sp | where ($it.name | path basename) == heartbeat
   let hb_max = ($FORGE_HEARTBEAT_MAX / 1sec) * 4
-  if ($hb | is-empty) {
-    $items = $items | append (health-item action forge "heartbeat" "no heartbeat: forge serve does not run; the forge refuses pushes")
-  } else if (age-s $hb.0.modified) > $hb_max {
-    $items = $items | append (health-item action forge "heartbeat" $"no heartbeat for (age-s $hb.0.modified) s: forge serve does not run; the forge refuses pushes")
-  }
-  let lock = entries $sp | where ($it.name | path basename) == serve.lock
-  if ($lock | is-not-empty) {
-    let h = read-lock $lock.0.name
-    let pid = if $h == null { 0 } else { parse-holder $h | get -o pid | default "0" | into int }
-    let here = $h != null and (parse-holder $h | get -o host) == (hostname)
-    if $here and not (proc-alive $pid) { $items = $items | append (health-item action forge "serve.lock" $"holder pid ($pid) does not run") }
+  let hb_age = if ($hb | is-empty) { null } else { age-s $hb.0.modified }
+  if $hb_age == null or $hb_age > $hb_max {
+    let what = if $hb_age == null { "no heartbeat" } else { $"no heartbeat for ($hb_age) s" }
+    let who = if $h != null and $why == null { $"forge serve pid ($pid) holds serve.lock but hangs: restart it" } else { "forge serve does not run" }
+    $items = $items | append (health-item action forge "heartbeat" $"($what): ($who); the forge refuses pushes")
   }
   let take = $FORGE_TAKE_TIMEOUT / 1sec
   for d in [req work] {
