@@ -2004,7 +2004,9 @@ its conditions is `docs/review-forge.md`. Summary:
   hooks and keeps its branch table. The forge hook sends no request for a
   bot push, and after a delete by the bot it runs the gc of the forge repo
   (revocation). A hostile `config` in the forge repo runs nothing in the
-  service.
+  service. No user can write a tag (a protected-tag rule that only the
+  bot passes), and revocation also deletes tags and other refs that hold
+  objects of no kept ref (`docs/review-forge.md` D23-D25).
 - The service runs in its own sandbox too (e2e: `sandbox-exec`, writes
   only to the state, the upstream, the spool and its own mirrors; no read
   of the forge's files). The lock code uses `kill -0` instead of the
@@ -2022,7 +2024,8 @@ its conditions is `docs/review-forge.md`. Summary:
   forge repo config, with a positive control), FS1 (service sandbox, with
   a negative control), FB1 (bot pushes), FL1 (lock stress: merge,
   refreshes and gc at once), FV1 (revocation through the forge, with its
-  pull requests and an AGit push during it, `docs/review-forge.md` D20-D21). Forgejo
+  pull requests, an AGit push during it, tags and a renamed layer ref,
+  `docs/review-forge.md` D20-D21, D24). Forgejo
   and its hooks run in one sandbox, the service in another. Not in `mise
   run ci`.
 - Production step: Forgejo and the mirror service as two OS users

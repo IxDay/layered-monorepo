@@ -856,7 +856,12 @@ def refresh-branch [state: path, branch: string] {
 def push-mirror [state: path, a: record, branch: string, known: list, old: list, mine: list, busy: list, exists: bool] {
   let lease = {|dst| $"--force-with-lease=($dst):($old | where ref == $dst | get 0?.oid | default '')" }
   let dsts = $mine | each { get dst }
-  let gone = mirror-refs $state $a | each { get ref } | where {|r| $r not-in $dsts and (ref-branch $r $known) == $branch }
+  let live = mirror-refs $state $a | each { get ref }
+  # A forge layer ref of no branch (a branch rename through the forge, no
+  # hook) goes in every round, else it keeps a revoked layer (D24). From
+  # `old`, read before `known`, as in `refresh-all`.
+  let orphans = if (is-forge $a) { $old | where {|r| $r.ref in $live and (ref-branch $r.ref $known) == null } | get ref } else { [] }
+  let gone = ($live | where {|r| $r not-in $dsts and (ref-branch $r $known) == $branch }) ++ $orphans
   let planned = $mine | each {|r| {src: $r.src, dst: $r.dst} } | append ($gone | each {|g| {src: "", dst: $g} })
   let push = $planned | where {|r| $"($a.mirror)\t($r.dst)" not-in $busy }
   let p = if ($push | is-empty) { {exit_code: 0, stdout: "", stderr: ""} } else {
@@ -883,6 +888,9 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
     let deleted = $p.stdout | lines | any {|l| $l starts-with "-\t" }
     if $deleted and not ($p.stderr | str contains "forge: gc: done") {
       error make {msg: $"forge ($a.name): no gc after a delete \(is the forge hook installed?\): ($p.stderr | str trim)"}
+    }
+    for l in ($p.stderr | lines | where ($it =~ 'forge: (revoked|warning):')) {
+      print -e $"mirror: ($a.name): ($l | str replace --regex '^remote: ' '')"
     }
     return {left: $left, partial: $partial}
   }
@@ -1978,8 +1986,9 @@ def "main review config" [
 # Spool `P`: `req/<id>.nuon` (+ `req/<id>.pack`) written by the forge side,
 # taken by `serve` with a rename to `work/`, answered in `res/<id>.nuon`
 # ({code, stderr}). `heartbeat` is touched by `serve` on each poll.
-# forge.nuon (forge side): {url, repo, token (file of a read:repository
-# token), spool, audience, bot (the forge user ID of the bot)}. users.tsv
+# forge.nuon (forge side): {url, repo, token (file of a forge-side token of
+# the bot, scope write:repository: API reads and the delete of stray tags,
+# D25), spool, audience, bot (the forge user ID of the bot)}. users.tsv
 # gets a column `forge_id`: the forge user ID of each user (a rename is
 # refused). The bot's token (write access) is in the state
 # (`forge/<audience>.token`, `build --forge-token`).
@@ -1999,12 +2008,18 @@ def parse-cmds [input: string] {
 # AGit refs: the forge's proc-receive makes or updates the pull request.
 def is-agit [ref: string] { ($ref | str starts-with "refs/for/") or ($ref | str starts-with "refs/pull/") }
 
-# Forgejo REST GET with the hook token.
+# Forgejo REST GET with the hook token (the bot's).
 def forge-api [c: record, path: string] {
   let tok = open --raw $c.token | str trim
   let r = http get --full --allow-errors -H [Authorization $"token ($tok)"] $"($c.url)api/v1/($path)"
   if $r.status != 200 { error make {msg: $"forge API ($path): HTTP ($r.status)"} }
   $r.body
+}
+
+# Forgejo REST DELETE with the hook token (the bot's). Returns the status.
+def forge-api-delete [c: record, path: string] {
+  let tok = open --raw $c.token | str trim
+  (http delete --full --allow-errors -H [Authorization $"token ($tok)"] $"($c.url)api/v1/($path)").status
 }
 
 # Test hook for the e2e (isolation): if AUDIENCE_MIRROR_FORGE_PROBE names
@@ -2119,7 +2134,13 @@ def "main forge hook" [
   if $name == pre-receive { forgejo-check $input }
   let pusher = {id: ($env.GITEA_PUSHER_ID? | default "0" | into int), login: ($env.GITEA_PUSHER_NAME? | default "")}
   if $pusher.id == $bot {
-    if $name == post-receive and (parse-cmds $input | any {|x| $x.new == $ZERO }) { forge-gc $c }
+    let cmds = parse-cmds $input
+    # Tag protection allows the bot (D23); the bot writes layer refs only.
+    if $name == pre-receive and ($cmds | any {|x| not ($x.ref | str starts-with "refs/heads/layer/") }) {
+      print -e "forge: refused: the mirror bot writes layer refs only"
+      exit 1
+    }
+    if $name == post-receive and ($cmds | any {|x| $x.new == $ZERO }) { forge-gc $c }
     return
   }
   forge-probe
@@ -2142,18 +2163,76 @@ def "main forge hook" [
 # (`forge-drop-revoked`), then the objects that no ref reaches leave at
 # once, in the forge's own repo, before the bot push returns. The service
 # checks the line "forge: gc: done"; an error before it fails the refresh.
-# A tag that reaches them keeps them (docs/review-forge.md §6).
+# Tags and other refs that Forgejo writes without a hook go too, if they
+# hold objects that no layer or pull request ref holds (`forge-strays`,
+# D24). After the gc the check runs again: a stray ref that a write
+# without a hook made during the gc fails it.
 def forge-gc [c: record] {
   let r = with-lock (forge-review-lock) {
     let gone = forge-drop-revoked $c sweep
-    {gone: $gone, e: (^git reflog expire --expire=now --all | complete), g: (^git gc -q --prune=now | complete)}
+    let strays = forge-strays sweep | each {|s| $s | insert how (forge-delete-ref $c $s.ref $s.oid) }
+    let e = ^git reflog expire --expire=now --all | complete
+    let g = ^git gc -q --prune=now | complete
+    {gone: $gone, strays: $strays, e: $e, g: $g, late: (forge-strays sweep)}
   }
   for p in $r.gone { print -e $"forge: revoked: deleted ($p)" }
-  if $r.e.exit_code == 0 and $r.g.exit_code == 0 {
+  for s in $r.strays { print -e $"forge: revoked: deleted ($s.ref) \(($s.how)\)" }
+  if ($r.strays | any {|s| $s.ref starts-with "refs/tags/" }) {
+    print -e "forge: warning: a tag held objects of a revoked layer; tag protection is off or bypassed (docs/review-forge.md D23)"
+  }
+  if ($r.late | is-not-empty) {
+    print -e $"forge: gc: failed: a ref written during the gc holds objects of no layer: ($r.late | get ref | str join ', ')"
+  } else if $r.e.exit_code == 0 and $r.g.exit_code == 0 {
     print -e "forge: gc: done"
   } else {
     print -e $"forge: gc: failed: ($r.e.stderr | str trim) ($r.g.stderr | str trim)"
   }
+}
+
+# Refs other than layer refs and pull request refs (tags; a branch that a
+# rename made; any ref that Forgejo writes without the hook) whose target
+# reaches an object that no layer ref and no pull request ref reaches.
+# For a tree or blob target the check can say yes for an object that a
+# keep ref holds; the ref then goes (the safe side). A git error fails.
+# `point`: pull requests in the e2e file `test-skip-<point>` count as
+# absent (as if Forgejo wrote them after this check).
+def forge-strays [point: string] {
+  let skip = forge-test-skip $point
+  let all = ^git for-each-ref '--format=%(refname) %(objectname)' | lines | parse "{ref} {oid}"
+  let is_keep = {|r| ($r.ref starts-with "refs/heads/layer/") or ($r.ref starts-with "refs/pull/") }
+  let keep = $all | where {|r| (do $is_keep $r) and ($r.ref | parse --regex '^refs/pull/(?<n>[0-9]+)/' | get -o 0.n) not-in $skip } | get oid | uniq
+  let cands = $all | where {|r| not (do $is_keep $r) }
+  let holds = {|tips|
+    let revs = ($tips | each {|t| $"($t)^{}" }) ++ ($keep | each {|k| $"^($k)" })
+    let r = $revs | str join "\n" | ^git rev-list --objects --stdin | complete
+    if $r.exit_code != 0 { error make {msg: $"forge: rev-list failed: ($r.stderr | str trim)"} }
+    $r.stdout | str trim | is-not-empty
+  }
+  if ($cands | is-empty) or not (do $holds ($cands | get oid)) { return [] }
+  $cands | where {|r| do $holds [$r.oid] }
+}
+
+# Delete one stray ref. A tag or a branch goes through the Forgejo API as
+# the bot, so Forgejo's own rows go too; a ref that Forgejo does not know
+# (404) or a tag of a release (409) goes with `git update-ref -d`, as does
+# any other ref. Any other answer fails. Returns how it went.
+def forge-delete-ref [c: record, ref: string, oid: string] {
+  let api = if ($ref starts-with "refs/tags/") {
+    $"tags/($ref | str replace 'refs/tags/' '' | url encode)"
+  } else if ($ref starts-with "refs/heads/") {
+    $"branches/($ref | str replace 'refs/heads/' '' | url encode)"
+  } else { null }
+  let st = if $api == null { null } else { forge-api-delete $c $"repos/($c.repo)/($api)" }
+  if $st != null and $st not-in [204 404 409] { error make {msg: $"forge: delete of ($ref) through the API: HTTP ($st)"} }
+  let now = ^git for-each-ref '--format=%(objectname)' $ref | str trim
+  if $now != "" { ^git update-ref -d $ref $oid }
+  if $st == 204 and $now == "" { "API" } else if $st == null { "git" } else { $"git, API HTTP ($st)" }
+}
+
+# PR numbers in the e2e test file `test-skip-<point>` of the forge repo.
+def forge-test-skip [point: string] {
+  let f = ^git rev-parse --absolute-git-dir | str trim | path join $"test-skip-($point)"
+  if ($f | path exists) { open --raw $f | split row -r '\s+' | compact --empty } else { [] }
 }
 
 # An AGit push next to a revocation. Forgejo checks the base of a pull
@@ -2183,9 +2262,10 @@ def forge-agit-revoked [c: record, cmds: list] {
 # `forge-agit-revoked`, which hold no other lock.
 def forge-review-lock [] { ^git rev-parse --absolute-git-dir | str trim | path join layer-locks review }
 
-# Delete the refs `refs/pull/<n>/*` of each pull request whose base is a
-# layer ref that the forge repo no longer has. The base comes from the
-# forge API (read token); a pull request that the API does not list stays.
+# Delete the refs `refs/pull/<n>/*` of each pull request whose base (or
+# head branch in this repo) is a layer ref that the forge repo no longer
+# has. Both come from the forge API; a pull request that the API does not
+# list stays.
 # With `--heads`/`--pulls`, only the pull requests with one of these head
 # commits or refs. Call it with `forge-review-lock` held. Returns the refs
 # deleted. `point`: the e2e test file `test-skip-<point>` lists pull
@@ -2201,18 +2281,25 @@ def forge-drop-revoked [c: record, point: string, --heads: list, --pulls: list] 
     let ps = forge-api $c $"repos/($c.repo)/pulls?state=all&limit=50&page=($page)"
     # A pull request with no base in the answer is left alone; a closed
     # one whose head ref went has no head.
-    $prs = $prs ++ ($ps | where {|p| ($p.base?.ref? | is-not-empty) } | each {|p| {n: ($p.number | into string), base: $"refs/heads/($p.base.ref)", head: ($p.head?.sha? | default "")} })
+    # The head branch counts too when it is in this repo (a pull request
+    # from one layer ref into another). `label` keeps the branch name;
+    # `ref` becomes `refs/pull/<n>/head` once the branch is gone.
+    $prs = $prs ++ ($ps | where {|p| ($p.base?.ref? | is-not-empty) } | each {|p|
+      let hid = $p.head?.repo_id?
+      let same = $hid != null and $hid == $p.base?.repo_id? and ($p.head?.label? | is-not-empty)
+      {n: ($p.number | into string), base: $"refs/heads/($p.base.ref)", head: ($p.head?.sha? | default ""), from: (if $same { $"refs/heads/($p.head.label)" } else { "" })}
+    })
     if ($ps | length) < 50 { break }
   }
   let prs = if $heads == null { $prs } else {
     let named = $refs | where ref in $pulls | get n
     $prs | where {|p| $p.head in $heads or $p.n in $named }
   }
-  let skip_file = ^git rev-parse --absolute-git-dir | str trim | path join $"test-skip-($point)"
-  let skip = if ($skip_file | path exists) { open --raw $skip_file | split row -r '\s+' | compact --empty } else { [] }
+  let skip = forge-test-skip $point
+  let revoked = {|b| ($b starts-with "refs/heads/layer/") and $b not-in $have }
   let gone = $refs | where {|r|
-    let b = $prs | where n == $r.n | get -o 0.base
-    $b != null and ($b starts-with "refs/heads/layer/") and $b not-in $have and $r.n not-in $skip
+    let p = $prs | where n == $r.n | get -o 0
+    $p != null and ((do $revoked $p.base) or (do $revoked $p.from)) and $r.n not-in $skip
   }
   for r in $gone { ^git update-ref -d $r.ref $r.oid }
   $gone | get ref
