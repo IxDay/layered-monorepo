@@ -472,7 +472,10 @@ def pause-point [state: path, point: string] {
   let f = $state | path join test-pause
   if ($f | path exists) and ((open --raw $f | str trim) == $point) {
     rm $f
-    $"($nu.pid)" | save --force ($state | path join test-paused.pid)
+    # Write, then rename: the e2e must not read a half-written PID.
+    let f = $state | path join test-paused.pid
+    $"($nu.pid)" | save --force $"($f).tmp"
+    mv -f $"($f).tmp" $f
     sleep 10min
   }
 }
@@ -788,6 +791,7 @@ def refresh-branch [state: path, branch: string] {
   let done = filter-rows $state $branch $todo
   delay-point $state refresh-before-push
   hold-point $state
+  wait-point $state refresh-held
   let t3 = date now
   let busy = inflight $state
   mut left = 0
@@ -1290,6 +1294,7 @@ def push-back [state: path, audience: string, mirror: path, user: string, quaran
     let tw = date now
     let r = with-lock (branch-lock $state $c.branch) {
       let t0 = date now
+      wait-point $state branch-locked
       let r = push-back-branch $state $cfg $a $mirror $user $old $new $ref ($mark | default $ref) $ci $c.branch $c.id [{stage: copy, t: $tc} {stage: wait, t: $tw}]
       trace $state $c.branch $t0
       $r
