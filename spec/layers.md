@@ -42,7 +42,7 @@ Rules:
 5. The root directory can have a `LAYER.toml`. Its layer ID is `.`.
 6. The name `.layer` is reserved in each layer directory (§4.1).
 7. `LAYER.toml` and everything under `.layer/` are always sealed.
-8. **Secret layers** (PROPOSED, `docs/secret-layers.md` §6.1). A layer is
+8. **Secret layers** (built, `docs/secret-layers.md` §6.1). A layer is
    secret when it, or a layer whose directory contains it, has a
    non-empty `readers` list. A principal may read a layer when its names
    meet each `readers` list on that path (one entry of each list). A
@@ -412,11 +412,11 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | E7 | Unresolved conflict after `layer rebase` |
 | E8 | Include cycle, unknown layer ID, or bad `LAYER.toml`. A `LAYER.toml` that does not parse (or is not UTF-8) makes its layer readable by nobody (§2 rule 9) |
 | E9 | Commit changes a file that is not writable in this checkout (§3.3) |
-| E10 | Proposed (§8): push or pull request changes a protected path, and the pusher or author is not an owner |
-| E11 | Proposed (§2 rule 8): a public layer includes a secret layer |
-| E12 | Proposed (§8, S3): push changes a layer that the pusher may not read |
+| E10 | §8: push or pull request changes a protected path, and the pusher or author is not an owner |
+| E11 | §2 rule 8: a public layer includes a secret layer |
+| E12 | §8, S3: push changes a layer that the pusher may not read |
 | W1 | Stale override or whiteout |
-| W2 | Proposed (§8 rule 11): a commit changes a secret layer and a public layer. All readers of the public layer can read its message, author and date. |
+| W2 | §8 rule 11: a commit changes a secret layer and a public layer. All readers of the public layer can read its message, author and date. |
 
 ## 6. Commands (Phase 1 CLI)
 
@@ -438,13 +438,13 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | `layer leave [<path>]` | In a tree clone: undo `layer enter` of the layer of the path (§3.5). Prints the layers that went out. |
 | `layer ls [<path>]` | In a tree clone: one `<state>\t<layer>` line for each layer at or below the path (default: the current directory). State: `entered`, `closure` or `out` (§3.5). |
 | `layer setup <layer>` | Record the layer of a per-layer (Josh) clone and the directories its filter excludes, and install the pre-commit hook. No sparse-checkout. |
-| `layer hook pre-receive` | Server side. Proposed (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. A new error in a layer that the pusher may not read does not refuse the push: it becomes a pending notify record (§8 rule 10). The full text of a redacted refusal goes to the notify log (§8 rule 12). Warn with W2 (§8 rule 11). |
-| `layer hook ci --base <rev> --head <rev>` | CI. Proposed (§8, rule 8). The same rules on the commits of a pull request (no S3). Reader names of the author come from `--author-readers` or `--readers-from-env`; without them the author reads no secret layer. Rule 10 applies; `--notify-out <file>` appends its records to a file. Exit 1 on any error that rule 10 does not accept. |
-| `layer notify list [--layer L] [--all] [--kind broken\|refused]` | Server side. Proposed (§8 rules 10, 12). Print the records of the notify log that are not acknowledged (`--all`: all records), one `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message` line each. A record of a refused push (rule 12) adds `<TAB>refused`. Only records of layers at `--rev` that the names in `LAYER_READERS` may read show. `--kind` shows one kind only. |
-| `layer hook post-receive` | Server side. Proposed (§8 rule 10). Move the pending notify records of the ref updates that landed to the notify log, and run `layer.notifyHook`. Prints nothing, never fails. |
-| `layer notify ack [--layer L] [--upto <id>]` | Server side. Proposed. Acknowledge the records that `list` shows (up to `<id>`), so that `list` does not show them again. Prints `layer<TAB>count` per layer. The same reader filter as `list`. |
-| `layer notify health [--since <secs>]` | Server side. Proposed (§8 rule 10). Report the notify step: `err`, `hook` and `pending` lines for a principal who may read every layer at `--rev`, `cap` lines for the readers of their layer. Error lines of the last `--since` seconds (default 86400; 0: all). Exit 1 if an `err` or `hook` line shows. |
-| `layer acl <names> [--url <base>] [--ids]` | Proposed. Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. With `--ids`, prefix each line with the layer ID and a tab (for audience mirrors, `docs/secret-layers.md` §8). |
+| `layer hook pre-receive` | Server side (§8). Refuse a push with new E1-E8, E11, or with E10 or E12. A new error in a layer that the pusher may not read does not refuse the push: it becomes a pending notify record (§8 rule 10). The full text of a redacted refusal goes to the notify log (§8 rule 12). Warn with W2 (§8 rule 11). |
+| `layer hook ci --base <rev> --head <rev>` | CI (§8, rule 8). The same rules on the commits of a pull request (no S3). Reader names of the author come from `--author-readers` or `--readers-from-env`; without them the author reads no secret layer. Rule 10 applies; `--notify-out <file>` appends its records to a file. Exit 1 on any error that rule 10 does not accept. |
+| `layer notify list [--layer L] [--all] [--kind broken\|refused]` | Server side (§8 rules 10, 12). Print the records of the notify log that are not acknowledged (`--all`: all records), one `id<TAB>time<TAB>ref<TAB>commit<TAB>code<TAB>layer<TAB>path<TAB>owners<TAB>message` line each. A record of a refused push (rule 12) adds `<TAB>refused`. Only records of layers at `--rev` that the names in `LAYER_READERS` may read show. `--kind` shows one kind only. |
+| `layer hook post-receive` | Server side (§8 rule 10). Move the pending notify records of the ref updates that landed to the notify log, and run `layer.notifyHook`. Prints nothing, never fails. |
+| `layer notify ack [--layer L] [--upto <id>]` | Server side (§8 rules 10, 12). Acknowledge the records that `list` shows (up to `<id>`), so that `list` does not show them again. Prints `layer<TAB>count` per layer. The same reader filter as `list`. |
+| `layer notify health [--since <secs>]` | Server side (§8 rule 10). Report the notify step: `err`, `hook` and `pending` lines for a principal who may read every layer at `--rev`, `cap` lines for the readers of their layer. Error lines of the last `--since` seconds (default 86400; 0: all). Exit 1 if an `err` or `hook` line shows. |
+| `layer acl <names> [--url <base>] [--ids]` | Print the model A Josh filter of each layer whose closure the names may read (§2 rule 8). With `--url`, print `<base><filter>.git`. A gate allows only these exact paths. With `--ids`, prefix each line with the layer ID and a tab (for audience mirrors, `docs/secret-layers.md` §8). |
 
 ## 7. Known limits of v0
 
@@ -483,10 +483,18 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
    jj-server is the planned store, and plain Git users use per-layer
    Josh clones (PLAN.md §5, question 14).
 
-## 8. Server enforcement (PROPOSED ADDITION, Phase 2b)
+## 8. Server enforcement (Phase 2b, built)
 
-Status: proposal, not yet part of v0. Reason and test results:
-`docs/josh.md` §8 (§8.5 for the pull request check).
+Status: built. `layer hook pre-receive`, `layer hook ci`, `layer hook
+post-receive` and `layer notify` apply rules 1-12. Reason and test
+results: `docs/josh.md` §8 (§8.5 for the pull request check),
+`docs/secret-layers.md` §8 and §10. Tests: rules 1-8 in `tests/cli.rs`
+(`pre_receive_*`, `ci_*`). Rule 9: `pre_receive_hidden_*`. Rule 10:
+`pre_receive_accepts_a_push_that_breaks_only_a_hidden_layer`,
+`notify_*`, e2e N1 and RV10. Rule 12: `refused_*`,
+`ci_notify_out_logs_redacted_errors_as_the_hook_does`, e2e FG7b. The
+`parity_*` tests show that rule 12 does not change the output of the
+pusher. E2e N2 tests §2 rule 9 through the audience mirrors.
 
 The server sees the pushed commits and, through the Git host, the pusher.
 It does not see the pusher's view. So E9 (§3.3) is a client rule only: a
@@ -548,7 +556,7 @@ A server that receives a push of ref R from old tip O to new tip N:
      layer. Rule 10 applies with these names, and the last item of rule
      9 (redaction) applies to the output. Rule 12 applies to the notify
      file of the check, without the cap.
-9. **Hidden layers keep their content (S3, PROPOSED).** Only the Git host
+9. **Hidden layers keep their content (S3, built).** Only the Git host
    or the gate gives the reader names of the pusher (`LAYER_READERS`).
    If it gives none, the pusher reads no secret layer (fail closed). Let
    H be the directories of the layers at B and at N that the pusher may
@@ -563,7 +571,7 @@ A server that receives a push of ref R from old tip O to new tip N:
      each path of H. Else E12.
    - An error whose text names a layer of H shows only its code and
      "error in a hidden layer". E12 names no path.
-10. **Breakage of a hidden layer (PROPOSED, decision 2026-12-30).** A
+10. **Breakage of a hidden layer (built, decision 2026-12-30).** A
     commit can add an error (rule 1) in a layer of H without a change
     under H, for example a delete of a file that only a hidden override
     uses. Then:
@@ -680,7 +688,7 @@ A server that receives a push of ref R from old tip O to new tip N:
     commit changes all its paths. The Git setting
     `layer.warnCrossSecret=false` turns the warning off (on the client
     for the pre-commit hook, on the server for the pre-receive hook).
-12. **Log of redacted refusals (PROPOSED, decision 2026-12-31).** The
+12. **Log of redacted refusals (built, decision 2026-12-31).** The
     pre-receive hook refuses a push with an error that it redacts (rule
     9, last item) or with E12. The pusher's output does not change. The
     readers of the hidden layer must see what was refused and why. Then:

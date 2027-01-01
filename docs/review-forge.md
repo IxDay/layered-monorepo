@@ -230,7 +230,8 @@ Reviewer facts checked (second round):
 - C1, C2, F1, F2: "a reused PID never lets two holders in" is right, but
   the timeout path takes over a holder that still runs (a gc or a full
   refresh longer than 600 s). This is not new; `docs/secret-layers.md`
-  §8 now says so.
+  §8 now says so. Fixed in the fourth round: each holder refreshes its
+  lock (D22).
 - C2 (experiments): in SBPL a later filtered rule beats an earlier one,
   and a filtered allow beats an unfiltered `(deny file-write*)`; rules
   match resolved paths; `mktemp` needs a writable `TMPDIR`. The service

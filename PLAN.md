@@ -1,6 +1,6 @@
 # Layered monorepo: plan
 
-Date: 2026-12-04, status updated 2026-12-30. Sources: `research/jj/`,
+Date: 2026-12-04, status updated 2027-01-01. Sources: `research/jj/`,
 `research/google/`, `research/ecosystem/`. Each claim below is backed by a
 link in those notes.
 
@@ -86,8 +86,8 @@ Scale numbers: synthetic repo with 1M files, 200 layers and a view of
 ### Phase 0: Model and spec — DONE
 
 Status (2026-12-28): `spec/layers.md` defines `LAYER.toml`, model A
-(§3), model B (§4), remap (§4.6), errors (§5) and the proposed server
-rules (§8). `fixtures/` builds a small monorepo with 5 layers (one is the
+(§3), model B (§4), remap (§4.6), errors (§5) and the server rules
+(§8, built). `fixtures/` builds a small monorepo with 5 layers (one is the
 secret layer `vault/`). `fixtures/gen-large.nu` builds the large repos.
 
 ### Phase 1: Plain Git prototype — DONE
@@ -110,8 +110,10 @@ Status (2026-12-30):
 - The hooks read only the layer metadata, not the full file list. At
   1M files, CPU: `hook pre-receive` of 1 commit 1.73 s to 0.42 s,
   `hook pre-commit` 0.62 s to 0.24 s (`docs/scale.md`, "Hooks").
-- Open: `checkout` uses non-cone patterns (spec §7.3). No test has deep
-  history or large blobs.
+- Open: `checkout` uses non-cone patterns (spec §7.3). No test has large
+  blobs. History depth is measured: a tree clone grows by 3.08 KB per
+  commit at 1M files (`docs/scale.md`, "Tree clone and history depth";
+  §5 question 14).
 - Tree clone (2026-12-29, spec §3.5, `docs/usage.md` §3.5): `layer
   clone` makes a partial clone with Git's sparse index and no
   directory for a layer that is not checked out. `layer ls` lists the
@@ -231,10 +233,10 @@ Status (2026-12-30), from `docs/phase4.md` §3, `docs/jj-vfs-eval.md`,
 - On jj-server, a layer workspace downloads only closure objects, with
   the same tree IDs as on Git (`crates/jj-layer-server`, own workspace).
 - Left: the first check-out of a full view (file writes, bound by the
-  APFS create rate). A `sealed`, `slots`, `dropins` or `include` change
-  now patches the view (`docs/jj.md` §8.6.5). Only an added or removed
-  `LAYER.toml` and a closure change in a remapped view still build the
-  full view.
+  APFS create rate). Since 2026-12-30, a `sealed`, `slots`, `dropins` or
+  `include` change patches the view (`docs/jj.md` §5 item 5, §8.6.5).
+  Only an added or removed `LAYER.toml` and a closure change in a
+  remapped view still build the full view.
 
 #### S3-compatible remote state
 
@@ -501,6 +503,12 @@ SeaweedFS 4.59 in kind (`docs/s3.md` §1-4). jj-server and
     files, enter of the org layer, a middle repo and a crate, then leave
     of the crate: jj 0.21, 0.22, 0.39 and 0.15 s; Git 0.15, 0.24, 0.37
     and 0.21 s (`docs/scale.md`, "jj tree clone"; `docs/jj.md` §8.6.4).
+15. Secret layers: who maps a user to `readers` names? Is it the same
+    source as `owners` (`docs/josh.md` §8.4 question 1)? Moved from
+    `docs/secret-layers.md` §9 question 5.
+16. Secret layers: are secret layers always leaves (nothing public above
+    them, which R1 gives), or must a secret layer sit in the middle of
+    the tree? Moved from `docs/secret-layers.md` §9 question 6.
 
 ## 6. Where to read more
 

@@ -886,7 +886,7 @@ nu scripts/audience-mirror-bench.nu <gen-large repo> --work <dir> --branches 4 [
 |---|---|
 | Storage | One store per audience with the filtered histories of its layers (layers of one audience share objects). Worst case: audiences × the readable part of the repo. Plus the builder: a full copy and the josh cache. Fixture after the run: upstream 864 KiB, builder 864 KiB, each mirror about 1.6 MiB (loose objects, one 4 KiB block each; `git gc` packs them). Large repos: §8.7 (1M files, 200 layers: mirror of all layers 112 MiB, builder 140 MiB). |
 | Refresh latency | One refresh per upstream push: `josh-filter` per allowed layer whose filtered history the push can change (§8.2 skip), one push per mirror. All these layers go to one `josh-filter -g` process (§8.8). 1M files: 1.7-1.8 s for a commit in a leaf layer, 2.4-2.6 s for a commit in a layer that all 200 layers include (§8.8; 43-45 s before the batch, §8.7). A polling refresh adds the poll interval. A direct upstream push (G5') reaches the mirrors before its `git push` returns, because the post-receive refresh runs in the push. |
-| Push latency | Push-back: 2 `josh-filter` runs plus those of the refresh, the upstream push with its hook, and the refresh. Fixture: median 3.3-4.5 s, see L1. One-layer push-back: 7-10 s at 100k files, 23-26 s at 1M (§8.7); a solo push at 1M 3.8-5.0 s after the S3 fix (§8.4). |
+| Push latency | Push-back: 2 `josh-filter` runs plus those of the refresh, the upstream push with its hook, and the refresh. Fixture: median 1.6-2.9 s in the latest runs (L1, §8.4; 3.3-4.5 s in the first runs). One-layer push-back: 7-10 s at 100k files, 23-26 s at 1M (§8.7); a solo push at 1M 3.8-5.0 s after the S3 fix (§8.4). |
 | Concurrency | One lock per upstream branch serializes the push-backs to that branch; push-backs to other branches run at the same time (C2). The refresh runs per branch, outside the branch locks: rounds of different branches run at the same time (C5), and waiting requests of one branch share a round. Each `josh-filter` run takes a short josh lock; the pushes into one mirror take its lock. A push on a mirror that is behind is refused with a clear message (C3). A killed holder leaves its lock; the next waiter takes it over (K1-K4). Throughput: §8.4, T1. |
 | Commit IDs | Synthetic, as option a. |
 
@@ -1235,7 +1235,7 @@ Findings:
 | Components on the read path | Gate and josh-proxy | `git http-backend` only |
 | Freshness | Live: josh filters on request | After the refresh (inside the push for push-backs and post-receive) |
 | Storage | One josh cache | Builder plus one store per audience |
-| Push cost | One proxy push | 2 `josh-filter` runs plus the refresh (one batched `josh-filter` process); one lock per upstream branch, one refresh round per branch at a time (median 3.3-4.5 s here) |
+| Push cost | One proxy push | 2 `josh-filter` runs plus the refresh (one batched `josh-filter` process); one lock per upstream branch, one refresh round per branch at a time (1M files: solo push 3.8-5.0 s, median push 4.6-7.2 s with 2-4 branches, §8.4 T1) |
 | Access control | Per user and per filter URL, in the gate | Per repo, in any Git host |
 | Cross-layer message leak | Yes (G5) | Yes (G5') |
 | Branches | All | Configured patterns, default `main` and `release/*` (B1-B4) |
@@ -1444,8 +1444,11 @@ case, the `-g` commits exist in the repo, and `git fsck
 --connectivity-only` passes.
 
 **Parallel calls** were not needed: the batch removes the per-process cost
-that parallel calls would only spread over cores. The safety of
-concurrent `josh-filter` runs on one cache was not tested.
+that parallel calls would only spread over cores. Concurrent
+`josh-filter` runs on one cache are not possible: a probe with 11
+parallel runs (§8.2, `josh` lock) shows that a second process fails at
+once on the sled cache lock, and no run gives a wrong tip. So the `josh`
+lock serializes the runs.
 
 **Results.** `mise run audience-mirror-scale` now has four states:
 `full` (no skip, one process per layer: the refresh before §8.2 skip),
@@ -1501,10 +1504,10 @@ lower than §8.7 because the load was lower.
    the upstream hook (§8.6 item 6). Restricted users lose host pull
    requests and CI statuses. Review path for their pushes: decided
    2026-12-30, option (a2) of §10; built (§10.7).
-5. Who maps a user to `readers` names: the same source as `owners`
-   (`docs/josh.md` §8.4 question 1)?
-6. Are secret layers always leaves (nothing public above them, which R1
-   gives), or must a secret layer sit in the middle of the tree?
+5. Who maps a user to `readers` names? Open: moved to `PLAN.md` §5
+   question 15.
+6. Must a secret layer sit in the middle of the tree? Open: moved to
+   `PLAN.md` §5 question 16.
 
 ## 10. Review path for restricted users (decided 2026-12-30, (a2), built)
 
@@ -1643,7 +1646,7 @@ sees no CI result.
 | What leaks | Nothing new: the forge holds only the audience mirror. If one forge serves many audiences, its repo ACL guards the secret mirrors | Nothing new: review refs hold only audience objects | Hidden objects through each forge read path | Nothing new | Nothing new |
 | CI | Forge runners on the projected view; trusted CI posts a redacted status | Audience CI on the review ref; trusted CI on the candidate | Full CI on the upstream; each status redacted per audience | None before the merge, unless CI signs an approval | Trusted CI after the push only |
 | Secret checks (S3, hidden builds) | Trusted CI; S3 again in the upstream hook | Trusted CI; S3 again in the upstream hook | In the forge, full tree | Upstream hook only | Upstream hook, CI after the push |
-| M1 impact | None for review pushes (no upstream). Merge = push-back: M1 as today, inside the forge merge (gen: forge hook timeouts; push-back 12-26 s at 1M, §8.7) | None for review pushes. Merge = push-back: M1 as today | Needs a new forge-to-mirror sync; not designed | None: one more hook check | None |
+| M1 impact | None for review pushes (no upstream). Merge = push-back: M1 as today, inside the forge merge (gen: forge hook timeouts; push-back 3.8-5.0 s solo at 1M, §8.4 T1) | None for review pushes. Merge = push-back: M1 as today | Needs a new forge-to-mirror sync; not designed | None: one more hook check | None |
 | One history | Kept: review refs stay in the mirror | Kept | Kept, but forge refs hold full commits | Kept | Kept |
 | Ops cost | One forge (database, users, runners) per audience | Mirror refs; a timer deletes old review refs | One custom forge: high | Key registry for owners and CI | Lowest |
 | Git compatibility | Plain Git plus forge UI | Plain Git | Plain Git plus forge UI | Plain Git plus signing and mail setup | Plain Git |

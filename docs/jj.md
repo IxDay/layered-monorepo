@@ -512,9 +512,11 @@ jj API surface used:
    view), and memory stays below 200 MB. A change of a `contrib.toml`
    (`jj layer-override`, `jj layer-whiteout`, a delete of an override)
    and a `LAYER.toml` change of `owners` or `readonly` also patch the
-   view (§7.6). Other `LAYER.toml` changes still build the full view,
-   from the directories of the closure only. The first check-out stays
-   bound by file writes.
+   view (§7.6). Since 2026-12-30, a change of `include`, `slots`,
+   `dropins` or `sealed` also patches the view (§8.6.5). Only an added
+   or removed `LAYER.toml` and a closure change in a remapped view still
+   build the full view, from the directories of the closure only. The
+   first check-out stays bound by file writes.
 6. **Path remapping: DONE (2026-12-26), opt-in.** By default the view
    keeps real paths, as in Phase 1. `jj layer-add <dest> <layer> --remap`
    makes a workspace with the remapped view of spec §4.6: the own
@@ -1114,7 +1116,8 @@ steps 0.29-0.40 -> 0.02-0.10 s CPU, first check-out 9.6 -> 11.5 s CPU.
 Result: a command without a tree change now costs 0.1-0.4 s CPU at 1M,
 not 4-5 s. The first `status` after a check-out still stats the new
 files once. The daemon used 63 s CPU and 12 MB for the whole 1M run.
-Left: the first check-out (file writes) and the full builds of §7.6.
+Left: the first check-out (file writes) and the full builds of §7.6
+(narrowed in §8.6.5).
 Watchman picks the closest directory with a `.watchmanconfig` or a
 `.git` as its root, so a workspace inside another checkout makes it
 watch that whole checkout (`docs/phase4.md` §4, question 6). Since
@@ -1452,7 +1455,7 @@ is the same before and after (SHA-256 of the 5,001 and 79 lines).
   view read its content, now only its path. An incremental view update
   falls back to a full build when the closure of the old tree differs,
   because the metadata of a layer that comes into the closure is not
-  local for the old tree.
+  local for the old tree. §8.6.5 patches this case now.
 
 | Step | 1M files, before | after | DHHwasRight, before | after |
 |---|---|---|---|---|
