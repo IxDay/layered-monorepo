@@ -47,8 +47,9 @@
 #   filtered/     one record per mirrored branch of its last filter runs
 #                 (`filter-rows`)
 #   refreshed/    one record per mirrored branch: per audience, the
-#                 upstream commit of the last full push to its mirror and
-#                 its time (`refreshed-save`, read by `health`)
+#                 upstream commit of the last full push to its mirror, its
+#                 time and the layer set of `main` it applied
+#                 (`refreshed-save`, read by `health` and `refresh-round`)
 #   locks/        symlink locks; a target records the holder (`with-lock`):
 #                 `branch.<branch>` (push-backs to that upstream branch),
 #                 `refresh.<branch>` (the refresh of that branch),
@@ -459,6 +460,15 @@ def delay-point [state: path, point: string] {
   }
 }
 
+# Test hook for the e2e: if the file `test-fail-round` names this branch,
+# its refresh round fails after the fetch (as a failed ACL or plan step).
+def fail-point [state: path, branch: string] {
+  let f = $state | path join test-fail-round
+  if ($f | path exists) and ((open --raw $f | str trim) == $branch) {
+    error make {msg: $"test-fail-round: the round of ($branch) fails"}
+  }
+}
+
 # Test hook for the e2e: if the file `test-refresh-hold` holds `<seconds>`,
 # each branch refresh sleeps that long before its mirror pushes.
 def hold-point [state: path] {
@@ -552,23 +562,30 @@ def acl [state: path, readers: string, rev: string] {
 # On a branch other than `main`, a layer must also be readable on `main`
 # (`main_ref`; fail closed: an old branch cannot open a layer that `main`
 # closes). A planned ref that another known branch would also claim (a
-# layer ID that ends like a branch name) stops the refresh.
+# layer ID that ends like a branch name) stops the refresh. Returns {rows,
+# acl}: `acl` maps each audience to `acl-digest` of its layer IDs on `main`.
 def plan [state: path, cfg: record, branch: string, main_ref: string, has_main: bool, known: list] {
-  let rows = $cfg.audiences | each {|a|
+  let per = $cfg.audiences | each {|a|
     let on_main = if $has_main { acl $state $a.readers $main_ref } else { [] }
     let main_ids = $on_main | each { get id }
     let layers = if $branch == main { $on_main } else { acl $state $a.readers $"refs/heads/($branch)" | where id in $main_ids }
-    $layers | each {|l|
+    let rows = $layers | each {|l|
       {audience: $a.name, mirror: $a.mirror, id: $l.id, filter: $l.filter, branch: $branch,
        src: $"refs/filtered/($l.id)/heads/($branch)", dst: $"refs/heads/layer/($l.id)/($branch)"}
     }
-  } | flatten
+    {audience: $a.name, rows: $rows, acl: (acl-digest $main_ids)}
+  }
+  let rows = $per | each { get rows } | flatten
   let dup = $rows | where {|r| (ref-branch $r.dst $known) != $branch } | each {|r| $"($r.audience):($r.dst)" } | uniq
   if ($dup | is-not-empty) {
     error make {msg: $"two layer/branch pairs give the same mirror ref: ($dup | str join ', ')"}
   }
-  $rows
+  {rows: $rows, acl: ($per | each {|p| {$p.audience: $p.acl} } | reduce --fold {} {|it, acc| $acc | merge $it })}
 }
+
+# Digest of the layer IDs open on `main` for an audience: the ACL state
+# that gates every branch (`refreshed-save`, `health`).
+def acl-digest [ids: list] { ["acl-v1"] ++ ($ids | sort | uniq) | str join "\n" | hash sha256 }
 
 # Filter one branch of the builder for one layer.
 def filter-layer [state: path, row: record] {
@@ -721,14 +738,20 @@ def refreshed-file [state: path, branch: string] { $state | path join refreshed 
 
 # Record that the mirror of `audience` reflects upstream commit `upstream`
 # of `branch` now (`health`). `refreshed/<branch>.nuon` maps each audience
-# to {upstream, at}. Only the round of the branch writes it (lock
-# `refresh.<branch>`), after the push to that mirror; the write is atomic.
-def refreshed-save [state: path, branch: string, audience: string, upstream: string] {
+# to {upstream, at, acl, main, acl_at}: `acl` is the `acl-digest` of the
+# layers on `main` that the round applied, `main` the `main` commit it
+# read, `acl_at` the time `acl` last changed. Only the round of the
+# branch writes it (lock `refresh.<branch>`), after the push to that
+# mirror; the write is atomic.
+def refreshed-save [state: path, branch: string, audience: string, upstream: string, acl: string, main: any] {
   let f = refreshed-file $state $branch
   mkdir ($f | path dirname)
   let old = try { open $f } catch { {} }
+  let prev = $old | get -o $audience
+  let now = now-s
+  let acl_at = if ($prev | get -o acl) == $acl { $prev | get -o acl_at | default $now } else { $now }
   let tmp = $"($f).($nu.pid).tmp"
-  $old | upsert $audience {upstream: $upstream, at: (now-s)} | to nuon | save --force $tmp
+  $old | upsert $audience {upstream: $upstream, at: $now, acl: $acl, main: $main, acl_at: $acl_at} | to nuon | save --force $tmp
   mv --force $tmp $f
 }
 
@@ -783,9 +806,12 @@ def refresh-branch [state: path, branch: string] {
   let known = known-branches $state $cfg | append $branch | uniq
   let main_ref = if $branch == main { "refs/heads/main" } else { $"refs/refresh/(enc $branch)/main" }
   let up = fetch-branch $state $cfg $branch $main_ref
+  fail-point $state $branch
   let reflects = if $up.exists { git-out -C $b rev-parse $"refs/heads/($branch)" } else { null }
   let t1 = date now
-  let rows = if $up.exists { plan $state $cfg $branch $main_ref $up.main $known } else { [] }
+  let planned = if $up.exists { plan $state $cfg $branch $main_ref $up.main $known } else { {rows: [], acl: {}} }
+  let rows = $planned.rows
+  let main_at = if $up.main { git-out -C $b rev-parse $main_ref } else { null }
   let t2 = date now
   let todo = $rows | uniq-by id
   let done = filter-rows $state $branch $todo
@@ -805,7 +831,7 @@ def refresh-branch [state: path, branch: string] {
     }
     let r = with-lock (mirror-lock $state $a.name) { push-mirror $state $a $branch $known $old $mine $busy $up.exists }
     $left += $r.left
-    if $up.exists and not $r.partial { refreshed-save $state $branch $a.name $reflects }
+    if $up.exists and not $r.partial { refreshed-save $state $branch $a.name $reflects ($planned.acl | get $a.name) $main_at }
   }
   if not $up.exists and $left == 0 {
     for r in ([$"refs/heads/($branch)" $main_ref] | uniq) {
@@ -879,14 +905,38 @@ def push-mirror [state: path, a: record, branch: string, known: list, old: list,
 
 # One refresh round of a branch (`request-refresh`). If the layers on
 # `main` changed, every other branch gets a round too, each under its own
-# lock (taken after the lock of `main`: the lock order).
+# lock (taken after the lock of `main`: the lock order). Else a round of
+# `main` still runs the round of each branch whose record holds another
+# layer set of `main` (`acl-behind`: its round after a change failed). A
+# failed branch round does not stop the others; the round fails at the end.
 def refresh-round [state: path, branch: string] {
   let r = refresh-branch $state $branch
+  if $branch != main { return }
+  let cfg = config $state
+  let others = known-branches $state $cfg | where $it != main
+  let todo = if $r.acl_changed { $others } else { $others | where {|br| acl-behind $state $cfg $br } }
+  if ($todo | is-empty) { return }
   if $r.acl_changed {
     print -e "mirror: refresh: the layers on main changed; refreshing the other branches"
-    for br in (known-branches $state (config $state) | where $it != main) {
-      with-lock (refresh-lock $state $br) { refresh-branch $state $br } | ignore
-    }
+  } else {
+    print -e $"mirror: refresh: ($todo | str join ', ') applied an older layer set of main; refreshing them"
+  }
+  let failed = $todo | each {|br|
+    try { with-lock (refresh-lock $state $br) { refresh-branch $state $br } | ignore; null } catch {|e| $"($br): ($e.msg)" }
+  } | compact
+  if ($failed | is-not-empty) { error make {msg: $"refresh of other branches failed: ($failed | str join '; ')"} }
+}
+
+# Whether the record of `branch` holds, for an audience, another layer set
+# of `main` than the record of `main` (see `acl-lag`).
+def acl-behind [state: path, cfg: record, branch: string] {
+  let m = try { open (refreshed-file $state main) } catch { null }
+  let e = try { open (refreshed-file $state $branch) } catch { null }
+  if $m == null or $e == null { return false }
+  $cfg.audiences.name | any {|a|
+    let want = $m | get -o $a | get -o acl
+    let have = $e | get -o $a
+    $want != null and $have != null and ($have | get -o acl) != $want
   }
 }
 
@@ -2391,7 +2441,7 @@ def "main forge handle" [
 # filtered/ or forge/*.token.
 
 # Test hook files that change the behavior of the service.
-const TEST_FILES = [test-no-recheck test-pause test-delay test-refresh-hold test-trace test-mark-ref]
+const TEST_FILES = [test-no-recheck test-pause test-delay test-refresh-hold test-trace test-mark-ref test-fail-round]
 
 # Printable text: a control character of user or forge data becomes "?".
 def printable [s: any] { $s | into string | str replace --all --regex '[\x00-\x1f\x7f]' '?' }
@@ -2433,6 +2483,8 @@ def health-mirrors [state: path, cfg: record, max_lag: int, busy: record] {
   let pats = branch-patterns $cfg | each {|p| pattern-regex $p }
   let heads = ^git -C $up for-each-ref '--format=%(refname:lstrip=2) %(objectname)' refs/heads | lines | parse "{branch} {oid}" | where {|h| $pats | any {|x| $h.branch =~ $x } }
   let bs = $heads.branch | append (branches $state) | uniq
+  let main_file = refreshed-file $state main
+  let main_rec = if ($main_file | path exists) { try { open $main_file } catch { null } } else { null }
   mut rows = []
   mut items = []
   for br in $bs {
@@ -2460,6 +2512,12 @@ def health-mirrors [state: path, cfg: record, max_lag: int, busy: record] {
         $rows = $rows | append ($row | update status "no record")
         continue
       }
+      let acl_active = ("refresh" in $busy.locks) or ("refresh.main" in $busy.locks) or ($"refresh.(enc $br)" in $busy.locks)
+      let lag_acl = if $br == main { null } else { acl-lag $up $e ($main_rec | get -o $a.name) $max_lag $acl_active }
+      let row = if $lag_acl == null { $row } else {
+        $items = $items | append (health-item $lag_acl.sev refresh $"($a.name) ($br)" $"applied an older layer set of main than the mirror of main \(it can still serve a layer that main closed\) for ($lag_acl.lag) s \(max ($max_lag) s\); run refresh")
+        $row | update status "acl behind"
+      }
       if $e.upstream == $tip { $rows = $rows | append $row; continue }
       let known = (^git -C $up cat-file -e $"($e.upstream)^{commit}" | complete).exit_code == 0
       let ff = $known and (^git -C $up merge-base --is-ancestor $e.upstream $tip | complete).exit_code == 0
@@ -2477,6 +2535,24 @@ def health-mirrors [state: path, cfg: record, max_lag: int, busy: record] {
     }
   }
   {rows: $rows, items: $items}
+}
+
+# The ACL lag of a branch other than `main`: its record `e` against the
+# record `m` of `main` for the same audience. A round of the branch gates
+# its layers by the layers on `main` (`plan`); if it applied another set
+# than the last round of `main` (`acl`), it can still serve a layer that
+# `main` closed. Lag: seconds since `main` took its set (`acl_at`). No
+# item if `main` has no set recorded (its row shows that), or if the round
+# read a newer `main` than the record of `main` (`main` lags; its row
+# shows that). A record from before this check has no `acl`: it counts as
+# another set. Returns null or {sev, lag}.
+def acl-lag [up: path, e: record, m: any, max_lag: int, active: bool] {
+  let want = $m | get -o acl
+  if $want == null or ($e | get -o acl) == $want { return null }
+  let read = $e | get -o main
+  if $read != null and $read != $m.upstream and (is-ancestor $up $m.upstream $read) { return null }
+  let lag = [0 ((now-s) - ($m | get -o acl_at | default (now-s)))] | math max
+  {sev: (if $lag >= $max_lag and not $active { "action" } else { "notice" }), lag: $lag}
 }
 
 # Each layer ref of a mirror (not a forge) against its filtered ref in the

@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Mirror per audience (docs/secret-layers.md §8): cases G1'-G6', a 30-push
 # loop, the refresh of the other mirrors, concurrent pushes (C1-C5), a
-# killed push-back and stale locks (K1-K6), release branches (B1-B4), gc
+# killed push-back and stale locks (K1-K6), release branches (B1-B5), gc
 # (GC1), a public push that breaks only a hidden layer (N1), a bad
 # vault/LAYER.toml that hides vault from every audience (N2), review
 # topics with approvals, merges, policy, topic CI and gc (RV1-RV18, RV9b,
@@ -1915,6 +1915,52 @@ def branch-cases [work: path, mono: path, state: path, pub: path, vlt: path, clo
   ^git switch -q main
   ^git branch -qD rel
   $results = $results | append {id: "B4 branch deleted", result: (verdict $ok)}
+
+  # docs/secret-layers.md §8.2 Operations, ACL lag: the upstream tip of
+  # release/b5 does not move, so only the layer set in the records shows it.
+  title "B5 main closes a layer and the round of release/b5 fails: health shows the ACL lag until a round succeeds"
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let product = {LAYER_READERS: "@product-team", LAYER_OWNERS: "@product-team"}
+  let hook = $state | path join test-fail-round
+  ^git fetch -q origin
+  ^git switch -q -C b5 origin/main
+  let r1 = with-env $product { ^git push -q origin HEAD:refs/heads/release/b5 | complete }
+  let before = "layer/product" in (layers-on $pub release/b5)
+  let orig = open --raw product/LAYER.toml
+  $"($orig | str trim)\nreaders  = [\"@product-team\"]\n" | save --force product/LAYER.toml
+  ^git commit -qam "product: close (b5)"
+  "release/b5" | save --force $hook
+  let r2 = with-env $product { ^git push origin HEAD:main | complete }
+  rm -f $hook
+  let failed = $r2.stderr =~ 'test-fail-round'
+  let served = ("layer/product" in (layers-on $pub release/b5)) and not ("layer/product" in (layers-on $pub main))
+  let lagging = {|h, sev| ["public" "vault"] | all {|a| items-of $h $sev refresh $"^($a) release/b5$" | any {|i| $i.detail =~ 'older layer set of main' } } }
+  let repos = [$mono ($state | path join builder.git) $pub $vlt]
+  let snap = snapshot $state $repos
+  let h0 = health $script $state --max-lag 0
+  let hd = health $script $state
+  let same = (snapshot $state $repos) == $snap
+  let leak = leaks ($h0.text + $hd.text) (^git -C $mono rev-list --all | lines)
+  let rows = $h0.rec.mirrors | where branch == release/b5
+  # A push to main that changes no layer repairs the branch: the round of
+  # main runs the rounds of branches with an older layer set.
+  ^git commit -q --allow-empty -m "b5: no layer change"
+  let rf = with-env $product { ^git push origin HEAD:main | complete }
+  let healed = $rf.stderr =~ 'release/b5 applied an older layer set of main'
+  let h1 = health $script $state --max-lag 0
+  let cleared = ($h1.rec.items | where {|i| $i.subject =~ 'release/b5' } | is-empty) and ($h1.rec.mirrors | where branch == release/b5 | all {|m| $m.status == ok })
+  let revoked = not ("layer/product" in (layers-on $pub release/b5))
+  print $"  release/b5: exit ($r1.exit_code), product mirrored: ($before); close on main: exit ($r2.exit_code), release round failed: ($failed), product still served on release/b5 only: ($served)"
+  print $"  health --max-lag 0: exit ($h0.code), ACL action: (do $lagging $h0 action); default: ACL notice: (do $lagging $hd notice); state unchanged: ($same); upstream commit ID in the output: ($leak)"
+  print $"  push to main with no layer change: exit ($rf.exit_code), release/b5 round rerun: ($healed); then no release/b5 item: ($cleared), product revoked: ($revoked)"
+  $orig | save --force product/LAYER.toml
+  ^git commit -qam "product: reopen (b5)"
+  let r3 = with-env $product { ^git push -q origin HEAD:main | complete }
+  let r4 = with-env $product { ^git push -q origin :release/b5 | complete }
+  ^git switch -q main
+  ^git branch -qD b5
+  let ok = $r1.exit_code == 0 and $before and $r2.exit_code == 0 and $failed and $served and $h0.code == 1 and $h0.same and (do $lagging $h0 action) and (do $lagging $hd notice) and $same and not $leak and ($rows | all {|m| $m.status == "acl behind" }) and $rf.exit_code == 0 and $healed and $h1.code == 0 and $cleared and $revoked and $r3.exit_code == 0 and $r4.exit_code == 0 and ("layer/product" in (layers-on $pub main)) and (tips-ok $state [$pub $vlt])
+  $results = $results | append {id: "B5 ACL lag of a branch", result: (verdict $ok)}
   $results
 }
 

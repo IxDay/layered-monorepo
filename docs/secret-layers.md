@@ -783,7 +783,11 @@ summary line, so a monitor must also alert when the summary is missing.
 
 To know what each mirror reflects, each refresh round now writes
 `<state>/refreshed/<branch>.nuon`: per audience, the upstream commit of
-the round and the time (`refreshed-save`). The round writes the entry
+the round and the time (`refreshed-save`). It also records the layer set
+of `main` that the round applied (`acl`: a SHA-256 of the sorted layer
+IDs that the audience may read on `main`), the `main` commit that the
+round read (`main`) and, on `main`, the time its set last changed
+(`acl_at`). The round writes the entry
 after its push to that mirror, atomically, and only when the push set
 every planned ref (no ref skipped for an inflight marker, no lost
 lease). All entry points (`build`, `refresh`, the upstream and mirror
@@ -795,6 +799,7 @@ records: run `refresh` once after the upgrade.
 | Check | Action | Notice |
 |---|---|---|
 | Refresh (per audience and branch) | Behind the upstream tip for `--max-lag` s or more (default 300); no record; the branch was deleted upstream but is still mirrored (the last two not while a round may run) | Behind for less than `--max-lag` |
+| ACL lag (per audience and branch other than `main`) | The last round of the branch applied another layer set of `main` than the last round of `main`, for `--max-lag` s or more since `main` took its set, and no round of the branch or of `main` runs (live lock `refresh.<branch>`, `refresh.main` or `refresh`): the branch can still serve a layer that `main` closed | The same for less than `--max-lag`, or while such a round runs |
 | Drift (mirrors, not a forge) | A layer ref differs from its filtered ref in the builder, and no round, push-back or inflight marker covers it | The same while a round may run |
 | Locks | Held for longer than the lock timeout (by `since`) by a holder that still refreshes it: it keeps the lock, so it hangs or runs long | Stale: holder PID dead, or not refreshed for the timeout (the next waiter takes it over); held for more than 60 s; a `.takeover` guard older than 30 s |
 | Inflight markers | | Older than the inflight timeout (a push-back died) |
@@ -826,11 +831,56 @@ text become `?`. A failed check prints a fixed text in its item; the
 error goes to stderr. `--quiet` prints only the summary line and no
 error text, for a journal that other people read.
 
-Known gap: a round of a branch other than `main` also depends on the
-layers on `main`. If the rounds that follow a change of those layers
-fail, a release branch can keep a layer that `main` closed, and the
-record does not show it (its upstream tip did not move). The failed
-round shows as an old request or in the refresh log.
+ACL lag. A round of a branch other than `main` also depends on the
+layers on `main`: it mirrors a layer only if the audience may also read
+it on `main`. If the round that follows a change of those layers fails,
+a release branch can keep a layer that `main` closed. Its upstream tip
+did not move, so the refresh row shows no lag. Rules:
+
+1. Each round records the layer set of `main` that it applied (`acl`)
+   and the `main` commit that it read. The round of `main` records when
+   its set changed (`acl_at`).
+2. Health compares the `acl` of each branch with the `acl` of `main`,
+   per audience. A difference is an ACL lag item; the row status is
+   `acl behind`. The lag counts from `acl_at` of `main`: the time the
+   branch became wrong. It uses `--max-lag`.
+3. No item when the record of `main` has no `acl` (its own row shows a
+   missing record), or when the branch round read a newer `main` than the
+   record of `main` (its `main` commit descends from that record's
+   commit): then `main` lags, and its own row shows that. After a
+   rewrite of `main`, the commits are not related, and the rule 2
+   applies.
+4. A record from before this check has no `acl`; it counts as another
+   set. Run `refresh` after the upgrade.
+5. Only live locks make the item a notice. A request file does not: a
+   failed post-receive leaves one with a dead PID.
+6. The state heals itself. A round of `main` also runs the round of
+   each branch whose `acl` differs (not only when the set of `main`
+   changes). One failed branch round does not stop the rounds of the
+   other branches; the round of `main` fails at the end.
+
+Health compares two records. It does not run `layer acl` and prints no
+digest and no commit ID. The digest covers layer IDs only: a branch
+takes its filters from its own `LAYER.toml`, not from `main`. The records
+are operator data (the mirror host, not a mirror), like the other state.
+
+Design review of the ACL lag (2027-01-01): four reviewers, two with the
+repo (C1, C2) and two with a brief only (F1, F2). All four: record the
+digest and the `main` commit, compare the records (no `layer acl` in
+health), the clock `acl_at`, live locks only, IDs only in the digest (F2
+wanted filters too; a branch's filters come from the branch). Majority:
+reuse `--max-lag` (C1, C2, F1; F2 wanted a tighter, separate limit); no
+item in the "ahead" case (C1, C2, F1; F2: only when the ancestry is
+proven, which the rule does). An old record counts as another set:
+a notice that becomes an action after `--max-lag` (F1; C1 and F2 wanted
+an action, C2 a notice). Taken from C1 and C2: the self-repair of rule 6
+(a retry never ran the failed round, because the mirror refs of `main`
+no longer changed) and the failure of one branch that no longer stops
+the others (C1). F1 and F2: a version prefix in the digest input
+(`acl-v1`). Not done here: requests with a dead PID still count as
+"a round may run" for the refresh and drift checks (C1, C2), and a
+round still deletes the refs of a closed layer only after its filter
+step (C1).
 
 Design review (2027-01-01): four reviewers, two with the repo (C1, C2)
 and two with a brief only (F1, F2). Taken from them: the record plus a
@@ -1238,14 +1288,14 @@ Findings:
 | Push cost | One proxy push | 2 `josh-filter` runs plus the refresh (one batched `josh-filter` process); one lock per upstream branch, one refresh round per branch at a time (1M files: solo push 3.8-5.0 s, median push 4.6-7.2 s with 2-4 branches, §8.4 T1) |
 | Access control | Per user and per filter URL, in the gate | Per repo, in any Git host |
 | Cross-layer message leak | Yes (G5) | Yes (G5') |
-| Branches | All | Configured patterns, default `main` and `release/*` (B1-B4) |
+| Branches | All | Configured patterns, default `main` and `release/*` (B1-B5) |
 
 Verdict: **go on the fixture** for the mirror. It meets G1', G2', G3',
 G4', G6' with no request parsing, and it removes §7.4 issues 2, 4 and 5.
 Measured on the large repos (§8.7): a refresh costs 1-7 s when a push
 changes a leaf layer. With the batched filter (§8.8), a push that
 changes all 200 layers at 1M files costs 2.4-2.6 s (43 s before). The lock, branches and
-gc are in place (K1-K4, B1-B4, GC1).
+gc are in place (K1-K4, B1-B5, GC1).
 
 ### 8.6 Open issues
 
@@ -1291,7 +1341,7 @@ gc are in place (K1-K4, B1-B4, GC1).
    with the history. Done: one `josh-filter -g` process filters all
    changed layers and branches (§8.8): 21 s to 0.6 s for 200 layers at
    1M. Left: the fixed cost of the fetch, `layer acl` and the push.
-3. **Branches.** Done for configured patterns (§8.2, B1-B4). Left: a
+3. **Branches.** Done for configured patterns (§8.2, B1-B5). Left: a
    mirror user cannot create or delete an upstream branch (by design:
    the branch also holds hidden layers); create it upstream. A layer ID
    that ends like a mirrored branch name (`a/release` and `release/*`)
