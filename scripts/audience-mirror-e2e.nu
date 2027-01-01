@@ -1309,12 +1309,12 @@ def c-barrier [state: path, point: string, pushes: list] {
       {who: $p.who, exit: $r.exit_code, err: ($r.stderr | lines | where ($it =~ 'mirror:') | str join " ")}
     }
   }
-  waiting $state $point | append ($state | path join $"test-go.($point)") | each {|f| rm -f $f } | ignore
+  waiting $state $point | append (glob ($state | path join $"test-passed.($point).*")) | append ($state | path join $"test-go.($point)") | each {|f| rm -f $f } | ignore
   {both: ($out | where who == gate | get 0.all), rows: ($out | where who != gate | sort-by who)}
 }
 
 def clear-points [state: path] {
-  glob ($state | path join "test-wait*") | append (glob ($state | path join "test-go.*")) | each {|f| rm -f $f } | ignore
+  glob ($state | path join "test-wait*") | append (glob ($state | path join "test-go.*")) | append (glob ($state | path join "test-passed.*")) | each {|f| rm -f $f } | ignore
   rm -f ($state | path join test-no-recheck)
 }
 
@@ -1392,13 +1392,63 @@ def print-race [r: record] {
 }
 
 
-# Any lock (a branch lock, the refresh lock, the josh lock) left in the state.
+# Any lock (a branch lock, the refresh lock, the josh lock) left held in
+# the state, or an entry that is no lock chain entry (`<name>@<n>`).
 def lock-left [state: path] {
-  let dir = $state | path join locks
-  ($dir | path exists) and (ls -a $dir | is-not-empty)
+  held-locks ($state | path join locks) | is-not-empty
+}
+
+# Names of the locks in `dir` whose newest entry is not `free`, and of
+# entries that are no chain entry.
+def held-locks [dir: path] {
+  if not ($dir | path exists) { return [] }
+  ls -a $dir | get name | each { path basename } | each {|b|
+    let m = $b | parse --regex '^(?<name>.+)@[0-9]+$'
+    if ($m | is-empty) { $b } else { $m.0.name }
+  } | uniq | where {|name|
+    let t = lock-top ($dir | path join $name)
+    $t == null or $t.holder != free
+  }
 }
 
 def lock-path [state: path, name: string] { $state | path join locks $name }
+
+# The newest entry of the lock chain `<lock>@<n>` (audience-mirror.nu
+# `lock-state`): {n, path, holder}, or null if the chain is empty.
+def lock-top [lock: path] {
+  let dir = $lock | path dirname
+  let pre = $"($lock | path basename)@"
+  if not ($dir | path exists) { return null }
+  let top = ls -a $dir | get name | each { path basename } | where {|b| ($b starts-with $pre) and (($b | str substring ($pre | str length)..) =~ '^[0-9]+$') } | each {|b|
+    {n: ($b | str substring ($pre | str length).. | into int), path: ($dir | path join $b)}
+  } | sort-by n | last
+  if $top == null { return null }
+  $top | insert holder (link-of $top.path)
+}
+
+# Put a lock with holder record `rec` as the next entry of the chain of
+# `lock` (a take-over, as a process would do it). Returns its path.
+def plant-lock [lock: path, rec: string] {
+  let t = lock-top $lock
+  let p = $"($lock)@(if $t == null { 1 } else { $t.n + 1 })"
+  ^ln -sn $rec $p
+  $p
+}
+
+# Release the newest entry of `lock` as its holder would: the next entry,
+# `free`.
+def free-lock [lock: path] { plant-lock $lock free | ignore }
+
+# Remove every entry of the chain of `lock` (a test's own locks only).
+def drop-lock [lock: path] {
+  let dir = $lock | path dirname
+  let pre = $"($lock | path basename)@"
+  if not ($dir | path exists) { return }
+  ls -a $dir | get name | where {|p| ($p | path basename) starts-with $pre } | each {|p| rm -f $p } | ignore
+}
+
+# The holder record of the newest entry of `lock`, or "".
+def lock-holder [lock: path] { let t = lock-top $lock; if $t == null { "" } else { $t.holder } }
 
 # Each layer ref of each mirror equals its filtered tip in the builder,
 # and each mirror has at least one ref.
@@ -1441,7 +1491,7 @@ def killed-push [work: path, state: path, dir: path, ref: string, tag: string] {
   kill --force $pid
   wait-file $log
   let r = open $log
-  let lock = ^readlink (lock-path $state "branch.main") | complete | get stdout | str trim
+  let lock = lock-holder (lock-path $state "branch.main")
   {exit: $r.exit_code, pid: $pid, lock: $lock}
 }
 
@@ -1501,13 +1551,13 @@ def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
   # refreshes: `touch -h` makes these locks one that nobody refreshed.
   title "K3 locks from another host, not refreshed for longer than the timeout: the refresh lock, then the lock of main"
   let old = (date now | format date "%s" | into int) - 3600
-  ^ln -s $"pid=1;start=x;host=elsewhere.invalid;since=($old)" $lock
-  ^touch -h -t 202001010000 $lock
+  let k3 = plant-lock $lock $"pid=1;start=x;host=elsewhere.invalid;since=($old)"
+  ^touch -h -t 202001010000 $k3
   let r = ^nu $script refresh --state $state | complete
   print-lines "  refresh: " ($r.stderr | str trim)
   let refresh_ok = $r.exit_code == 0 and ($r.stderr =~ "taking over a stale lock \\(not refreshed for") and not (lock-left $state)
-  ^ln -s $"pid=1;start=x;host=elsewhere.invalid;since=($old)" (lock-path $state "branch.main")
-  ^touch -h -t 202001010000 (lock-path $state "branch.main")
+  let k3m = plant-lock (lock-path $state "branch.main") $"pid=1;start=x;host=elsewhere.invalid;since=($old)"
+  ^touch -h -t 202001010000 $k3m
   cd $clone
   ^git pull -q --ff-only
   write platform/server.txt 'k3'
@@ -1524,7 +1574,7 @@ def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
   # over as dead.
   title "K4 a live holder on this host (and pid 1, another user's process) that does not refresh, past a 2 s timeout"
   let k4 = [$nu.pid 1] | each {|pid|
-    ^ln -s $"pid=($pid);host=(sys host | get hostname);since=(date now | format date '%s')" $lock
+    plant-lock $lock $"pid=($pid);host=(sys host | get hostname);since=(date now | format date '%s')" | ignore
     let t0 = date now
     let r = with-env {AUDIENCE_MIRROR_LOCK_TIMEOUT: "2"} { ^nu $script refresh --state $state | complete }
     let waited = ((date now) - $t0) / 1sec
@@ -1536,6 +1586,7 @@ def lock-cases [work: path, mono: path, state: path, pub: path, vlt: path, clone
   $results = $results | append {id: "K4 live holder timeout", result: (verdict $ok)}
   $results = $results | append (serve-lock-case $work $state)
   $results = $results | append (long-hold-case $work $state)
+  $results = $results | append (takeover-race-case $work $state)
   $results
 }
 
@@ -1553,13 +1604,17 @@ def wait-until [cond: closure, secs: int] {
 # Target of a symlink, or "" if there is none.
 def link-of [p: path] { ^readlink $p | complete | get stdout | str trim }
 
-def holder-field [p: path, k: string] {
-  link-of $p | split row ";" | parse "{k}={v}" | where k == $k | get -o 0.v | default "0" | into int
+# A field of the holder record of the newest entry of `lock`, or 0.
+def holder-field [lock: path, k: string] {
+  lock-holder $lock | split row ";" | parse "{k}={v}" | where k == $k | get -o 0.v | default "0" | into int
 }
 
-# Seconds since the mtime of the symlink itself (its holder's refresh).
-def link-age [p: path] {
-  (date now | format date "%s" | into int) - (ls -a $p | get 0.modified | format date "%s" | into int)
+# Seconds since the mtime of the newest entry of `lock` (its holder's
+# refresh), or a large number if there is none.
+def link-age [lock: path] {
+  let t = lock-top $lock
+  if $t == null { return 999999 }
+  (date now | format date "%s" | into int) - (ls -a $t.path | get 0.modified | format date "%s" | into int)
 }
 
 # K5: a `forge serve` holds serve.lock for longer than the lock timeout
@@ -1578,16 +1633,16 @@ def serve-lock-case [work: path, state: path] {
   }
   let log_a = $work | path join k5-a.nuon
   do $serve $log_a
-  let up = wait-until { ($lk | path type) == symlink and ($sp | path join heartbeat | path exists) } 60
+  let up = wait-until { (lock-holder $lk) not-in ["" free] and ($sp | path join heartbeat | path exists) } 60
   let a = holder-field $lk pid
-  let a_link = link-of $lk
+  let a_link = lock-holder $lk
   # Older than the timeout by `since`, and refreshed since then.
   let kept = $up and (wait-until { ((date now | format date "%s" | into int) - (holder-field $lk since)) > 5 and (link-age $lk) <= 2 } 60)
   let log_b = $work | path join k5-b.nuon
   do $serve $log_b
   let b_done = wait-until { $log_b | path exists } 30
   let b = if $b_done { open $log_b } else { {exit_code: -1, stderr: "still running"} }
-  let refused = $b.exit_code != 0 and ($b.stderr =~ "another forge serve holds") and (link-of $lk) == $a_link
+  let refused = $b.exit_code != 0 and ($b.stderr =~ "another forge serve holds") and (lock-holder $lk) == $a_link
   print $"  serve A pid ($a): kept the lock past the timeout: ($kept); serve B: exit ($b.exit_code), refused: ($refused)"
   # A B that took the lock (the old code) runs on: stop it by its PID.
   let bp = if $b_done { 0 } else { holder-field $lk pid }
@@ -1600,14 +1655,14 @@ def serve-lock-case [work: path, state: path] {
   let c = if $taken { holder-field $lk pid } else { 0 }
   # Take the lock from C: it must stop and leave the new lock alone.
   let foreign = $"pid=1;host=elsewhere.invalid;since=(date now | format date '%s')"
-  if $taken { rm -f $lk; ^ln -s $foreign $lk }
+  if $taken { plant-lock $lk $foreign | ignore }
   let c_done = wait-until { $log_c | path exists } 30
   if not $c_done and $c > 0 { try { kill --force $c } }
   let cr = if $c_done { open $log_c } else { {exit_code: -1, stderr: ""} }
   let took = $cr.stderr | str contains $"taking over a stale lock \(holder pid ($a) does not run\)"
-  let stopped = $c_done and $cr.exit_code != 0 and ($cr.stderr =~ "another process took over") and (link-of $lk) == $foreign
+  let stopped = $c_done and $cr.exit_code != 0 and ($cr.stderr =~ "another process took over") and (lock-holder $lk) == $foreign
   print $"  after SIGKILL of A: serve C pid ($c) took over at once: ($taken and $took); lock taken from C: C stopped, foreign lock kept: ($stopped)"
-  rm -f $lk
+  drop-lock $lk
   rm -r $sp
   [{id: "K5 forge serve lock", result: (verdict ($kept and $refused and $a_dead and $taken and $took and $stopped))}]
 }
@@ -1624,7 +1679,7 @@ def long-hold-case [work: path, state: path] {
   "7" | save --force $hold
   let log = $work | path join k6-a.nuon
   job spawn { with-env $t { ^nu $script refresh --state $state | complete } | to nuon | save-atomic $log } | ignore
-  let held = wait-until { ($lock | path type) == symlink } 60
+  let held = wait-until { (lock-holder $lock) not-in ["" free] } 60
   let t0 = date now
   let b = with-env $t { ^nu $script refresh --state $state | complete }
   let waited = ((date now) - $t0) / 1sec
@@ -1636,6 +1691,60 @@ def long-hold-case [work: path, state: path] {
   print-lines "  " ($text | lines | where ($it =~ 'lock') | str join "\n")
   print $"  first refresh: exit ($a.exit_code); second: exit ($b.exit_code) after ($waited | math round --precision 1) s; takeovers: ($took); lock files left: (lock-left $state)"
   [{id: "K6 long hold kept", result: (verdict ($held and $a_done and $a.exit_code == 0 and $b.exit_code == 0 and $waited > 4 and not $took and not (lock-left $state)))}]
+}
+
+# K7 (D23): a stale refresh lock whose holder releases it between a
+# waiter's check and its take-over. W1 judges the lock stale and waits at
+# the test point `lock-judged`; the holder releases the lock; W2 takes it
+# and waits in its round (`refresh-held`); then W1 goes on. One holder:
+# W1 takes nothing over, W2 keeps the lock until it releases it, and W1
+# runs after it. Each step waits for a file with a deadline.
+def takeover-race-case [work: path, state: path] {
+  let script = $env.FILE_PWD | path join audience-mirror.nu
+  let lock = lock-path $state refresh
+  title "K7 the holder of a stale lock releases it between a waiter's check and its take-over; a second waiter takes it: one holder"
+  clear-points $state
+  let old = (date now | format date "%s" | into int) - 3600
+  let s = plant-lock $lock $"pid=1;host=elsewhere.invalid;since=($old)"
+  ^touch -h -t 202001010000 $s
+  touch ($state | path join test-wait.lock-judged)
+  let run = {|tag|
+    let log = $work | path join $"k7-($tag).log"
+    let done = $work | path join $"k7-($tag).nuon"
+    job spawn {
+      let code = try { ^nu $script refresh --state $state o+e> $log; $env.LAST_EXIT_CODE } catch { -1 }
+      $code | to nuon | save-atomic $done
+    } | ignore
+    {log: $log, done: $done}
+  }
+  let w1 = do $run w1
+  let judged = try { wait-waiting $state lock-judged 1; true } catch { false }
+  let p1 = waiting $state lock-judged | get -o 0 | default "" | path basename | split row "." | last
+  # The holder releases; W2 takes the lock and stops in its round.
+  free-lock $lock
+  touch ($state | path join test-wait.refresh-held)
+  let w2 = do $run w2
+  let held = try { wait-waiting $state refresh-held 1; true } catch { false }
+  let p2 = waiting $state refresh-held | get -o 0 | default "" | path basename | split row "." | last
+  let w2_holds = $held and ((holder-field $lock pid | into string) == $p2)
+  # W1 goes on from its check.
+  rm -f ($state | path join test-wait.lock-judged)
+  touch ($state | path join test-go.lock-judged)
+  let passed = wait-until { $state | path join $"test-passed.lock-judged.($p1)" | path exists } 60
+  let still_w2 = (holder-field $lock pid | into string) == $p2
+  rm -f ($state | path join test-wait.refresh-held)
+  touch ($state | path join test-go.refresh-held)
+  let done = wait-until { ($w1.done | path exists) and ($w2.done | path exists) } 120
+  let t1 = if ($w1.log | path exists) { open --raw $w1.log } else { "" }
+  let t2 = if ($w2.log | path exists) { open --raw $w2.log } else { "" }
+  let codes = if $done { [(open $w1.done) (open $w2.done)] } else { [] }
+  let took = $t1 =~ "taking over a stale lock"
+  let lost = $t2 =~ "another process took over"
+  print-lines "  W1: " ($t1 | lines | where ($it =~ 'lock') | str join "\n")
+  print-lines "  W2: " ($t2 | lines | where ($it =~ 'lock') | str join "\n")
+  print $"  W1 pid ($p1) judged: ($judged), passed: ($passed); W2 pid ($p2) holds: ($w2_holds), still after W1 went on: ($still_w2); W1 took over: ($took); W2 lost its lock: ($lost); exits: ($codes | str join ' '); lock left: (lock-left $state)"
+  clear-points $state
+  [{id: "K7 take-over race: one holder", result: (verdict ($judged and $held and $w2_holds and $passed and $still_w2 and $done and $codes == [0 0] and not $took and not $lost and not (lock-left $state)))}]
 }
 
 # Run `health` twice (table, then --nuon) with `args`. Returns the exit
@@ -1695,8 +1804,8 @@ def health-cases [work: path, base: string, mono: path, state: path, pub: path, 
   title "H2 leftovers: a dead holder, a lock over the timeout, an old inflight marker, old waiters, a test hook file"
   let dead = ^nu -c 'print $nu.pid' | str trim | into int
   let mine = $"($nu.pid)"
-  ^ln -s $"pid=($dead);host=($host);since=($now)" (lock-path $state branch.h2)
-  ^ln -s $"pid=($mine);host=($host);since=($now - 10)" (lock-path $state mirror.h2)
+  plant-lock (lock-path $state branch.h2) $"pid=($dead);host=($host);since=($now)" | ignore
+  plant-lock (lock-path $state mirror.h2) $"pid=($mine);host=($host);since=($now - 10)" | ignore
   let mark = $state | path join inflight h2
   mkdir ($state | path join inflight)
   {mirror: $pub, ref: refs/heads/layer/h2/main, branch: main, since: ($now - 3600)} | to nuon | save --force $mark
@@ -1717,7 +1826,8 @@ def health-cases [work: path, base: string, mono: path, state: path, pub: path, 
     test_file: (items-of $h action test '^test-no-recheck$' | is-not-empty)
   }
   print $"  exit ($h.code); found: ($found | to nuon); state unchanged \(old marker kept\): ($same and ($mark | path exists))"
-  rm -f (lock-path $state branch.h2) (lock-path $state mirror.h2) $mark ($state | path join test-no-recheck) ($req | path join $"($dead)-1") ($req | path join $"($mine)-2")
+  drop-lock (lock-path $state branch.h2); drop-lock (lock-path $state mirror.h2)
+  rm -f $mark ($state | path join test-no-recheck) ($req | path join $"($dead)-1") ($req | path join $"($mine)-2")
   rm -r $req
   let ok = $h.code == 1 and $h.same and ($h.summary =~ '^health: action: 3 action\(s\)') and ($found | values | all { $in }) and $same and ($mark | path exists | not $in)
   $results = $results | append {id: "H2 stale state", result: (verdict $ok)}
@@ -1787,7 +1897,7 @@ def health-cases [work: path, base: string, mono: path, state: path, pub: path, 
   for d in [req work res] { mkdir ($sp | path join $d) }
   touch ($sp | path join heartbeat)
   ^touch -t 202001010000 ($sp | path join heartbeat)
-  ^ln -s $"pid=($dead);host=($host);since=($now)" ($sp | path join serve.lock)
+  plant-lock ($sp | path join serve.lock) $"pid=($dead);host=($host);since=($now)" | ignore
   touch ($sp | path join req a.nuon)
   ^touch -t 202001010000 ($sp | path join req a.nuon)
   ^ln -s ($state | path join config.nuon) ($sp | path join req b.nuon)
@@ -1810,7 +1920,8 @@ def health-cases [work: path, base: string, mono: path, state: path, pub: path, 
     refused: (items-of $h notice forge '^public pull 7$' | is-not-empty)
   }
   touch ($sp | path join heartbeat)
-  rm -f ($sp | path join serve.lock) ($sp | path join req a.nuon) ($sp | path join req b.nuon) ($sp | path join work c.nuon)
+  drop-lock ($sp | path join serve.lock)
+  rm -f ($sp | path join req a.nuon) ($sp | path join req b.nuon) ($sp | path join work c.nuon)
   let hf = health $script $state --spool $sp
   if $kept == null { rm -f $log } else { $kept | save --force $log }
   rm -r $sp
@@ -1828,15 +1939,15 @@ def health-cases [work: path, base: string, mono: path, state: path, pub: path, 
   touch ($sp | path join heartbeat)
   ^touch -t 202001010000 ($sp | path join heartbeat)
   let lk = $sp | path join serve.lock
-  ^ln -s $"pid=($mine);host=($host);since=($now - 3600)" $lk
+  let lke = plant-lock $lk $"pid=($mine);host=($host);since=($now - 3600)"
   let h = health $script $state --spool $sp
   let hung = items-of $h action forge '^heartbeat$' | any {|i| $i.detail =~ $"pid ($mine) holds serve.lock but hangs" }
   let no_lock_item = items-of $h action forge '^serve\.lock$' | is-empty
-  ^touch -h -t 202001010000 $lk
+  ^touch -h -t 202001010000 $lke
   let hs = health $script $state --spool $sp
   let stale = items-of $hs action forge '^serve\.lock$' | any {|i| $i.detail =~ 'not refreshed for' }
   let not_run = items-of $hs action forge '^heartbeat$' | any {|i| $i.detail =~ 'does not run' }
-  rm -f $lk
+  drop-lock $lk
   rm -r $sp
   print $"  hung serve: exit ($h.code), reported as hung: ($hung), no serve.lock item: ($no_lock_item); stale lock: exit ($hs.code), reported: ($stale), serve does not run: ($not_run)"
   let ok = $h.code == 1 and $h.same and $hung and $no_lock_item and $hs.code == 1 and $stale and $not_run
@@ -1998,7 +2109,7 @@ def gc-case [work: path, base: string, mono: path, state: path, pub: path, vlt: 
 # Cases FG0-FG11 (the spike's FG0-FG10, ported, and a rename), FG7b (CI
 # refused record), FR1 (race), FE1 (clean env), FI1-FI2 (isolation), FH1
 # (hostile forge repo config), FS1 (service sandbox), FB1 (bot pushes),
-# FL1 (lock stress), FV1 (revocation).
+# FL1 (lock stress), FV1 (revocation), FT1 (serve dies: bounded wait).
 
 def fg-api [c: record, method: string, path: string, --as: string = "root", --body: any] {
   let tok = open --raw ($c.secrets | path join $"($as).token") | str trim
@@ -2479,7 +2590,64 @@ def fg-run [x: record] {
   $results = $results | append (fg-rename $x $ca)
   $results = $results | append (fg-locks $x $ca)
   $results = $results | append (fg-revoke $x $rd)
+  $results = $results | append (fg-wait $x $ca)
   $results
+}
+
+# FT1 (D23, last case: it kills `serve`): `serve` takes a push request and
+# dies (SIGKILL) while its handler waits at the test point
+# `forge-handle-start`, before any import or lock; the handler is killed
+# too. The hook (wait_max 5 s, progress line each 2 s) refuses the push
+# in bounded time, leaves `req/<id>.timeout`, and health reports it. A new
+# `serve` answers the request left in `work/` with a refusal.
+def fg-wait [x: record, ca: path] {
+  title "FT1 serve dies after it takes a push request: the hook refuses it within wait_max; health reports the request"
+  let c = $x.c
+  let sp = $x.spool
+  let conf0 = open --raw $x.conf
+  open $x.conf | merge {wait_max: 5, progress: 2} | to nuon | save --force $x.conf
+  let up0 = git-out -C $x.mono rev-parse main
+  let paused = $x.state | path join test-paused.pid
+  rm -f $paused
+  "forge-handle-start" | save --force ($x.state | path join test-pause)
+  fg-sync $c alice $ca layer/platform/main
+  write ($ca | path join platform ft1.txt) "ft1"
+  let log = $x.fw | path join ft1-push.nuon
+  let t0 = date now
+  job spawn { fg-push $c alice $ca layer/platform/main "platform: ft1" | to nuon | save-atomic $log } | ignore
+  let took = wait-until { $paused | path exists } 60
+  let svc = holder-field ($sp | path join serve.lock) pid
+  let handler = if $took { open --raw $paused | str trim | into int } else { 0 }
+  if $svc > 0 { try { kill --force $svc } }
+  if $handler > 0 { try { kill --force $handler } }
+  let done = wait-until { $log | path exists } 60
+  let secs = ((date now) - $t0) / 1sec
+  let r = if $done { open $log } else { {exit_code: -1, stderr: ""} }
+  let refused = $r.exit_code != 0 and ($r.stderr =~ 'forge: refused: no answer from the mirror service in 5 s \(request [^)]+\)\. The upstream can have this change\.')
+  let progress = $r.stderr =~ 'forge: waiting for the mirror service'
+  let marks = glob ($sp | path join req "*.timeout")
+  let id = $marks | get -o 0 | default "" | path basename | str replace ".timeout" ""
+  let h = svc-run $x health --state $x.state --spool $sp --nuon
+  let rec = try { $h.stdout | from nuon } catch { {items: []} }
+  let reported = $rec.items | any {|i| $i.severity == action and $i.check == forge and $i.subject == $"req/($id).timeout" }
+  let up_same = (git-out -C $x.mono rev-parse main) == $up0
+  print $"  serve pid ($svc) and handler pid ($handler) killed: ($took); push: exit ($r.exit_code) after ($secs | math round --precision 1) s, refused: ($refused), progress line: ($progress); timeout records: ($marks | length), health action: ($reported); upstream unchanged: ($up_same)"
+  # A new serve answers the request left in work/ with a refusal.
+  $conf0 | save --force $x.conf
+  let svc_sb = $x.svc_sb
+  let am = $x.am
+  let state = $x.state
+  let svc_log = $x.svc_log
+  let envs = $x.hostile_env | merge {TMPDIR: ($state | path join tmp)}
+  job spawn { with-env $envs { ^sandbox-exec -f $svc_sb $nu.current-exe $am forge serve --state $state --spool $sp o+e>> $svc_log } } | ignore
+  let res = $sp | path join res $"($id).nuon"
+  let answered = ($id | is-not-empty) and (wait-until { $res | path exists } 60)
+  let stopped = $answered and ((open $res | get stderr) =~ "stopped during this request")
+  let work_empty = glob ($sp | path join work "*") | is-empty
+  print $"  new serve: request ($id) answered with the stop refusal: ($stopped); work/ empty: ($work_empty)"
+  for m in $marks { rm -f $m }
+  rm -f $paused ($x.state | path join test-pause)
+  [{id: "FT1 serve dies: bounded refusal, health record", result: (verdict ($took and $done and $refused and $progress and $secs < 20 and ($marks | length) == 1 and $reported and $up_same and $stopped and $work_empty))}]
 }
 
 # FR1: a refresh between the upstream push of a forge merge and the
@@ -2826,7 +2994,7 @@ def fg-locks [x: record, ca: path] {
     let took = $text =~ "taking over a stale lock|another process took over"
     let codes = $rs | each {|r| $r.exit_code? | default $r.status? }
     let landed = (git-out -C $x.pub rev-parse layer/platform/main) == $p.head.sha
-    let left = ls -a ($state | path join locks) | get name | path basename
+    let left = held-locks ($state | path join locks)
     print $"  round ($i): all done: ($done) in ($secs | math round --precision 1) s; exits/HTTP: ($codes | str join ' '); merge landed: ($landed); takeovers: ($took); lock files left: ($left | str join ', ')"
     $done and ($codes == [0 200 0 0]) and $landed and (not $took) and ($left | is-empty) and $secs < 180
   }
