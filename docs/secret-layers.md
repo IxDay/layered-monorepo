@@ -669,7 +669,10 @@ Steps 2-5 run under the lock of the upstream branch of the ref:
 Push-backs to different upstream branches do not wait for each other
 (C2). Push-backs to the same branch wait, as before: they move the same
 upstream ref. Refresh rounds of different branches do not wait for each
-other either (C5): they share no builder ref and no record. Two rounds
+other either (C5): they share no builder ref and no record. The e2e
+checks both with a test point (`branch-locked` for C2, `refresh-held`
+for C5): each of the two pushes stops there with its lock held, and the
+case passes only if both stop there at the same time. Two rounds
 of one branch never overlap, so no round loses its compare-and-swap
 (below) to a round that read an older upstream. The `mirror` lock keeps a
 `gc --prune=now` of a mirror (revocation) away from a push of another

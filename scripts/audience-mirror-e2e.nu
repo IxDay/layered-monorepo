@@ -459,27 +459,17 @@ def concurrency-cases [work: path, alice: string, mono: path, state: path, pub: 
   cd $rc
   write platform/server.txt 'c2 release'
   ^git commit -qam "platform: c2 release"
-  let trace = $state | path join trace.tsv
-  rm -f $trace
-  touch ($state | path join test-trace)
-  let rows = [[who, dir, ref]; [main $clone layer/platform/main] [release $rc layer/platform/release/c2]] | par-each {|p|
-    let t0 = date now
-    let r = ^git -C $p.dir push -q origin $"HEAD:($p.ref)" | complete
-    {who: $p.who, exit: $r.exit_code, ms: (((date now) - $t0) / 1ms | math round), err: ($r.stderr | lines | where ($it =~ 'mirror:') | str join " ")}
-  } | sort-by who
-  rm -f ($state | path join test-trace)
+  # Each push-back stops at a test point while it holds its branch lock.
+  # Two waiters at once prove the two branch locks do not exclude each
+  # other; with one lock for all branches the second never arrives.
+  let bl = c-barrier $state branch-locked [[who, dir, ref]; [main $clone layer/platform/main] [release $rc layer/platform/release/c2]]
+  let rows = $bl.rows
   print ($rows | table --width 160)
-  # Hold time of each branch lock, from the push-back trace (ms since epoch).
-  let holds = if ($trace | path exists) { open --raw $trace } else { "" } | lines | split column "\t" branch start end | update start { into int } | update end { into int }
-  print ($holds | update start {|h| $h.start - ($holds.start | math min) } | update end {|h| $h.end - ($holds.start | math min) } | table --width 160)
-  let m = $holds | where branch == main
-  let rel = $holds | where branch == release/c2
-  let overlap = if ($m | is-empty) or ($rel | is-empty) { 0 } else { ([$m.0.end $rel.0.end] | math min) - ([$m.0.start $rel.0.start] | math max) }
   let landed = (count-subject $mono main "platform: c2 main") == 1 and (count-subject $mono release/c2 "platform: c2 release") == 1
   let tips = tips-ok $state [$pub $vlt]
-  print $"  branch lock holds overlap: ($overlap) ms; both landed: ($landed); mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
-  let ok = $r.exit_code == 0 and ($rows | all {|x| $x.exit == 0 }) and $landed and $overlap > 0 and $tips and not (lock-left $state)
-  $results = $results | append {id: "C2 two branches", result: $"(verdict $ok) \(overlap ($overlap) ms\)"}
+  print $"  both branch locks held at once: ($bl.both); both landed: ($landed); mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
+  let ok = $r.exit_code == 0 and ($rows | all {|x| $x.exit == 0 }) and $landed and $bl.both and $tips and not (lock-left $state)
+  $results = $results | append {id: "C2 two branches", result: (verdict $ok)}
   cd $rd
   let r = with-env $reader { ^git push -q origin :release/c2 | complete }
   if $r.exit_code != 0 { error make {msg: "C2: cannot delete release/c2"} }
@@ -500,28 +490,17 @@ def concurrency-cases [work: path, alice: string, mono: path, state: path, pub: 
   cd $rc
   write platform/server.txt 'c5 release'
   ^git commit -qam "platform: c5 release"
-  rm -f $trace
-  # Each branch refresh holds its lock 2 s (test hook): with one refresh at
-  # a time the two rounds cannot overlap.
-  "2" | save --force ($state | path join test-refresh-hold)
-  touch ($state | path join test-trace)
-  let rows = [[who, dir, ref]; [main $clone layer/platform/main] [release $rc layer/platform/release/c5]] | par-each {|p|
-    let t0 = date now
-    let r = ^git -C $p.dir push -q origin $"HEAD:($p.ref)" | complete
-    {who: $p.who, exit: $r.exit_code, ms: (((date now) - $t0) / 1ms | math round), err: ($r.stderr | lines | where ($it =~ 'mirror:') | str join " ")}
-  } | sort-by who
-  rm -f ($state | path join test-trace) ($state | path join test-refresh-hold)
+  # Each branch refresh stops at a test point while it holds its refresh
+  # lock. Two waiters at once prove the two rounds run in parallel; with
+  # one refresh at a time the second never arrives.
+  let bl = c-barrier $state refresh-held [[who, dir, ref]; [main $clone layer/platform/main] [release $rc layer/platform/release/c5]]
+  let rows = $bl.rows
   print ($rows | table --width 160)
-  let spans = if ($trace | path exists) { open --raw $trace } else { "" } | lines | split column "\t" name start end | update start { into int } | update end { into int }
-  print ($spans | update start {|h| $h.start - ($spans.start | math min) } | update end {|h| $h.end - ($spans.start | math min) } | table --width 160)
-  let rm = $spans | where name == "refresh:main"
-  let rr = $spans | where name == "refresh:release/c5"
-  let overlap = $rm | each {|x| $rr | each {|y| ([$x.end $y.end] | math min) - ([$x.start $y.start] | math max) } } | flatten | append 0 | math max
   let landed = (count-subject $mono main "platform: c5 main") == 1 and (count-subject $mono release/c5 "platform: c5 release") == 1
   let tips = tips-ok $state [$pub $vlt]
-  print $"  refresh rounds overlap: ($overlap) ms; both landed: ($landed); mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
-  let ok = $r.exit_code == 0 and ($rows | all {|x| $x.exit == 0 }) and $landed and $overlap > 1000 and $tips and not (lock-left $state)
-  $results = $results | append {id: "C5 parallel refresh", result: $"(verdict $ok) \(overlap ($overlap) ms\)"}
+  print $"  both refresh rounds held at once: ($bl.both); both landed: ($landed); mirror refs = filtered tips: ($tips); lock left: (lock-left $state)"
+  let ok = $r.exit_code == 0 and ($rows | all {|x| $x.exit == 0 }) and $landed and $bl.both and $tips and not (lock-left $state)
+  $results = $results | append {id: "C5 parallel refresh", result: (verdict $ok)}
   cd $rd
   let r = with-env $reader { ^git push -q origin :release/c5 | complete }
   if $r.exit_code != 0 { error make {msg: "C5: cannot delete release/c5"} }
@@ -565,8 +544,7 @@ def concurrency-cases [work: path, alice: string, mono: path, state: path, pub: 
   let log = $work | path join c4-refresh.nuon
   rm -f ($state | path join test-delayed) $log
   "refresh-before-push 4" | save --force ($state | path join test-delay)
-  # Write, then rename: wait-file must not see a half-written log.
-  job spawn { ^nu $script refresh --state $state | complete | to nuon | save --force $"($log).tmp"; mv -f $"($log).tmp" $log } | ignore
+  job spawn { ^nu $script refresh --state $state | complete | to nuon | save-atomic $log } | ignore
   wait-file ($state | path join test-delayed)
   cd $clone
   ^git pull -q --ff-only
@@ -1121,13 +1099,12 @@ def review-policy-cases [work: path, base: string, mono: path, state: path, pub:
   let log = $work | path join rv18-push.nuon
   rm -f ($state | path join test-delayed) $log
   "review-locked 3" | save --force ($state | path join test-delay)
-  job spawn { ^git -C $clone push origin $"HEAD:($new)" | complete | to nuon | save --force $log } | ignore
+  job spawn { ^git -C $clone push origin $"HEAD:($new)" | complete | to nuon | save-atomic $log } | ignore
   wait-file ($state | path join test-delayed)
   let t0 = date now
   let g = ^nu $script review gc --state $state --older-than 7 --audience public | complete
   let waited = ((date now) - $t0) / 1ms | math round
   wait-file $log
-  sleep 200ms
   let p = open $log
   let kept = (git-out -C $pub rev-parse $new) == $tip and (creator-of $state public $new) == alice and not ($g.stdout =~ r17new)
   # Then gc with no lock in the way: 0 days deletes every public topic.
@@ -1229,14 +1206,13 @@ def race-cases [work: path, base: string, mono: path, state: path, vlt: path] {
   ^git -C $dir commit -qm "vault: a4"
   let log = $work | path join a4-push.nuon
   touch ($state | path join test-wait.review-unlocked)
-  job spawn { ^git -C $dir push origin $"HEAD:($t)" | complete | to nuon | save --force $log } | ignore
+  job spawn { ^git -C $dir push origin $"HEAD:($t)" | complete | to nuon | save-atomic $log } | ignore
   wait-waiting $state review-unlocked 1
   let rec_before = creator-records-of $state vault | length
   let b = ^nu $script build vault --readers "" --upstream $mono --state $state --out $vlt | complete
   rm -f ($state | path join test-wait.review-unlocked)
   touch ($state | path join test-go.review-unlocked)
   wait-file $log
-  sleep 200ms
   clear-points $state
   let p = open $log
   let s = store $vlt $h
@@ -1271,6 +1247,28 @@ def wait-waiting [state: path, point: string, n: int] {
     sleep 100ms
   }
   error make {msg: $"($n) process\(es\) did not reach the test point ($point)"}
+}
+
+# Push each row {who, dir, ref} at the same time, with the test point
+# `point` armed. A gate waits (deadline 2 min) until every push waits at
+# the point at once, then lets them go. Returns {both, rows}: whether all
+# were there at once, and each push's exit and mirror errors.
+def c-barrier [state: path, point: string, pushes: list] {
+  touch ($state | path join $"test-wait.($point)")
+  let n = $pushes | length
+  let out = $pushes | append {who: gate, dir: "", ref: ""} | par-each {|p|
+    if $p.who == gate {
+      let all = try { wait-waiting $state $point $n; true } catch { false }
+      rm -f ($state | path join $"test-wait.($point)")
+      touch ($state | path join $"test-go.($point)")
+      {who: gate, all: $all}
+    } else {
+      let r = ^git -C $p.dir push -q origin $"HEAD:($p.ref)" | complete
+      {who: $p.who, exit: $r.exit_code, err: ($r.stderr | lines | where ($it =~ 'mirror:') | str join " ")}
+    }
+  }
+  waiting $state $point | append ($state | path join $"test-go.($point)") | each {|f| rm -f $f } | ignore
+  {both: ($out | where who == gate | get 0.all), rows: ($out | where who != gate | sort-by who)}
 }
 
 def clear-points [state: path] {
@@ -1315,11 +1313,11 @@ def revoke-race [work: path, state: path, base: string, vlt: path, tag: string, 
   let logs = [push approve build] | each {|n| $work | path join $"($tag)-($n).nuon" }
   touch ($state | path join test-wait.review-unlocked)
   if $no_recheck { touch ($state | path join test-no-recheck) }
-  job spawn { ^git -C $dir push $bob $"HEAD:($t2)" | complete | to nuon | save --force $logs.0 } | ignore
-  job spawn { ^git -C $dir push $vic $"refs/approve/t1:($ap)" | complete | to nuon | save --force $logs.1 } | ignore
+  job spawn { ^git -C $dir push $bob $"HEAD:($t2)" | complete | to nuon | save-atomic $logs.0 } | ignore
+  job spawn { ^git -C $dir push $vic $"refs/approve/t1:($ap)" | complete | to nuon | save-atomic $logs.1 } | ignore
   wait-waiting $state review-unlocked 2
   touch ($state | path join test-wait.revoke-before-gc)
-  job spawn { ^nu $script build vault --readers "" --upstream $mono --state $state --out $vlt | complete | to nuon | save --force $logs.2 } | ignore
+  job spawn { ^nu $script build vault --readers "" --upstream $mono --state $state --out $vlt | complete | to nuon | save-atomic $logs.2 } | ignore
   wait-waiting $state revoke-before-gc 1
   rm -f ($state | path join test-wait.revoke-before-gc)
   let lref_gone = "layer/vault/main" not-in (mirror-refs $vlt)
@@ -1333,7 +1331,6 @@ def revoke-race [work: path, state: path, base: string, vlt: path, tag: string, 
   }
   touch ($state | path join test-go.revoke-before-gc)
   for f in $logs { wait-file $f }
-  sleep 200ms
   clear-points $state
   let rs = $logs | each { open }
   {
@@ -1373,6 +1370,13 @@ def tips-ok [state: path, mirrors: list] {
 }
 
 # Wait for a file to appear (up to 2 min).
+# Save the input to `f` through a temp file and a rename, so that
+# wait-file never sees a half-written file.
+def save-atomic [f: path] {
+  $in | save --force $"($f).tmp"
+  mv -f $"($f).tmp" $f
+}
+
 def wait-file [f: path] {
   for i in 1..1200 {
     if ($f | path exists) { return }
@@ -1389,13 +1393,11 @@ def killed-push [work: path, state: path, dir: path, ref: string, tag: string] {
   let paused = $state | path join test-paused.pid
   rm -f $paused
   "after-upstream-push" | save --force ($state | path join test-pause)
-  job spawn { ^git -C $dir push -q origin $"HEAD:($ref)" | complete | to nuon | save --force $log } | ignore
+  job spawn { ^git -C $dir push -q origin $"HEAD:($ref)" | complete | to nuon | save-atomic $log } | ignore
   wait-file $paused
-  sleep 200ms
   let pid = open --raw $paused | str trim | into int
   kill --force $pid
   wait-file $log
-  sleep 200ms
   let r = open $log
   let lock = ^readlink (lock-path $state "branch.main") | complete | get stdout | str trim
   {exit: $r.exit_code, pid: $pid, lock: $lock}
@@ -1530,7 +1532,7 @@ def serve-lock-case [work: path, state: path] {
   let t = {AUDIENCE_MIRROR_LOCK_TIMEOUT: "4"}
   title "K5 forge serve: a live serve past the 4 s timeout keeps serve.lock; a killed one loses it; one that lost it stops"
   let serve = {|log|
-    job spawn { with-env $t { ^nu $script forge serve --state $state --spool $sp | complete } | to nuon | save --force $log } | ignore
+    job spawn { with-env $t { ^nu $script forge serve --state $state --spool $sp | complete } | to nuon | save-atomic $log } | ignore
   }
   let log_a = $work | path join k5-a.nuon
   do $serve $log_a
@@ -1579,7 +1581,7 @@ def long-hold-case [work: path, state: path] {
   let hold = $state | path join test-refresh-hold
   "7" | save --force $hold
   let log = $work | path join k6-a.nuon
-  job spawn { with-env $t { ^nu $script refresh --state $state | complete } | to nuon | save --force $log } | ignore
+  job spawn { with-env $t { ^nu $script refresh --state $state | complete } | to nuon | save-atomic $log } | ignore
   let held = wait-until { ($lock | path type) == symlink } 60
   let t0 = date now
   let b = with-env $t { ^nu $script refresh --state $state | complete }
@@ -2772,7 +2774,7 @@ def fg-revoke [x: record, rd: path] {
     ^git -C $cp add -A
     ^git -C $cp commit -qm $"product: fv1 ($i)" --no-verify
     let log = $x.fw | path join $"fv1-($i).nuon"
-    job spawn { fg-git $c alice -C $cp push origin $"HEAD:refs/for/layer/product/main/fv1-($i)" | complete | to nuon | save --force $log } | ignore
+    job spawn { fg-git $c alice -C $cp push origin $"HEAD:refs/for/layer/product/main/fv1-($i)" | complete | to nuon | save-atomic $log } | ignore
     wait-waiting $x.pub agit-post-receive ($i - 1)
     {pr: (fg-newest-pr $c).number, log: $log}
   }
