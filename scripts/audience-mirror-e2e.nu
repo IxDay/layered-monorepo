@@ -2141,8 +2141,9 @@ const FG_SPOOL = "lmspool"
 
 def fg-linux [] { $nu.os-info.name == linux }
 
-# Run a command as a side user with this env. sudo resets PATH and glibc
-# drops TMPDIR, so both go through env, with HOME. The service's umask
+# Run a command as a side user with this env. sudo does not keep the env
+# (sudo-rs has no -E) and glibc drops TMPDIR, so every string variable
+# goes through env. The service's umask
 # 027 keeps the forge out of its answers in the spool; the forge's 007
 # lets this process write the forge repo. This process's safe.directory
 # entry (fg-safe) stays here.
@@ -2150,10 +2151,13 @@ def --wrapped fg-as [user: string, ...cmd] {
   let mask = if $user == $FG_SVC { "027" } else { "007" }
   let n = $env.GIT_CONFIG_COUNT? | default "0" | into int
   let mine = $n > 0 and ($env | get -o $"GIT_CONFIG_KEY_($n - 1)") == "safe.directory"
-  let e = if $mine { {GIT_CONFIG_COUNT: ($n - 1 | into string)} } else { {} }
-  let vars = [$"PATH=($env.PATH | str join (char esep))" $"HOME=($env.HOME)"] ++ (if "TMPDIR" in $env { [$"TMPDIR=($env.TMPDIR)"] } else { [] })
-  with-env $e { ^sudo -n -E -u $user -- /usr/bin/env ...$vars /bin/sh -c $"umask ($mask); exec \"$@\"" sh ...$cmd }
+  let e = $env | merge (if $mine { {GIT_CONFIG_COUNT: ($n - 1 | into string)} } else { {} })
+  let vars = $e | transpose k v | where {|r| $r.k != PATH and ($r.v | describe) == string } | each {|r| $"($r.k)=($r.v)" }
+  ^sudo -n -u $user -- /usr/bin/env -i $"PATH=($env.PATH | str join (char esep))" ...$vars /bin/sh -c $"umask ($mask); exec \"$@\"" sh ...$cmd
 }
+
+# The upstream post-receive (a shell hook) reaches lmsvc through this.
+def --wrapped "main fg-as" [user: string, ...cmd] { $in | fg-as $user ...$cmd }
 
 # The forge side (Forgejo, its hooks, `forge install`): sandbox-exec with
 # the forge profile on macOS, the user lmforge on Linux.
@@ -2295,11 +2299,9 @@ def forge-cases [work: path, root: path, fj: path, port: int] {
   # The upstream: its post-receive (a refresh) runs in the service sandbox.
   # A push-back's post-receive does nothing and already runs in that
   # sandbox (a nested sandbox-exec fails), so it exits first. On Linux the
-  # post-receive runs as lmsvc (as fg-as does: the same env, without this
-  # process's safe.directory entry).
-  let n0 = $env.GIT_CONFIG_COUNT
+  # post-receive runs as lmsvc through fg-as.
   let to_svc = if (fg-linux) {
-    $"GIT_CONFIG_COUNT=($n0) exec sudo -n -E -u ($FG_SVC) -- /usr/bin/env \"PATH=$PATH\" \"HOME=$HOME\" \"TMPDIR=($state)/tmp\" /bin/sh -c 'umask 027; exec \"$@\"' sh"
+    $"exec '($nu.current-exe)' --stdin '($root | path join scripts audience-mirror-e2e.nu)' fg-as ($FG_SVC)"
   } else { $"exec sandbox-exec -f '($svc_sb)'" }
   write ($mono | path join hooks pre-receive) "#!/bin/sh\nexec layer hook pre-receive"
   write ($mono | path join hooks post-receive) $"#!/bin/sh\nin=`cat`\necho \"$in\" | layer hook post-receive\n[ -n \"$LAYER_MIRROR_PUSHBACK\" ] && exit 0\necho \"$in\" | TMPDIR='($state)/tmp' ($to_svc) '($nu.current-exe)' --stdin '($am)' post-receive '($state)'"
