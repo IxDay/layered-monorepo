@@ -188,6 +188,16 @@ pub struct Repo {
 
 static EMPTY: BTreeSet<String> = BTreeSet::new();
 
+/// The names of an owner or reader list from the Git host or the gate
+/// (`LAYER_OWNERS`, `LAYER_READERS`): separated by commas or ASCII
+/// whitespace, so a list from a file (with newlines) gives its names.
+pub fn name_set(list: &str) -> BTreeSet<String> {
+    list.split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Directory prefix of a layer, with a trailing slash ("" for the root).
 pub fn prefix(id: &str) -> String {
     if id == ROOT {
