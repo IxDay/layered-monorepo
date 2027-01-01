@@ -73,15 +73,21 @@ impl Plan {
                 Kind::Whiteout => &mut c.whiteouts,
                 _ => &mut c.overrides,
             };
-            match list.iter_mut().find(|r| r.path == s.target) {
-                Some(r) if *r == s.old => *r = s.new.clone(),
-                Some(_) => bail!(
+            if list.iter().any(|r| r.path == s.target && *r != s.old) {
+                bail!(
                     "the {} record of {} is not the one the rebase was planned from",
                     s.kind,
                     s.target
-                ),
-                None => bail!("no {} record of {}", s.kind, s.target),
+                );
             }
+            let Some(i) = list.iter().position(|r| r.path == s.target) else {
+                bail!("no {} record of {}", s.kind, s.target);
+            };
+            // Equal copies count as one record (spec §4.1): keep one, so
+            // the rewrite does not leave a copy with the old base.
+            list[i] = s.new.clone();
+            let mut first = true;
+            list.retain(|r| r.path != s.target || std::mem::take(&mut first));
         }
         Ok(())
     }
@@ -132,6 +138,14 @@ pub fn plan(repo: &Repo, layer: &str, paths: &[String], accept: bool) -> Result<
             .iter()
             .any(|c| c.record.is_some() && (c.target == *p || under(&c.target, p)));
         if !hit {
+            // A duplicated path (spec §4.1) has no record to rebase.
+            if let Some(d) = repo
+                .diags
+                .iter()
+                .find(|d| d.code == "E8" && d.layer == layer && d.path == *p)
+            {
+                bail!("{d}");
+            }
             bail!("{layer} has no override or whiteout at {p}");
         }
     }

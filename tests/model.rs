@@ -90,6 +90,143 @@ fn e5_whiteout_of_missing_path() {
     assert_eq!(codes(&r), ["E5 top core/gone"]);
 }
 
+fn over(path: &str, base: &str) -> String {
+    format!("[[override]]\npath = \"{path}\"\nfrom = \"core\"\nbase = \"{base}\"\n")
+}
+
+fn white(path: &str, base: &str) -> String {
+    format!("[[whiteout]]\npath = \"{path}\"\nfrom = \"core\"\nbase = \"{base}\"\n")
+}
+
+/// core/a and core/b for top, with `contrib` plus a stale override of
+/// core/c as top's `contrib.toml`. top overrides core/a with "mine" when
+/// `file` is set.
+fn dup_repo(contrib: &str, file: bool) -> Repo {
+    let contrib = format!("{contrib}{}", over("core/c", "c"));
+    let mut files = vec![
+        CORE,
+        TOP,
+        ("core/a", "a"),
+        ("core/b", "b"),
+        ("core/c", "c2"),
+        ("top/.layer/tree/core/c", "cc"),
+        ("top/.layer/contrib.toml", &contrib),
+    ];
+    if file {
+        files.push(("top/.layer/tree/core/a", "mine"));
+    }
+    repo(&files)
+}
+
+fn top_record(r: &Repo, path: &str) -> Option<layer::model::Record> {
+    let c = r.layers["top"].contribs.iter().find(|c| c.target == path);
+    c.unwrap().record.clone()
+}
+
+/// Spec §4.1: two override records for one path are E8 at the path. The
+/// view keeps the override file; the path has no W1 and no rebase.
+/// Records of other paths in the file keep their rules (W1 of core/c).
+#[test]
+fn e8_two_override_records_for_one_path() {
+    let c = [over("core/a", "old"), over("core/a", "a")].concat();
+    let r = dup_repo(&c, true);
+    assert_eq!(codes(&r), ["E8 top core/a", "W1 top core/c"]);
+    let d = r.check().into_iter().find(|d| d.code == "E8").unwrap();
+    assert_eq!(
+        d.msg,
+        "2 records for one path in top/.layer/contrib.toml (override, override): keep one"
+    );
+    let view = r.view("top", &mut Vec::new());
+    assert_eq!(view["core/a"].source, "top");
+    assert_eq!(view["core/a"].oid, "mine");
+    assert!(!view["core/a"].stale);
+    assert_eq!(top_record(&r, "core/a"), None);
+    let err = rebase::plan(&r, "top", &["core/a".into()], false).unwrap_err();
+    assert!(err.to_string().starts_with("E8\ttop\tcore/a\t"), "{err}");
+    // A rebase of all paths leaves core/a alone and rebases core/c.
+    let plan = rebase::plan(&r, "top", &[], false).unwrap();
+    let targets: Vec<&str> = plan.steps.iter().map(|s| s.target.as_str()).collect();
+    assert_eq!(targets, ["core/c"]);
+}
+
+/// Two whiteout records for one path: E8, and the path stays hidden.
+#[test]
+fn e8_two_whiteout_records_for_one_path() {
+    let c = [white("core/b", "b"), white("core/b", "old")].concat();
+    let r = dup_repo(&c, false);
+    assert_eq!(codes(&r), ["E8 top core/b", "W1 top core/c"]);
+    assert!(!r.view("top", &mut Vec::new()).contains_key("core/b"));
+    assert_eq!(top_record(&r, "core/b"), None);
+    assert_eq!(
+        r.layers["top"]
+            .contribs
+            .iter()
+            .filter(|c| c.target == "core/b")
+            .count(),
+        1
+    );
+}
+
+/// An override and a whiteout record for one path: E8 at the path. The
+/// view is as before: the override file wins; without it, the whiteout
+/// wins (and the override record has no file: E8 at the file).
+#[test]
+fn e8_override_and_whiteout_records_for_one_path() {
+    let c = [over("core/a", "a"), white("core/a", "a")].concat();
+    let r = dup_repo(&c, true);
+    assert_eq!(codes(&r), ["E8 top core/a", "W1 top core/c"]);
+    let d = r.check().into_iter().find(|d| d.code == "E8").unwrap();
+    assert!(d.msg.ends_with("(override, whiteout): keep one"), "{d}");
+    assert_eq!(r.view("top", &mut Vec::new())["core/a"].oid, "mine");
+
+    let r = dup_repo(&c, false);
+    assert_eq!(
+        codes(&r),
+        [
+            "E8 top core/a",
+            "E8 top top/.layer/contrib.toml",
+            "W1 top core/c"
+        ]
+    );
+    assert!(!r.view("top", &mut Vec::new()).contains_key("core/a"));
+}
+
+/// Equal records count as one: the same result as one record.
+#[test]
+fn equal_records_count_as_one() {
+    let one = [over("core/a", "a"), white("core/b", "old")].concat();
+    let twice = [one.clone(), one.clone()].concat();
+    let r1 = dup_repo(&one, true);
+    let r2 = dup_repo(&twice, true);
+    assert_eq!(codes(&r1), ["W1 top core/b", "W1 top core/c"]);
+    assert_eq!(r2.check(), r1.check());
+    assert_eq!(
+        r2.view("top", &mut Vec::new()),
+        r1.view("top", &mut Vec::new())
+    );
+    assert_eq!(top_record(&r2, "core/a"), top_record(&r1, "core/a"));
+}
+
+/// A rebase of a record with equal copies writes one record, so it does
+/// not make a duplicate with the old base.
+#[test]
+fn rebase_of_equal_records_writes_one() {
+    let r = top_mine_then(&[("mid/.layer/tree/core/a", Some("B2"))]);
+    let file = r.files["top/.layer/contrib.toml"].clone();
+    let r = changed(
+        &files_of(&r),
+        &[("top/.layer/contrib.toml", Some(&format!("{file}{file}")))],
+    );
+    assert_eq!(codes(&r), ["W1 top core/a"]);
+    let plan = rebase_plan(&r, &[], false).unwrap();
+    let after = apply_rebase(&r, &plan, "mine2");
+    assert!(codes(&after).is_empty(), "{:?}", codes(&after));
+    assert_eq!(
+        after.files["top/.layer/contrib.toml"],
+        "[[override]]\npath = \"core/a\"\nfrom = \"mid\"\nbase = \"B2\"\n"
+    );
+}
+
 /// The hooks load only the `LAYER.toml` and `.layer/` files plus the
 /// `check_paths`. `check` must give the same result as with all files.
 #[test]

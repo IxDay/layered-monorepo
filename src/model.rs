@@ -59,10 +59,32 @@ impl ContribToml {
     pub fn is_empty(&self) -> bool {
         self.overrides.is_empty() && self.whiteouts.is_empty()
     }
+
+    /// Spec §4.1: equal records count as one. Keeps the first of each.
+    pub fn dedup(&mut self) {
+        for list in [&mut self.overrides, &mut self.whiteouts] {
+            let mut seen = BTreeSet::new();
+            list.retain(|r| seen.insert(r.clone()));
+        }
+    }
+
+    /// Spec §4.1: the paths with more than one record (E8), with the
+    /// kinds of their records. Call `dedup` first.
+    pub fn duplicates(&self) -> BTreeMap<&str, Vec<&'static str>> {
+        let mut kinds: BTreeMap<&str, Vec<&'static str>> = BTreeMap::new();
+        for r in &self.overrides {
+            kinds.entry(&r.path).or_default().push("override");
+        }
+        for r in &self.whiteouts {
+            kinds.entry(&r.path).or_default().push("whiteout");
+        }
+        kinds.retain(|_, k| k.len() > 1);
+        kinds
+    }
 }
 
 /// An `[[override]]` or `[[whiteout]]` record (spec §4.1, §4.5).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub path: String,
@@ -681,7 +703,7 @@ impl Repo {
         let contrib_file = format!("{base}contrib.toml");
         let tree = format!("{base}tree/");
 
-        let records = match self.files.get(&contrib_file) {
+        let mut records = match self.files.get(&contrib_file) {
             None => ContribToml::default(),
             Some(oid) => {
                 let text = String::from_utf8_lossy(&blobs.read(oid)?).into_owned();
@@ -692,6 +714,29 @@ impl Repo {
                 })
             }
         };
+        let mut diags = Vec::new();
+        // Spec §4.1: a path with more than one record is E8. The view keeps
+        // its contribution (last override, first whiteout), with no record:
+        // no W1 and no rebase until one record is left.
+        records.dedup();
+        let dups: BTreeSet<String> = records
+            .duplicates()
+            .into_iter()
+            .map(|(path, kinds)| {
+                diags.push(Diag::new(
+                    "E8",
+                    id,
+                    path,
+                    format!(
+                        "{} records for one path in {contrib_file} ({}): keep one",
+                        kinds.len(),
+                        kinds.join(", ")
+                    ),
+                ));
+                path.to_string()
+            })
+            .collect();
+        let record = |rec: &Record| (!dups.contains(&rec.path)).then(|| rec.clone());
         let overrides: BTreeMap<&str, &Record> = records
             .overrides
             .iter()
@@ -699,7 +744,6 @@ impl Repo {
             .collect();
 
         let mut out = Vec::new();
-        let mut diags = Vec::new();
         let mut used = BTreeSet::new();
         let targets: Vec<(String, Oid)> = self
             .files
@@ -726,7 +770,7 @@ impl Repo {
                 if has_conflict_markers(&blobs.read(&oid)?) {
                     diags.push(Diag::new("E7", id, &target, "unresolved conflict"));
                 }
-                (Kind::Override, Some((*rec).clone()))
+                (Kind::Override, record(rec))
             } else {
                 diags.push(Diag::new(
                     "E4",
@@ -756,12 +800,14 @@ impl Repo {
 
         for rec in &records.whiteouts {
             if out.iter().any(|c| c.target == rec.path) {
-                diags.push(Diag::new(
-                    "E8",
-                    id,
-                    &rec.path,
-                    "whiteout and content for one path",
-                ));
+                if !dups.contains(&rec.path) {
+                    diags.push(Diag::new(
+                        "E8",
+                        id,
+                        &rec.path,
+                        "whiteout and content for one path",
+                    ));
+                }
                 continue;
             }
             if let Err(d) = self.target_owner(id, &rec.path) {
@@ -781,7 +827,7 @@ impl Repo {
                 target: rec.path.clone(),
                 kind: Kind::Whiteout,
                 oid: None,
-                record: Some(rec.clone()),
+                record: record(rec),
                 stale: false,
             });
         }

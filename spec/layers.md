@@ -228,6 +228,34 @@ layers of the closure of U, or the file of the owner if no other layer
 contributes. `from` is the layer that gave it: the owner, or the layer
 whose contribution wins below U. `base` is its blob ID.
 
+**One record per path** (decision 2027-01-01). A path has at most one
+record in a `contrib.toml`: one override or one whiteout.
+- Records that are equal (kind, `path`, `from` and `base`) count as one
+  record. A merge of two branches that made the same record gives
+  them; they are not an error. `layer rebase` writes them back as one.
+- Two or more other records for one path (two overrides, two
+  whiteouts, or an override and a whiteout) are E8 at that path. The
+  other records of the file keep their rules.
+- The view does not change: the override file applies (with two
+  override records), the path stays hidden (with two whiteouts), and
+  for an override and a whiteout, the override file applies if it
+  exists, else the whiteout. The contribution has no record while the
+  E8 stands: no W1 and no `layer rebase` at that path. Keep one record
+  to fix it (an edit of `contrib.toml`).
+- The E8 has the path as its path, so the server refuses each push
+  that adds a duplicate at a new path (§8 rule 1). A repo that has a
+  duplicate keeps its view, and other pushes pass.
+- Decision (review of 2027-01-01, 4 reviewers, 3 for this rule).
+  Rejected: an E8 that drops all records of the file (one stray line
+  changes the whole view of the layer, and a second duplicate shares
+  the key `(E8, layer, contrib.toml)` of the first, so the hook does
+  not refuse it); a warning (the hook must refuse a new duplicate);
+  no contribution at the path (it changes the view of a repo that has a
+  duplicate and sends edits in a live view to a lower layer, and it
+  protects nothing: readers of the layer read its contributions).
+  Before, the last override record and the first whiteout won with no
+  error, and `layer rebase` refused a duplicated override.
+
 The base is a blob ID, not a commit ID, so a history rewrite does not
 break it. The base blob stays reachable in history, so a 3-way merge can
 read it.
@@ -410,7 +438,7 @@ Rule 2 is the same as a model A Josh filter: `::core/` keeps `core/` at
 | E5 | Whiteout of a path that does not exist |
 | E6 | Two contributions to one path from unordered layers |
 | E7 | Unresolved conflict after `layer rebase` |
-| E8 | Include cycle, unknown layer ID, or bad `LAYER.toml`. A `LAYER.toml` that does not parse (or is not UTF-8) makes its layer readable by nobody (§2 rule 9) |
+| E8 | Include cycle, unknown layer ID, bad `LAYER.toml` or bad `contrib.toml`. A `LAYER.toml` that does not parse (or is not UTF-8) makes its layer readable by nobody (§2 rule 9). Two or more different records for one path in a `contrib.toml` are E8 at that path; the view keeps the contribution, with no record (§4.1) |
 | E9 | Commit changes a file that is not writable in this checkout (§3.3) |
 | E10 | §8: push or pull request changes a protected path, and the pusher or author is not an owner |
 | E11 | §2 rule 8: a public layer includes a secret layer |

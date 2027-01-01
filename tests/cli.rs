@@ -593,6 +593,59 @@ fn pre_receive_refuses_new_check_error() {
     assert_eq!(stdout(&git(&mono, &["rev-parse", "main"])), before);
 }
 
+/// Spec §4.1: a second record for one path is E8 at the path. The hook
+/// refuses a push that adds one. A duplicate already on main keeps its
+/// view and does not block other pushes; an equal copy is no duplicate.
+#[test]
+fn pre_receive_refuses_a_new_duplicate_record() {
+    let (_tmp, mono, work) = server();
+    let before = stdout(&git(&mono, &["rev-parse", "main"]));
+    let file = work.join("platform/.layer/contrib.toml");
+    let rec = fs::read_to_string(&file).unwrap();
+    let base = blob(&work, "HEAD:core/config.yaml");
+    let dup = format!(
+        "{rec}\n[[override]]\npath = \"core/config.yaml\"\nfrom = \"core\"\nbase = \"{base}\"\n"
+    );
+    fs::write(&file, &dup).unwrap();
+    let out = push_as(&work, "dup", "@platform-team");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "E8\tplatform\tcore/config.yaml\t2 records for one path in \
+             platform/.layer/contrib.toml (override, override): keep one"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(stdout(&git(&mono, &["rev-parse", "main"])), before);
+
+    // The same duplicate pushed with the hook off: it stays on main.
+    let hook = mono.join("hooks/pre-receive");
+    let off = mono.join("hooks/off");
+    fs::rename(&hook, &off).unwrap();
+    assert!(push_env(&work, "@platform-team").status.success());
+    fs::rename(&off, &hook).unwrap();
+    // The E8 takes the place of the W1; the view keeps the override.
+    let check = layer(&work, &["check"]);
+    assert_eq!(
+        stdout(&check),
+        "E8\tplatform\tcore/config.yaml\t2 records for one path in \
+         platform/.layer/contrib.toml (override, override): keep one\n"
+    );
+    let view = stdout(&layer(&work, &["view", "platform"]));
+    assert!(
+        view.contains("core/config.yaml\tplatform\toverride\n"),
+        "{view}"
+    );
+    // Other pushes pass, also one that adds an equal copy of a record.
+    fs::write(work.join("platform/server.txt"), "v2\n").unwrap();
+    let out = push_as(&work, "unrelated", "@platform-team");
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::write(&file, format!("{dup}{rec}")).unwrap();
+    let out = push_as(&work, "equal copy", "@platform-team");
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
 #[test]
 fn pre_receive_allows_old_errors_and_new_warnings() {
     let (_tmp, mono, work) = server();
